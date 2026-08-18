@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Parse a TCG crypto-agile event log and replay it into PCR values.
+
+Windows writes one of these per boot to C:\\Windows\\Logs\\MeasuredBoot\\*.log,
+which makes a physical machine's measured boot directly comparable to the
+harness guest's — the PLAN.md 8.1 T1 checkpoint asks for exactly that comparison.
+
+Layout (TCG EFI Protocol Specification):
+  event 0   TCG_PCR_EVENT      PCRIndex(4) EventType(4) SHA1Digest(20)
+                               EventSize(4) Event(EventSize)   <- SpecID event
+  event N   TCG_PCR_EVENT2     PCRIndex(4) EventType(4)
+                               DigestCount(4) [AlgID(2) Digest(n)]*
+                               EventSize(4) Event(EventSize)
+
+Usage:
+    tcglog.py LOGFILE [--bank sha256] [--max-pcr 7] [--events]
+"""
+
+import argparse
+import hashlib
+import sys
+from pathlib import Path
+
+ALGS = {
+    0x0004: ("sha1", 20, hashlib.sha1),
+    0x000B: ("sha256", 32, hashlib.sha256),
+    0x000C: ("sha384", 48, hashlib.sha384),
+    0x000D: ("sha512", 64, hashlib.sha512),
+}
+
+EVENT_TYPES = {
+    0x00000000: "EV_PREBOOT_CERT", 0x00000001: "EV_POST_CODE",
+    0x00000003: "EV_NO_ACTION", 0x00000004: "EV_SEPARATOR",
+    0x00000005: "EV_ACTION", 0x00000006: "EV_EVENT_TAG",
+    0x00000007: "EV_S_CRTM_CONTENTS", 0x00000008: "EV_S_CRTM_VERSION",
+    0x00000009: "EV_CPU_MICROCODE", 0x0000000A: "EV_PLATFORM_CONFIG_FLAGS",
+    0x0000000B: "EV_TABLE_OF_DEVICES", 0x0000000C: "EV_COMPACT_HASH",
+    0x0000000D: "EV_IPL", 0x0000000E: "EV_IPL_PARTITION_DATA",
+    0x00000010: "EV_OMIT_BOOT_DEVICE_EVENTS",
+    0x80000001: "EV_EFI_VARIABLE_DRIVER_CONFIG",
+    0x80000002: "EV_EFI_VARIABLE_BOOT",
+    0x80000003: "EV_EFI_BOOT_SERVICES_APPLICATION",
+    0x80000004: "EV_EFI_BOOT_SERVICES_DRIVER",
+    0x80000005: "EV_EFI_RUNTIME_SERVICES_DRIVER",
+    0x80000006: "EV_EFI_GPT_EVENT", 0x80000007: "EV_EFI_ACTION",
+    0x80000008: "EV_EFI_PLATFORM_FIRMWARE_BLOB",
+    0x80000009: "EV_EFI_HANDOFF_TABLES",
+    0x8000000A: "EV_EFI_PLATFORM_FIRMWARE_BLOB2",
+    0x8000000B: "EV_EFI_HANDOFF_TABLES2",
+    0x8000000C: "EV_EFI_VARIABLE_BOOT2",
+    0x80000010: "EV_EFI_HCRTM_EVENT",
+    0x800000E0: "EV_EFI_VARIABLE_AUTHORITY",
+    0x800000E1: "EV_EFI_SPDM_FIRMWARE_BLOB",
+    0x800000E2: "EV_EFI_SPDM_FIRMWARE_CONFIG",
+}
+
+
+def u32(b, o):
+    return int.from_bytes(b[o:o + 4], "little")
+
+
+def u16(b, o):
+    return int.from_bytes(b[o:o + 2], "little")
+
+
+def parse(data: bytes):
+    """Yield (pcr_index, event_type, {alg_id: digest})."""
+    o = 0
+    # Event 0 is always the legacy-format SpecID event.
+    if len(data) < 32:
+        return
+    pcr, etype = u32(data, 0), u32(data, 4)
+    size = u32(data, 28)
+    o = 32 + size
+    yield pcr, etype, {0x0004: data[8:28]}
+
+    while o + 12 <= len(data):
+        pcr, etype = u32(data, o), u32(data, o + 4)
+        count = u32(data, o + 8)
+        o += 12
+        digests = {}
+        ok = True
+        for _ in range(count):
+            if o + 2 > len(data):
+                ok = False
+                break
+            alg = u16(data, o)
+            o += 2
+            if alg not in ALGS:
+                ok = False
+                break
+            n = ALGS[alg][1]
+            digests[alg] = data[o:o + n]
+            o += n
+        if not ok or o + 4 > len(data):
+            break
+        size = u32(data, o)
+        o += 4 + size
+        yield pcr, etype, digests
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("log", type=Path)
+    ap.add_argument("--bank", default="sha256", choices=[a[0] for a in ALGS.values()])
+    ap.add_argument("--max-pcr", type=int, default=7)
+    ap.add_argument("--events", action="store_true")
+    args = ap.parse_args()
+
+    alg_id = next(k for k, v in ALGS.items() if v[0] == args.bank)
+    name, dlen, ctor = ALGS[alg_id]
+
+    def reset_value(i):
+        return (b"\xff" if 17 <= i <= 22 else b"\x00") * dlen
+
+    pcrs = {i: reset_value(i) for i in range(24)}
+    counts = {i: 0 for i in range(24)}
+    total = 0
+
+    for pcr, etype, digests in parse(args.log.read_bytes()):
+        total += 1
+        # EV_NO_ACTION is informational and never extended.
+        if etype == 0x00000003 or pcr > 23:
+            continue
+        d = digests.get(alg_id)
+        if d is None:
+            continue
+        pcrs[pcr] = ctor(pcrs[pcr] + d).digest()
+        counts[pcr] += 1
+        if args.events and pcr <= args.max_pcr:
+            print(f"  PCR{pcr:<2} {EVENT_TYPES.get(etype, hex(etype)):<34} "
+                  f"{d.hex()[:32]}…")
+
+    print(f"log:    {args.log.name}")
+    print(f"events: {total}   bank: {name}\n")
+    print(f"{'PCR':<5}{'extends':>8}  value")
+    for i in range(args.max_pcr + 1):
+        mark = "" if counts[i] else "   (never extended)"
+        print(f"{i:<5}{counts[i]:>8}  {pcrs[i].hex()}{mark}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

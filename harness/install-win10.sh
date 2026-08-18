@@ -23,7 +23,12 @@ STATE="$PWD/harness/state/win10"
 mkdir -p "$STATE/shots"
 : > "$STATE/serial.log"
 
-setsid nohup ./harness/t1-qemu.sh \
+# LAUNCH_PREFIX exists so the VM can be started through `sudo -n -u $USER`,
+# which re-initialises supplementary groups. After `usermod -aG kvm`, the
+# running login session still lacks the group until it is recreated; going
+# through sudo picks it up without restarting WSL. -cpu stays pinned either
+# way, so PCRs from a KVM install remain comparable to a TCG run.
+setsid nohup ${LAUNCH_PREFIX:-} ./harness/t1-qemu.sh \
   --state "$STATE" \
   --disk "$STATE/disk.qcow2" \
   --cdrom "$PWD/harness/iso/Win10_21H1_English_x64.iso" \
