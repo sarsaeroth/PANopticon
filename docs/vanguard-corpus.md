@@ -15,6 +15,7 @@ control without the binaries themselves being in it.
 vanguard/binaries/
   *.exe *.sys *.dll          2026-05-14 corpus (migrated from ~/cerg/vanguard)
   Logs/                      22 runtime logs, Apr-May 2026
+  2026-06-23/                vgrl.dll only, from C:\Riot Games\Riot Client\
   2026-08-04/                snapshot of the live host install
     *.exe *.sys *.dll *.ico
     Logs/                    218 runtime logs, through 2026-08-17
@@ -96,3 +97,43 @@ moved. That distribution is itself a pointer at where recent development went.
 
 It also means Stratum-C work (PLAN.md §4, Phase 5) can target the current
 shipping build rather than a stale one.
+
+
+## Search for older builds (2026-08-17)
+
+Swept this machine for Vanguard versions predating the 2026-05-14 corpus.
+**No older `vgk.sys` exists anywhere reachable.** Checked and empty:
+
+- `C:\Windows\System32\DriverStore\FileRepository` — no Vanguard package.
+  Expected: Vanguard is a service driver installed to Program Files, not a PnP
+  driver package, so the DriverStore never holds it.
+- `C:\Windows.old` — absent. `$Recycle.Bin` — no Vanguard artifacts.
+- `System Volume Information` (restore points / shadow copies) — ACL-denied.
+- `Amcache.hve` and `Prefetch` — inaccessible from WSL; these would have given a
+  version *timeline* (Amcache records SHA1 per executed PE) even without binaries.
+- `home.tar.gz` / `datadisk.tar.gz` / `datasets.tar.gz` — the only Vanguard paths
+  in any manifest are `PANopticon/vanguard/binaries/*`, i.e. the same 2026-05-14
+  corpus already held. The VM contained nothing older.
+
+**One new build point was recovered:** `C:\Riot Games\Riot Client\vgrl.dll`,
+dated 2026-06-23, `c11770bbd96ad337…`, 3,269,464 bytes — between the May and
+August copies. The Riot Client ships its own `vgrl.dll` separately from the
+Vanguard install directory. Probed: same regime as its neighbours (`.text` and
+`.stub0` not file-backed, `.stub1` native, no dispatch table). `.text` virtual
+size grows 62,368 → 142,388 → 155,844 across the three dates.
+
+Also present but not Vanguard: `C:\Riot Games\Riot Client.old\
+RiotClientServices.exe.old.old`, 75.6 MB, dated 2026-04-02 — the oldest Riot
+artifact on the machine.
+
+## The runtime logs are encrypted
+
+Both `vgc_*.log` and `vgk_*.log` open with the magic `pvpv` followed by
+high-entropy data in repeating block structure. They are not plaintext. The
+vault's note that `Logs/` is "useful as ground-truth signal" assumes readable
+logs and needs revising.
+
+This is a tractable target rather than a dead end: `log-uploader.exe` is one of
+the four **unprotected** binaries in the corpus (ordinary compiled code, ~19%
+branch density, no MBA) and its whole job is handling these files. The log format
+and key derivation should be readable straight out of its disassembly.
