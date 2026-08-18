@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""Minimal QMP client for driving a running harness VM.
+
+This is the scripted half of the inspection loop: snapshot, dump memory, read
+guest state at a chosen moment. The gdbstub (--debug) covers breakpoints and
+single-stepping; this covers everything QEMU exposes through its monitor.
+
+Under PANDA these become replay operations rather than live ones, but the
+vocabulary carries over, so scripts written against this keep working.
+
+Usage:
+    qmp.py SOCK status
+    qmp.py SOCK screendump out.ppm         # watch an unattended install
+    qmp.py SOCK savevm  <name>             # snapshot (needs a qcow2 disk)
+    qmp.py SOCK loadvm  <name>
+    qmp.py SOCK pmemsave <addr> <size> <file>   # guest *physical* memory
+    qmp.py SOCK memsave  <addr> <size> <file>   # guest *virtual*, current CPU
+    qmp.py SOCK hmp "<monitor command>"    # anything not wrapped above
+    qmp.py SOCK raw '{"execute":"query-cpus-fast"}'
+"""
+
+import json
+import socket
+import sys
+
+
+class QMP:
+    def __init__(self, path: str, timeout: float = 10.0):
+        self.s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        # Without a timeout any command that gets no reply hangs the caller
+        # forever. 'quit' is exactly such a command: QEMU exits rather than
+        # answering, and so does anything issued to a VM that has already died.
+        self.s.settimeout(timeout)
+        self.s.connect(path)
+        self.f = self.s.makefile("rw", encoding="utf-8", newline="\n")
+        self.greeting = json.loads(self.f.readline())
+        self.cmd("qmp_capabilities")
+
+    def cmd(self, execute: str, **args) -> dict:
+        msg = {"execute": execute}
+        if args:
+            msg["arguments"] = args
+        self.f.write(json.dumps(msg) + "\n")
+        self.f.flush()
+        # Commands that tear the VM down never produce a reply.
+        if execute in ("quit", "system_powerdown"):
+            return {}
+        # Events may interleave with the reply; skip them.
+        while True:
+            try:
+                line = self.f.readline()
+            except (socket.timeout, TimeoutError):
+                raise RuntimeError(f"no QMP reply to {execute!r} within timeout")
+            if not line:
+                raise RuntimeError("QMP connection closed")
+            r = json.loads(line)
+            if "event" in r:
+                continue
+            if "error" in r:
+                raise RuntimeError(r["error"].get("desc", str(r["error"])))
+            return r.get("return", {})
+
+    def hmp(self, line: str) -> str:
+        return self.cmd("human-monitor-command", **{"command-line": line})
+
+
+def main() -> int:
+    if len(sys.argv) < 3:
+        print(__doc__)
+        return 2
+    sock, op, rest = sys.argv[1], sys.argv[2], sys.argv[3:]
+    q = QMP(sock)
+
+    if op == "status":
+        st = q.cmd("query-status")
+        print(f"running={st.get('running')}  status={st.get('status')}")
+        for c in q.cmd("query-cpus-fast"):
+            print(f"  cpu {c.get('cpu-index')}  {c.get('target')}  thread={c.get('thread-id')}")
+        print(q.hmp("info registers").split("\n")[0] if st.get("status") == "paused" else "", end="")
+    elif op == "screendump":
+        q.cmd("screendump", filename=rest[0])
+        print(f"wrote {rest[0]}")
+    elif op in ("savevm", "loadvm"):
+        print(q.hmp(f"{op} {rest[0]}").strip() or f"{op} {rest[0]}: ok")
+    elif op == "pmemsave":
+        addr, size, path = int(rest[0], 0), int(rest[1], 0), rest[2]
+        q.cmd("pmemsave", val=addr, size=size, filename=path)
+        print(f"wrote {size} bytes of guest physical memory from 0x{addr:x} to {path}")
+    elif op == "memsave":
+        addr, size, path = int(rest[0], 0), int(rest[1], 0), rest[2]
+        q.cmd("memsave", val=addr, size=size, filename=path)
+        print(f"wrote {size} bytes of guest virtual memory from 0x{addr:x} to {path}")
+    elif op == "hmp":
+        line = " ".join(rest)
+        if line.strip() in ("quit", "q"):
+            q.cmd("quit")
+            print("quit sent")
+        else:
+            print(q.hmp(line))
+    elif op == "raw":
+        msg = json.loads(rest[0])
+        print(json.dumps(q.cmd(msg["execute"], **msg.get("arguments", {})), indent=2))
+    else:
+        print(f"unknown op {op!r}")
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

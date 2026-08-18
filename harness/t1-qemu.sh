@@ -82,8 +82,10 @@ ARGS=(
   -display none
   -serial file:"$STATE/serial.log"
   -qmp unix:"$STATE/qmp.sock",server=on,wait=off
-  -no-reboot
 )
+# Windows Setup reboots several times; -no-reboot would end the run at the
+# first one. Opt-in, for smoke tests that should stop at firmware.
+[[ "${NO_REBOOT:-0}" == 1 ]] && ARGS+=(-no-reboot)
 # q35 exposes SATA through an AHCI controller; Windows 10 has an inbox AHCI
 # driver, so no virtio media is needed at install time.
 if [[ -n "$DISK" || -n "$CDROM" || -n "$UNATTEND" ]]; then
@@ -91,10 +93,10 @@ if [[ -n "$DISK" || -n "$CDROM" || -n "$UNATTEND" ]]; then
 fi
 [[ -n "$DISK" ]] && ARGS+=(
   -drive file="$DISK",if=none,id=hd0,format=qcow2,cache=writeback
-  -device ide-hd,drive=hd0,bus=ahci.0)
+  -device ide-hd,drive=hd0,bus=ahci.0,bootindex=0)
 [[ -n "$CDROM" ]] && ARGS+=(
   -drive file="$CDROM",if=none,id=cd0,media=cdrom,readonly=on
-  -device ide-cd,drive=cd0,bus=ahci.1,bootindex=0)
+  -device ide-cd,drive=cd0,bus=ahci.1,bootindex=1)
 # Windows Setup scans attached media for autounattend.xml at the root.
 [[ -n "$UNATTEND" ]] && ARGS+=(
   -drive file="$UNATTEND",if=none,id=cd1,media=cdrom,readonly=on

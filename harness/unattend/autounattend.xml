@@ -81,6 +81,14 @@
       </ImageInstall>
 
       <UserData>
+        <!-- Must be PRESENT with an empty Key to take the "I don't have a
+             product key" path. Omitting it makes Setup stop with "Windows
+             cannot read the ProductKey setting from the unattend answer
+             file" and fall back to interactive. -->
+        <ProductKey>
+          <Key></Key>
+          <WillShowUI>Never</WillShowUI>
+        </ProductKey>
         <AcceptEula>true</AcceptEula>
         <FullName>panopticon</FullName>
         <Organization>panopticon</Organization>
