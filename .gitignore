@@ -36,3 +36,6 @@ dist/
 
 # Harness run state (TPM NVRAM, OVMF vars, sockets, logs)
 harness/state/
+
+# Installation media
+harness/iso/

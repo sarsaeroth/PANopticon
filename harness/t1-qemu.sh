@@ -12,13 +12,15 @@
 #
 # Usage:
 #   t1-qemu.sh [--state DIR] [--disk IMG] [--cdrom ISO] [--debug] [--mem N] [-- ...]
+#     --accel   tcg (default) or kvm. Install under kvm for speed, then run the
+#               same disk under tcg for analysis — -cpu is pinned either way.
 #     --debug   halt at reset and expose the gdbstub on :1234 (breakpoint loop)
 #     anything after -- is passed through to QEMU verbatim
 
 set -euo pipefail
 
 STATE="${PWD}/harness/state/default"
-DISK=""; CDROM=""; DEBUG=0; MEM=4096
+DISK=""; CDROM=""; DEBUG=0; MEM=4096; ACCEL=tcg; SMP=2; UNATTEND=""
 PASSTHRU=()
 
 while [[ $# -gt 0 ]]; do
@@ -27,6 +29,9 @@ while [[ $# -gt 0 ]]; do
     --disk)  DISK="$2";  shift 2 ;;
     --cdrom) CDROM="$2"; shift 2 ;;
     --mem)   MEM="$2";   shift 2 ;;
+    --smp)   SMP="$2";   shift 2 ;;
+    --accel) ACCEL="$2"; shift 2 ;;
+    --unattend) UNATTEND="$2"; shift 2 ;;
     --debug) DEBUG=1;    shift ;;
     --)      shift; PASSTHRU=("$@"); break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -59,10 +64,14 @@ trap 'kill $SWTPM_PID 2>/dev/null || true' EXIT
 for _ in $(seq 1 50); do [[ -S "$STATE/swtpm.sock" ]] && break; sleep 0.1; done
 [[ -S "$STATE/swtpm.sock" ]] || { echo "swtpm socket never appeared; see $STATE/swtpm.log" >&2; exit 1; }
 
+# Keep -cpu identical across install and analysis. If the guest is installed
+# under KVM for speed and later run under TCG, a differing CPU model changes
+# CPUID, which changes what the firmware measures and therefore the PCRs.
 ARGS=(
   -machine q35,smm=on
-  -accel tcg
+  -accel "$ACCEL"
   -cpu qemu64
+  -smp "$SMP"
   -m "$MEM"
   -global driver=cfi.pflash01,property=secure,value=on
   -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE"
@@ -75,10 +84,24 @@ ARGS=(
   -qmp unix:"$STATE/qmp.sock",server=on,wait=off
   -no-reboot
 )
-[[ -n "$DISK"  ]] && ARGS+=(-drive file="$DISK",if=none,id=hd0,format=qcow2 -device ide-hd,drive=hd0,bus=ide.0)
-[[ -n "$CDROM" ]] && ARGS+=(-drive file="$CDROM",media=cdrom,readonly=on)
+# q35 exposes SATA through an AHCI controller; Windows 10 has an inbox AHCI
+# driver, so no virtio media is needed at install time.
+if [[ -n "$DISK" || -n "$CDROM" || -n "$UNATTEND" ]]; then
+  ARGS+=(-device ahci,id=ahci)
+fi
+[[ -n "$DISK" ]] && ARGS+=(
+  -drive file="$DISK",if=none,id=hd0,format=qcow2,cache=writeback
+  -device ide-hd,drive=hd0,bus=ahci.0)
+[[ -n "$CDROM" ]] && ARGS+=(
+  -drive file="$CDROM",if=none,id=cd0,media=cdrom,readonly=on
+  -device ide-cd,drive=cd0,bus=ahci.1,bootindex=0)
+# Windows Setup scans attached media for autounattend.xml at the root.
+[[ -n "$UNATTEND" ]] && ARGS+=(
+  -drive file="$UNATTEND",if=none,id=cd1,media=cdrom,readonly=on
+  -device ide-cd,drive=cd1,bus=ahci.2)
 [[ "$DEBUG" == 1 ]] && ARGS+=(-s -S)
 
 echo "state:   $STATE"
+echo "accel:   $ACCEL$([[ $ACCEL == tcg ]] && echo '  (emulated — required for PANDA record/replay)')"
 echo "gdbstub: $([[ $DEBUG == 1 ]] && echo 'tcp::1234 (halted at reset)' || echo disabled)"
 exec qemu-system-x86_64 "${ARGS[@]}" "${PASSTHRU[@]}"
