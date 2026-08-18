@@ -1,6 +1,6 @@
 ---
 date: 2026-08-17
-target: vgk.sys (1.18.2 / 1.18.5)
+target: full corpus (vgc.exe.old / 1.18.2 / 1.18.5)
 status: strong-evidence
 ---
 
@@ -122,3 +122,67 @@ is consistent across two builds three months apart.
   and the hackyboiz LLVM-IR approach. It is the primary problem, not downstream.
 - Re-run this determination per build. `vgc.exe` and `vgm.exe` also carry
   `.grfn1` and have not been characterized yet.
+
+
+---
+
+# Corpus-wide result
+
+`tools/vm_probe.py` run over every executable section of all 16 images, both
+builds plus the `.old` files. The discriminator for a bytecode VM is a dispatcher:
+indirect jumps through a scaled-index table (`tbl`) that control flow converges on
+(`top5%` high, `uniq` well below 1.0).
+
+**`tbl` is 0 in every executable section of every image in the corpus.** No
+handler-table dispatch anywhere. In every obfuscated section `uniq` is 1.00 —
+perfect scatter, the exact opposite of a dispatcher.
+
+## Four regimes
+
+**1. Unprotected native.** `vgtray.exe`, `vgtray.exe.old`, `log-uploader.exe`,
+`installer.exe`, `uninstall.exe`. Branch density 17-21%, MBA 5-6%, no `.grfn1`.
+Ordinary compiled code — analyzable in Ghidra today, no unpacking required.
+
+**2. MBA-mutated native code.** `.grfn1` and `.riot1` in `vgk.sys`, `vgc.exe`,
+`vgc.exe.old`; `.riot1` in `vgm.exe`. Branch density 0.3-0.9%, MBA 46-52%,
+`uniq` 1.00, `tbl` 0. Native x86-64 with boolean-arithmetic rewriting, chained in
+very long straight-line blocks.
+
+**3. Encrypted at rest (H = 8.00 exactly).** `vgc.exe` `.text` (all three
+builds), `vgm.exe` `.text` (both), `vgm.exe` `.grfn1` (both, 1.5 MB -> 14.9 MB),
+`vgrl.dll` `.stub1` (H 7.76). Decrypted at runtime; contents are not statically
+visible.
+
+**4. Not file-backed.** `vgrl.dll` `.text` and `.stub0` have `SizeOfRawData` = 0 —
+allocated, empty on disk, filled at runtime.
+
+## Answering "is any of it VM-protected, was any of it"
+
+**No, in everything we can see.** Across both builds and the `.old` binaries there
+is no dispatcher, no handler table, and no bytecode region.
+
+**`vgc.exe.old` is the oldest artifact held and shows the identical regime** —
+`.grfn1` at 46.1% MBA with `uniq` 1.00, `.text` encrypted at H = 8.00. So the
+answer to "was it ever" is also no, *within the corpus*.
+
+Two limits on that claim, stated precisely:
+
+- **Scope.** The corpus spans roughly three builds, all 2026 (`vgc.exe.old`,
+  1.18.2, 1.18.5). Older Vanguard is not held. Public reporting that Vanguard uses
+  VMProtect may well describe builds predating anything here, and the vault's
+  literature survey was written on that assumption.
+- **The encrypted regions are opaque.** For `vgc.exe` and `vgm.exe`, `.text` is
+  ciphertext at rest; a VM could exist inside and only materialize at runtime. For
+  those two, "no VM" is established for `.grfn1`/`.riot1` only.
+
+**`vgk.sys` is the strong case.** Its `.text` is not encrypted (H 6.89 / 7.39) and
+every executable section decodes. The whole image is statically visible, and none
+of it is virtualized. The headline target is MBA-mutated, not VM-protected.
+
+## Consequence
+
+Confirms and widens the Phase 2 / Track B finding above: no `vmp_dispatcher_detect`
+or `vm_pc_recover` target exists anywhere in this corpus. It also identifies the
+one genuinely dynamic requirement — regimes 3 and 4 decrypt at runtime, which is
+what a record/replay substrate is actually needed for. That is a T1 justification
+grounded in the target rather than in the plan.
