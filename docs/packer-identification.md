@@ -186,3 +186,72 @@ or `vm_pc_recover` target exists anywhere in this corpus. It also identifies the
 one genuinely dynamic requirement — regimes 3 and 4 decrypt at runtime, which is
 what a record/replay substrate is actually needed for. That is a T1 justification
 grounded in the target rather than in the plan.
+
+
+---
+
+# Correction (2026-08-17): sections are mixed, and `.text` is packed payload
+
+An earlier reading of this page said `vgk.sys` is "fully statically visible" and
+treated `.text` as a single homogeneous thing. Windowed entropy (4 KB windows
+sampled across each section) shows both claims were wrong.
+
+## `.riot1` is a shared protector runtime, not application code
+
+The first 32 bytes of `.riot1` are **byte-identical** across `vgk.sys`,
+`vgc.exe`, and `vgm.exe`:
+
+```
+4883ec28 4989c8 31c0 4883f820 741e c604 0400 48ffc0 ebf1 89c1 80e107 41b101
+```
+
+and all three are ~6.7 MB (6,688,768 / 6,725,632 / 6,709,248). The same
+statically-linked protector runtime is embedded in a kernel driver and two
+usermode executables. `.riot1` holds the entry point in all three. It is the
+packer, not the packed program.
+
+## Aggregate entropy hid that sections are internally mixed
+
+| image | section | window min | window max | spread | reading |
+|---|---|---:|---:|---:|---|
+| vgc.exe | `.text` | 7.951 | 7.964 | **0.013** | uniformly encrypted end to end |
+| vgc.exe | `.rdata` | 2.921 | 7.957 | 5.036 | mostly encrypted |
+| vgc.exe | `.grfn1` | 5.410 | 7.963 | 2.553 | **mixed**: encrypted blobs + MBA code |
+| vgk.sys | `.text` | 1.765 | 7.957 | **6.192** | **mixed**: plaintext code + encrypted regions |
+| vgk.sys | `.rdata` | 1.999 | 7.876 | 5.877 | mixed |
+| vgk.sys | `.grfn1` | 5.619 | 6.427 | **0.808** | uniformly MBA native code |
+
+## What this changes
+
+1. **`.text` in `vgc.exe`/`vgm.exe` is the packed payload.** Flat 7.95-7.96
+   across the whole section is ciphertext, not code. And it is not `.text` alone —
+   `.rdata`, `.data`, and `.pdata` are all at H = 8.00 aggregate. The *entire
+   original PE* is encrypted at rest and decrypted in place at runtime. What was
+   characterized as "MBA-mutated native code" in `.grfn1`/`.riot1` for these two
+   binaries is therefore largely the **protector's own runtime**. The application
+   code has never been observed.
+
+2. **`vgk.sys` is not fully visible either.** Its `.text` spans 1.765 to 7.957 —
+   plaintext routines (the `cpuid`/`rdtsc` probe) sit alongside encrypted regions.
+   The 8% "decode failure" that `vm_probe.py` reported for these sections was
+   those encrypted chunks; the sampler characterized the decodable remainder and
+   the aggregate label flattened the distinction.
+
+3. **The one claim that survives intact:** `vgk.sys` `.grfn1` — 62.6 MB, 91% of
+   the image — has a window spread of 0.808 and no encrypted regions. It is
+   uniformly MBA-obfuscated native x86-64, and the no-dispatcher result holds
+   there. "The driver body is mutated, not virtualized" stands. "The whole image
+   is visible" does not.
+
+## Consequence for targeting
+
+This *strengthens* the case that Vanguard needs dynamic analysis to see in full,
+and leaves the case that it is the wrong PANopticon target untouched. The
+unresolved content is encrypted payload requiring **unpacking** — a debugger or
+snapshot at the right moment. It does not require TPM emulation, VMX, or a
+Hyper-V hypercall surface. The import evidence is unchanged: nothing in the
+corpus imports `tbs.dll` or calls `Tbsi_*`, and `vgk.sys` links only BCrypt
+hash/verify plus `KeQueryPerformanceCounter`.
+
+`vm_probe.py` should report windowed entropy per section rather than one
+aggregate, so mixed sections cannot be mislabelled this way again.
