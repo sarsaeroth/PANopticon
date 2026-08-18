@@ -33,3 +33,6 @@ dist/
 .vscode/
 .idea/
 *.swp
+
+# Harness run state (TPM NVRAM, OVMF vars, sockets, logs)
+harness/state/
