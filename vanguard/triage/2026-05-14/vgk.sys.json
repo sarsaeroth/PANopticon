@@ -1,0 +1,298 @@
+{
+  "path": "vanguard/binaries/vgk.sys",
+  "name": "vgk.sys",
+  "size": 53793336,
+  "sha256": "2f0b8ead6d0daf9cf92696c5829ef53db4a07b002917766e9c10dd1ca4307f4b",
+  "machine": "IMAGE_FILE_MACHINE_AMD64",
+  "subsystem": "IMAGE_SUBSYSTEM_NATIVE",
+  "timestamp": 1777676726,
+  "image_base": 5368709120,
+  "entrypoint": 46915900,
+  "size_of_image": 53403648,
+  "sections": [
+    {
+      "name": ".text",
+      "vaddr": 4096,
+      "vsize": 652480,
+      "raw_offset": 1536,
+      "raw_size": 652800,
+      "flags": "r-x",
+      "entropy": 6.889
+    },
+    {
+      "name": "<unnamed>",
+      "vaddr": 659456,
+      "vsize": 4096,
+      "raw_offset": 654336,
+      "raw_size": 4096,
+      "flags": "r-x",
+      "entropy": 0.378
+    },
+    {
+      "name": "_ENTROPY",
+      "vaddr": 663552,
+      "vsize": 64,
+      "raw_offset": 658432,
+      "raw_size": 512,
+      "flags": "r-x",
+      "entropy": 0.0
+    },
+    {
+      "name": ".rdata",
+      "vaddr": 667648,
+      "vsize": 49072,
+      "raw_offset": 658944,
+      "raw_size": 49152,
+      "flags": "r--",
+      "entropy": 5.807
+    },
+    {
+      "name": ".data",
+      "vaddr": 716800,
+      "vsize": 83528,
+      "raw_offset": 708096,
+      "raw_size": 17408,
+      "flags": "rw-",
+      "entropy": 5.973
+    },
+    {
+      "name": ".pdata",
+      "vaddr": 802816,
+      "vsize": 9720,
+      "raw_offset": 725504,
+      "raw_size": 9728,
+      "flags": "r--",
+      "entropy": 7.98
+    },
+    {
+      "name": ".nt",
+      "vaddr": 815104,
+      "vsize": 16384,
+      "raw_offset": 735232,
+      "raw_size": 16384,
+      "flags": "rw-",
+      "entropy": 0.0
+    },
+    {
+      "name": ".edata",
+      "vaddr": 831488,
+      "vsize": 77,
+      "raw_offset": 751616,
+      "raw_size": 512,
+      "flags": "r--",
+      "entropy": 0.814
+    },
+    {
+      "name": "INIT",
+      "vaddr": 835584,
+      "vsize": 2738,
+      "raw_offset": 752128,
+      "raw_size": 3072,
+      "flags": "rw-",
+      "entropy": 4.875
+    },
+    {
+      "name": ".stub0",
+      "vaddr": 839680,
+      "vsize": 291704,
+      "raw_offset": 755200,
+      "raw_size": 291840,
+      "flags": "r-x",
+      "entropy": 6.606
+    },
+    {
+      "name": ".riot2",
+      "vaddr": 1134592,
+      "vsize": 1084,
+      "raw_offset": 1047040,
+      "raw_size": 1536,
+      "flags": "r--",
+      "entropy": 0.0
+    },
+    {
+      "name": ".rsrc",
+      "vaddr": 1138688,
+      "vsize": 23984,
+      "raw_offset": 1048576,
+      "raw_size": 24064,
+      "flags": "r--",
+      "entropy": 3.34
+    },
+    {
+      "name": ".grfn1",
+      "vaddr": 1163264,
+      "vsize": 45140308,
+      "raw_offset": 1072640,
+      "raw_size": 45140480,
+      "flags": "r-x",
+      "entropy": 6.072
+    },
+    {
+      "name": ".riot0",
+      "vaddr": 46305280,
+      "vsize": 401408,
+      "raw_offset": 46213120,
+      "raw_size": 397824,
+      "flags": "rw-",
+      "entropy": 5.492
+    },
+    {
+      "name": ".riot1",
+      "vaddr": 46706688,
+      "vsize": 6692864,
+      "raw_offset": 46610944,
+      "raw_size": 6690816,
+      "flags": "r-x",
+      "entropy": 6.449
+    },
+    {
+      "name": ".reloc",
+      "vaddr": 53399552,
+      "vsize": 4096,
+      "raw_offset": 53301760,
+      "raw_size": 1536,
+      "flags": "r--",
+      "entropy": 4.495
+    }
+  ],
+  "imports": {
+    "cng.sys": [
+      "BCryptCloseAlgorithmProvider",
+      "BCryptCreateHash",
+      "BCryptDestroyHash",
+      "BCryptFinishHash",
+      "BCryptGetProperty",
+      "BCryptHashData",
+      "BCryptImportKeyPair",
+      "BCryptOpenAlgorithmProvider",
+      "BCryptVerifySignature"
+    ],
+    "ntoskrnl.exe": [
+      "ExAllocatePoolWithTag",
+      "ExFreePoolWithTag",
+      "ExGetPreviousMode",
+      "ExInitializeRundownProtection",
+      "ExSystemTimeToLocalTime",
+      "ExWaitForRundownProtectionRelease",
+      "IoAllocateWorkItem",
+      "IoCreateFileEx",
+      "IoFileObjectType",
+      "IoFreeMdl",
+      "IoGetCurrentProcess",
+      "IoInitializeWorkItem",
+      "IoQueryFileInformation",
+      "IoQueueWorkItem",
+      "KeAcquireGuardedMutex",
+      "KeAcquireSpinLockAtDpcLevel",
+      "KeAcquireSpinLockRaiseToDpc",
+      "KeAreAllApcsDisabled",
+      "KeBugCheckEx",
+      "KeDeregisterBugCheckReasonCallback",
+      "KeGetCurrentIrql",
+      "KeInitializeApc",
+      "KeInitializeDpc",
+      "KeInitializeGuardedMutex",
+      "KeInitializeMutant",
+      "KeInitializeMutex",
+      "KeInitializeSpinLock",
+      "KeInitializeTimer",
+      "KeInsertQueueApc",
+      "KeIpiGenericCall",
+      "KeLowerIrql",
+      "KeNumberProcessors",
+      "KeQuerySystemTimePrecise",
+      "KeRegisterBugCheckReasonCallback",
+      "KeReleaseGuardedMutex",
+      "KeReleaseMutex",
+      "KeReleaseSpinLock",
+      "KeReleaseSpinLockFromDpcLevel",
+      "KeSetTimer",
+      "KfRaiseIrql",
+      "MmAllocatePagesForMdl",
+      "MmFreePagesFromMdl",
+      "MmHighestUserAddress",
+      "MmMapLockedPagesSpecifyCache",
+      "MmUnmapLockedPages",
+      "ObReferenceObjectByHandle",
+      "ObfDereferenceObject",
+      "ProbeForRead",
+      "RtlDuplicateUnicodeString",
+      "RtlInitUnicodeString",
+      "RtlMultiByteToUnicodeN",
+      "RtlPcToFileHeader",
+      "RtlPrefixUnicodeString",
+      "RtlTimeToTimeFields",
+      "ZwClose",
+      "ZwFlushBuffersFile",
+      "ZwOpenDirectoryObject",
+      "ZwQueryDirectoryObject",
+      "ZwQuerySystemInformation",
+      "ZwReadFile",
+      "ZwTerminateProcess",
+      "ZwWriteFile",
+      "__C_specific_handler",
+      "_snprintf_s",
+      "_vsnwprintf",
+      "strchr",
+      "strcmp",
+      "strcpy_s",
+      "strncpy_s",
+      "strnlen",
+      "swprintf_s",
+      "vswprintf_s",
+      "wcscat_s",
+      "wcscpy_s",
+      "wcslen"
+    ],
+    "HAL.dll": [
+      "KeQueryPerformanceCounter"
+    ]
+  },
+  "exports": [
+    {
+      "name": "Egg",
+      "ordinal": 1,
+      "rva": 53227216
+    },
+    {
+      "name": "Egg2",
+      "ordinal": 2,
+      "rva": 53227232
+    }
+  ],
+  "debug": [
+    {
+      "type": "IMAGE_DEBUG_TYPE_CODEVIEW",
+      "pdb": "https://imgur.com/a/PiWvsB0",
+      "age": 1
+    },
+    {
+      "type": "IMAGE_DEBUG_TYPE_POGO"
+    },
+    {
+      "type": "IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS"
+    }
+  ],
+  "signature": {
+    "present": true,
+    "offset": 53303296,
+    "size": 490040
+  },
+  "overlay": {
+    "offset": 53303296,
+    "size": 490040
+  },
+  "protector": {
+    "named_sections": [],
+    "high_entropy_sections": [
+      {
+        "name": ".pdata",
+        "entropy": 7.98,
+        "vsize": 9720
+      }
+    ],
+    "executable_sections": 6,
+    "import_count": 85,
+    "sparse_imports": false
+  }
+}

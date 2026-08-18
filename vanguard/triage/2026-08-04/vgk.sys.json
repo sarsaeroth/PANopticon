@@ -1,0 +1,343 @@
+{
+  "path": "vanguard/binaries/2026-08-04/vgk.sys",
+  "name": "vgk.sys",
+  "size": 71811416,
+  "sha256": "e9425d17bcf0656af3336702f0b2fbf144b95a188720ff14331c0943926a1576",
+  "machine": "IMAGE_FILE_MACHINE_AMD64",
+  "subsystem": "IMAGE_SUBSYSTEM_NATIVE",
+  "timestamp": 1785900731,
+  "image_base": 5368709120,
+  "entrypoint": 64921916,
+  "size_of_image": 71405568,
+  "sections": [
+    {
+      "name": ".text",
+      "vaddr": 4096,
+      "vsize": 995429,
+      "raw_offset": 1536,
+      "raw_size": 995840,
+      "flags": "r-x",
+      "entropy": 7.393
+    },
+    {
+      "name": "<unnamed>",
+      "vaddr": 1003520,
+      "vsize": 4096,
+      "raw_offset": 997376,
+      "raw_size": 4096,
+      "flags": "r-x",
+      "entropy": 0.378
+    },
+    {
+      "name": "_ENTROPY",
+      "vaddr": 1007616,
+      "vsize": 64,
+      "raw_offset": 1001472,
+      "raw_size": 512,
+      "flags": "r-x",
+      "entropy": 0.0
+    },
+    {
+      "name": ".rdata",
+      "vaddr": 1011712,
+      "vsize": 56560,
+      "raw_offset": 1001984,
+      "raw_size": 56832,
+      "flags": "r--",
+      "entropy": 5.69
+    },
+    {
+      "name": ".data",
+      "vaddr": 1069056,
+      "vsize": 226712,
+      "raw_offset": 1058816,
+      "raw_size": 17408,
+      "flags": "rw-",
+      "entropy": 5.972
+    },
+    {
+      "name": ".pdata",
+      "vaddr": 1298432,
+      "vsize": 12192,
+      "raw_offset": 1076224,
+      "raw_size": 12288,
+      "flags": "r--",
+      "entropy": 7.978
+    },
+    {
+      "name": ".NT",
+      "vaddr": 1310720,
+      "vsize": 24576,
+      "raw_offset": 1088512,
+      "raw_size": 24576,
+      "flags": "rw-",
+      "entropy": 0.0
+    },
+    {
+      "name": ".edata",
+      "vaddr": 1335296,
+      "vsize": 77,
+      "raw_offset": 1113088,
+      "raw_size": 512,
+      "flags": "r--",
+      "entropy": 0.814
+    },
+    {
+      "name": "INIT",
+      "vaddr": 1339392,
+      "vsize": 4088,
+      "raw_offset": 1113600,
+      "raw_size": 4096,
+      "flags": "rw-",
+      "entropy": 5.237
+    },
+    {
+      "name": ".stub0",
+      "vaddr": 1343488,
+      "vsize": 258804,
+      "raw_offset": 1117696,
+      "raw_size": 259072,
+      "flags": "r-x",
+      "entropy": 6.697
+    },
+    {
+      "name": ".riot2",
+      "vaddr": 1605632,
+      "vsize": 1264,
+      "raw_offset": 1376768,
+      "raw_size": 1536,
+      "flags": "r--",
+      "entropy": 0.0
+    },
+    {
+      "name": ".rsrc",
+      "vaddr": 1609728,
+      "vsize": 23980,
+      "raw_offset": 1378304,
+      "raw_size": 24064,
+      "flags": "r--",
+      "entropy": 3.34
+    },
+    {
+      "name": ".grfn1",
+      "vaddr": 1634304,
+      "vsize": 62576664,
+      "raw_offset": 1402368,
+      "raw_size": 62577152,
+      "flags": "r-x",
+      "entropy": 6.074
+    },
+    {
+      "name": ".riot0",
+      "vaddr": 64212992,
+      "vsize": 499712,
+      "raw_offset": 63979520,
+      "raw_size": 497152,
+      "flags": "rw-",
+      "entropy": 5.879
+    },
+    {
+      "name": ".riot1",
+      "vaddr": 64712704,
+      "vsize": 6688768,
+      "raw_offset": 64476672,
+      "raw_size": 6686208,
+      "flags": "r-x",
+      "entropy": 6.453
+    },
+    {
+      "name": ".reloc",
+      "vaddr": 71401472,
+      "vsize": 4096,
+      "raw_offset": 71162880,
+      "raw_size": 1536,
+      "flags": "r--",
+      "entropy": 4.914
+    }
+  ],
+  "imports": {
+    "cng.sys": [
+      "BCryptCloseAlgorithmProvider",
+      "BCryptCreateHash",
+      "BCryptDestroyHash",
+      "BCryptFinishHash",
+      "BCryptGetProperty",
+      "BCryptHashData",
+      "BCryptImportKeyPair",
+      "BCryptOpenAlgorithmProvider",
+      "BCryptVerifySignature"
+    ],
+    "ntoskrnl.exe": [
+      "DbgPrintEx",
+      "ExAcquirePushLockExclusiveEx",
+      "ExAcquireRundownProtection",
+      "ExAcquireRundownProtectionCacheAwareEx",
+      "ExAllocateCacheAwareRundownProtection",
+      "ExAllocatePoolWithTag",
+      "ExEventObjectType",
+      "ExFreeCacheAwareRundownProtection",
+      "ExFreePoolWithTag",
+      "ExGetPreviousMode",
+      "ExInitializePushLock",
+      "ExInitializeRundownProtection",
+      "ExReleasePushLockExclusiveEx",
+      "ExReleaseRundownProtection",
+      "ExReleaseRundownProtectionCacheAwareEx",
+      "ExSystemTimeToLocalTime",
+      "ExWaitForRundownProtectionRelease",
+      "ExWaitForRundownProtectionReleaseCacheAware",
+      "IoAllocateMdl",
+      "IoAllocateWorkItem",
+      "IoCreateFileEx",
+      "IoFileObjectType",
+      "IoFreeMdl",
+      "IoGetCurrentProcess",
+      "IoInitializeWorkItem",
+      "IoQueryFileInformation",
+      "IoQueueWorkItem",
+      "KeAcquireGuardedMutex",
+      "KeAcquireSpinLockAtDpcLevel",
+      "KeAcquireSpinLockRaiseToDpc",
+      "KeAreAllApcsDisabled",
+      "KeBugCheckEx",
+      "KeCancelTimer",
+      "KeClearEvent",
+      "KeDelayExecutionThread",
+      "KeDeregisterBugCheckReasonCallback",
+      "KeEnterCriticalRegion",
+      "KeGetCurrentIrql",
+      "KeGetCurrentProcessorNumberEx",
+      "KeInitializeApc",
+      "KeInitializeDpc",
+      "KeInitializeEvent",
+      "KeInitializeGuardedMutex",
+      "KeInitializeMutant",
+      "KeInitializeMutex",
+      "KeInitializeSpinLock",
+      "KeInitializeTimer",
+      "KeInitializeTimerEx",
+      "KeInsertQueueApc",
+      "KeIpiGenericCall",
+      "KeLeaveCriticalRegion",
+      "KeLowerIrql",
+      "KeNumberProcessors",
+      "KeQueryActiveProcessorCountEx",
+      "KeQuerySystemTimePrecise",
+      "KeRegisterBugCheckReasonCallback",
+      "KeReleaseGuardedMutex",
+      "KeReleaseMutex",
+      "KeReleaseSpinLock",
+      "KeReleaseSpinLockFromDpcLevel",
+      "KeSetEvent",
+      "KeSetTimer",
+      "KeSetTimerEx",
+      "KeStackAttachProcess",
+      "KeUnstackDetachProcess",
+      "KeWaitForMultipleObjects",
+      "KeWaitForSingleObject",
+      "KfRaiseIrql",
+      "MmAllocatePagesForMdl",
+      "MmBuildMdlForNonPagedPool",
+      "MmFreePagesFromMdl",
+      "MmGetSystemRoutineAddress",
+      "MmHighestUserAddress",
+      "MmMapLockedPagesSpecifyCache",
+      "MmUnmapLockedPages",
+      "ObReferenceObjectByHandle",
+      "ObReferenceObjectByPointer",
+      "ObfDereferenceObject",
+      "ObfReferenceObject",
+      "ProbeForRead",
+      "ProbeForWrite",
+      "PsCreateSystemThread",
+      "PsGetCurrentProcessId",
+      "PsGetCurrentThreadId",
+      "PsTerminateSystemThread",
+      "PsThreadType",
+      "RtlCompareMemory",
+      "RtlDuplicateUnicodeString",
+      "RtlFreeUnicodeString",
+      "RtlInitUnicodeString",
+      "RtlMultiByteToUnicodeN",
+      "RtlPcToFileHeader",
+      "RtlPrefixUnicodeString",
+      "RtlTimeToTimeFields",
+      "ZwClose",
+      "ZwFlushBuffersFile",
+      "ZwOpenDirectoryObject",
+      "ZwQueryDirectoryObject",
+      "ZwQuerySystemInformation",
+      "ZwReadFile",
+      "ZwTerminateProcess",
+      "ZwWriteFile",
+      "__C_specific_handler",
+      "_snprintf_s",
+      "_vsnwprintf",
+      "strchr",
+      "strcmp",
+      "strcpy_s",
+      "strncpy_s",
+      "strnlen",
+      "swprintf_s",
+      "vswprintf_s",
+      "wcscat_s",
+      "wcscpy_s",
+      "wcslen"
+    ],
+    "HAL.dll": [
+      "KeQueryPerformanceCounter"
+    ]
+  },
+  "exports": [
+    {
+      "name": "Egg",
+      "ordinal": 1,
+      "rva": 71233232
+    },
+    {
+      "name": "Egg2",
+      "ordinal": 2,
+      "rva": 71233248
+    }
+  ],
+  "debug": [
+    {
+      "type": "IMAGE_DEBUG_TYPE_CODEVIEW",
+      "pdb": "https://imgur.com/a/PiWvsB0",
+      "age": 1
+    },
+    {
+      "type": "IMAGE_DEBUG_TYPE_POGO"
+    },
+    {
+      "type": "IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS"
+    }
+  ],
+  "signature": {
+    "present": true,
+    "offset": 71164416,
+    "size": 647000
+  },
+  "overlay": {
+    "offset": 71164416,
+    "size": 647000
+  },
+  "protector": {
+    "named_sections": [],
+    "high_entropy_sections": [
+      {
+        "name": ".text",
+        "entropy": 7.393,
+        "vsize": 995429
+      },
+      {
+        "name": ".pdata",
+        "entropy": 7.978,
+        "vsize": 12192
+      }
+    ],
+    "executable_sections": 6,
+    "import_count": 125,
+    "sparse_imports": false
+  }
+}

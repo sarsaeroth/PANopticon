@@ -1,0 +1,212 @@
+{
+  "path": "vanguard/binaries/2026-08-04/vgrl.dll",
+  "name": "vgrl.dll",
+  "size": 3281352,
+  "sha256": "ba357a2c983f0ae1392d15fcb2e01669783b1132b6f914c9964b8d439657f58f",
+  "machine": "IMAGE_FILE_MACHINE_AMD64",
+  "subsystem": "IMAGE_SUBSYSTEM_WINDOWS_CUI",
+  "timestamp": 1785900851,
+  "image_base": 6442450944,
+  "entrypoint": 3126159,
+  "size_of_image": 4997120,
+  "sections": [
+    {
+      "name": ".text",
+      "vaddr": 4096,
+      "vsize": 155844,
+      "raw_offset": 0,
+      "raw_size": 0,
+      "flags": "r-x",
+      "entropy": 0.0
+    },
+    {
+      "name": ".rdata",
+      "vaddr": 163840,
+      "vsize": 66394,
+      "raw_offset": 0,
+      "raw_size": 0,
+      "flags": "r--",
+      "entropy": 0.0
+    },
+    {
+      "name": ".data",
+      "vaddr": 233472,
+      "vsize": 12000,
+      "raw_offset": 0,
+      "raw_size": 0,
+      "flags": "rw-",
+      "entropy": 0.0
+    },
+    {
+      "name": ".pdata",
+      "vaddr": 245760,
+      "vsize": 6528,
+      "raw_offset": 0,
+      "raw_size": 0,
+      "flags": "r--",
+      "entropy": 0.0
+    },
+    {
+      "name": ".fptable",
+      "vaddr": 253952,
+      "vsize": 256,
+      "raw_offset": 0,
+      "raw_size": 0,
+      "flags": "rw-",
+      "entropy": 0.0
+    },
+    {
+      "name": ".stub0",
+      "vaddr": 258048,
+      "vsize": 1489580,
+      "raw_offset": 0,
+      "raw_size": 0,
+      "flags": "r-x",
+      "entropy": 0.0
+    },
+    {
+      "name": ".stub1",
+      "vaddr": 1748992,
+      "vsize": 3238520,
+      "raw_offset": 1024,
+      "raw_size": 3238912,
+      "flags": "r-x",
+      "entropy": 7.763
+    },
+    {
+      "name": ".reloc",
+      "vaddr": 4988928,
+      "vsize": 172,
+      "raw_offset": 3239936,
+      "raw_size": 512,
+      "flags": "r--",
+      "entropy": 1.795
+    },
+    {
+      "name": ".rsrc",
+      "vaddr": 4993024,
+      "vsize": 1413,
+      "raw_offset": 3240448,
+      "raw_size": 1536,
+      "flags": "r--",
+      "entropy": 3.987
+    }
+  ],
+  "imports": {
+    "ntdll.dll": [
+      "RtlLookupFunctionEntry"
+    ],
+    "KERNEL32.dll": [
+      "AssignProcessToJobObject",
+      "ExitProcess",
+      "FreeLibrary",
+      "GetModuleFileNameW",
+      "GetModuleHandleA",
+      "GetProcAddress",
+      "GetProcessAffinityMask",
+      "LoadLibraryA",
+      "LocalAlloc",
+      "LocalFree",
+      "SetProcessAffinityMask",
+      "SetThreadAffinityMask",
+      "Sleep"
+    ],
+    "ADVAPI32.dll": [
+      "QueryServiceConfigW"
+    ],
+    "USER32.dll": [
+      "GetProcessWindowStation",
+      "GetUserObjectInformationW"
+    ]
+  },
+  "exports": [
+    {
+      "name": null,
+      "ordinal": 1337,
+      "rva": 37712
+    },
+    {
+      "name": null,
+      "ordinal": 1338,
+      "rva": 38000
+    },
+    {
+      "name": null,
+      "ordinal": 1339,
+      "rva": 38208
+    },
+    {
+      "name": null,
+      "ordinal": 1340,
+      "rva": 38432
+    },
+    {
+      "name": null,
+      "ordinal": 1341,
+      "rva": 39296
+    },
+    {
+      "name": null,
+      "ordinal": 1342,
+      "rva": 41040
+    },
+    {
+      "name": null,
+      "ordinal": 1343,
+      "rva": 41792
+    },
+    {
+      "name": null,
+      "ordinal": 1344,
+      "rva": 39312
+    },
+    {
+      "name": null,
+      "ordinal": 1345,
+      "rva": 40400
+    },
+    {
+      "name": null,
+      "ordinal": 1346,
+      "rva": 39664
+    }
+  ],
+  "debug": [
+    {
+      "type": "IMAGE_DEBUG_TYPE_CODEVIEW",
+      "pdb": "https://imgur.com/a/PiWvsB0",
+      "age": 1
+    },
+    {
+      "type": "IMAGE_DEBUG_TYPE_VC_FEATURE"
+    },
+    {
+      "type": "IMAGE_DEBUG_TYPE_POGO"
+    },
+    {
+      "type": "IMAGE_DEBUG_TYPE_ILTCG"
+    }
+  ],
+  "signature": {
+    "present": true,
+    "offset": 3241984,
+    "size": 39368
+  },
+  "overlay": {
+    "offset": 3241984,
+    "size": 39368
+  },
+  "protector": {
+    "named_sections": [],
+    "high_entropy_sections": [
+      {
+        "name": ".stub1",
+        "entropy": 7.763,
+        "vsize": 3238520
+      }
+    ],
+    "executable_sections": 3,
+    "import_count": 17,
+    "sparse_imports": true
+  }
+}
