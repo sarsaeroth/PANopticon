@@ -1,5 +1,5 @@
 diff --git a/backends/tpm/tpm_backend.c b/backends/tpm/tpm_backend.c
-index 8cf8004..399ee8b 100644
+index 8cf8004..9005029 100644
 --- a/backends/tpm/tpm_backend.c
 +++ b/backends/tpm/tpm_backend.c
 @@ -20,6 +20,8 @@
@@ -11,7 +11,7 @@ index 8cf8004..399ee8b 100644
  #include "qemu/error-report.h"
  
  static void tpm_backend_request_completed(void *opaque, int ret)
-@@ -107,6 +109,43 @@ void tpm_backend_deliver_request(TPMBackend *s, TPMBackendCmd *cmd)
+@@ -107,6 +109,44 @@ void tpm_backend_deliver_request(TPMBackend *s, TPMBackendCmd *cmd)
  
      s->cmd = cmd;
      object_ref(OBJECT(s));
@@ -35,7 +35,7 @@ index 8cf8004..399ee8b 100644
 +     * same answer twice.
 +     */
 +    if (replay_mode == REPLAY_MODE_PLAY) {
-+        size_t len = replay_tpm_read_load(cmd->out);
++        size_t len = replay_tpm_read_load(cmd->out, &cmd->selftest_done);
 +
 +        if (len == 0 || len > cmd->out_len) {
 +            error_report("tpm: bad response length %zu in replay log", len);
@@ -47,7 +47,8 @@ index 8cf8004..399ee8b 100644
 +    if (replay_mode == REPLAY_MODE_RECORD) {
 +        int ret = tpm_backend_worker_thread(s);
 +
-+        replay_tpm_read_save(cmd->out, tpm_cmd_get_size(cmd->out));
++        replay_tpm_read_save(cmd->out, tpm_cmd_get_size(cmd->out),
++                             cmd->selftest_done);
 +        tpm_backend_request_completed(s, ret);
 +        return;
 +    }
@@ -56,19 +57,20 @@ index 8cf8004..399ee8b 100644
                             tpm_backend_request_completed, s);
  }
 diff --git a/include/system/replay.h b/include/system/replay.h
-index 68f91bd..9a71bd9 100644
+index 68f91bd..1c7eecd 100644
 --- a/include/system/replay.h
 +++ b/include/system/replay.h
-@@ -151,6 +151,13 @@ void replay_char_read_all_save_error(int res);
+@@ -151,6 +151,14 @@ void replay_char_read_all_save_error(int res);
  /*! Writes character read_all execution result into the replay log. */
  void replay_char_read_all_save_buf(uint8_t *buf, int offset);
  
 +/* TPM */
 +
 +/*! Saves a TPM backend response into the replay log. */
-+void replay_tpm_read_save(const uint8_t *buf, size_t size);
++void replay_tpm_read_save(const uint8_t *buf, size_t size,
++                          bool selftest_done);
 +/*! Reads a TPM backend response from the replay log. */
-+size_t replay_tpm_read_load(uint8_t *buf);
++size_t replay_tpm_read_load(uint8_t *buf, bool *selftest_done);
 +
  /* Network */
  
@@ -99,10 +101,10 @@ index 75249b7..ef35a97 100644
      EVENT_CLOCK,
 diff --git a/replay/replay-tpm.c b/replay/replay-tpm.c
 new file mode 100644
-index 0000000..9ecf10e
+index 0000000..0f06597
 --- /dev/null
 +++ b/replay/replay-tpm.c
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,59 @@
 +/*
 + * replay-tpm.c
 + *
@@ -120,15 +122,21 @@ index 0000000..9ecf10e
 +#include "system/replay.h"
 +#include "replay-internal.h"
 +
-+void replay_tpm_read_save(const uint8_t *buf, size_t size)
++void replay_tpm_read_save(const uint8_t *buf, size_t size, bool selftest_done)
 +{
 +    g_assert(replay_mutex_locked());
 +    replay_save_instructions();
 +    replay_put_event(EVENT_TPM_READ);
 +    replay_put_array(buf, size);
++    /*
++     * selftest_done is derived by the backend from the response and consumed by
++     * TIS for a status bit. It is not recoverable from the response bytes alone,
++     * so it rides along with them.
++     */
++    replay_put_byte(selftest_done);
 +}
 +
-+size_t replay_tpm_read_load(uint8_t *buf)
++size_t replay_tpm_read_load(uint8_t *buf, bool *selftest_done)
 +{
 +    size_t size = 0;
 +
@@ -145,6 +153,11 @@ index 0000000..9ecf10e
 +
 +    if (replay_next_event_is(EVENT_TPM_READ)) {
 +        replay_get_array(buf, &size);
++        if (selftest_done) {
++            *selftest_done = replay_get_byte();
++        } else {
++            replay_get_byte();
++        }
 +        replay_finish_event();
 +        return size;
 +    }
@@ -166,10 +179,10 @@ index b212178..2e5c6fa 100644
  
 diff --git a/replay/replay-tpm.c b/replay/replay-tpm.c
 new file mode 100644
-index 0000000..9ecf10e
+index 0000000..0f06597
 --- /dev/null
 +++ b/replay/replay-tpm.c
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,59 @@
 +/*
 + * replay-tpm.c
 + *
@@ -187,15 +200,21 @@ index 0000000..9ecf10e
 +#include "system/replay.h"
 +#include "replay-internal.h"
 +
-+void replay_tpm_read_save(const uint8_t *buf, size_t size)
++void replay_tpm_read_save(const uint8_t *buf, size_t size, bool selftest_done)
 +{
 +    g_assert(replay_mutex_locked());
 +    replay_save_instructions();
 +    replay_put_event(EVENT_TPM_READ);
 +    replay_put_array(buf, size);
++    /*
++     * selftest_done is derived by the backend from the response and consumed by
++     * TIS for a status bit. It is not recoverable from the response bytes alone,
++     * so it rides along with them.
++     */
++    replay_put_byte(selftest_done);
 +}
 +
-+size_t replay_tpm_read_load(uint8_t *buf)
++size_t replay_tpm_read_load(uint8_t *buf, bool *selftest_done)
 +{
 +    size_t size = 0;
 +
@@ -212,6 +231,11 @@ index 0000000..9ecf10e
 +
 +    if (replay_next_event_is(EVENT_TPM_READ)) {
 +        replay_get_array(buf, &size);
++        if (selftest_done) {
++            *selftest_done = replay_get_byte();
++        } else {
++            replay_get_byte();
++        }
 +        replay_finish_event();
 +        return size;
 +    }

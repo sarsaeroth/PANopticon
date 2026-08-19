@@ -1,7 +1,7 @@
 ---
 date: 2026-05-15
 phase: 0
-status: smoke-validated
+status: superseded
 ---
 
 # Phase 0 — Record/replay round-trip
@@ -54,3 +54,21 @@ docker run --rm --user "$(id -u):$(id -g)" \
   `--user "$(id -u):$(id -g)"` and mount a writable cache dir at `/.panda`.
 - **PANDA upstream stale.** Last commit Jan 2023. Confirms PLAN §4's "upstream
   maintenance lag" risk. T1-T3 work needs our own fork.
+
+
+---
+
+## Superseded (2026-08-18)
+
+The conclusion below — "PANDA upstream stale. Last commit Jan 2023 ... T1-T3 work
+needs our own fork" — was right about the symptom and wrong about the remedy.
+
+PANDA is not merely stale, it cannot host this project: its base is QEMU 2.9.1,
+whose `hw/tpm/` has neither `tpm_emulator.c` nor `tpm_crb.c`, so the T1
+configuration cannot be expressed there at all. And a fork was unnecessary —
+modern QEMU already provides deterministic record/replay; only the TPM path
+needed journalling, which took ~220 lines.
+
+See `docs/substrate-decision.md` and `docs/t1-complete.md`. The record/replay
+round-trip recorded here remains valid as the first working pipeline, but the
+substrate moved to QEMU v10.2.0 under `vendor/qemu`.
