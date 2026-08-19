@@ -39,3 +39,6 @@ harness/state/
 
 # Installation media
 harness/iso/
+
+# Third-party source trees (QEMU/PANDA forks)
+vendor/
