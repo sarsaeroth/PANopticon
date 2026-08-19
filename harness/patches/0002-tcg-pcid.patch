@@ -1,0 +1,89 @@
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 6417775..8a2b034 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -913,8 +913,9 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+  * in CPL=3; remove them if they are ever implemented for system emulation.
+  */
+ #if defined CONFIG_USER_ONLY
++/* PCID is now implemented for system emulation too; see TCG_EXT_FEATURES. */
+ #define CPUID_EXT_KERNEL_FEATURES \
+-          (CPUID_EXT_PCID | CPUID_EXT_TSC_DEADLINE_TIMER)
++          (CPUID_EXT_TSC_DEADLINE_TIMER)
+ #else
+ #define CPUID_EXT_KERNEL_FEATURES 0
+ #endif
+@@ -924,11 +925,12 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+           CPUID_EXT_XSAVE | /* CPUID_EXT_OSXSAVE is dynamic */   \
+           CPUID_EXT_MOVBE | CPUID_EXT_AES | CPUID_EXT_HYPERVISOR | \
+           CPUID_EXT_RDRAND | CPUID_EXT_AVX | CPUID_EXT_F16C | \
+-          CPUID_EXT_FMA | CPUID_EXT_X2APIC | CPUID_EXT_KERNEL_FEATURES)
++          CPUID_EXT_FMA | CPUID_EXT_X2APIC | CPUID_EXT_PCID | \
++          CPUID_EXT_KERNEL_FEATURES)
+           /* missing:
+           CPUID_EXT_DTES64, CPUID_EXT_DSCPL, CPUID_EXT_VMX, CPUID_EXT_SMX,
+           CPUID_EXT_EST, CPUID_EXT_TM2, CPUID_EXT_CID,
+-          CPUID_EXT_XTPR, CPUID_EXT_PDCM, CPUID_EXT_PCID, CPUID_EXT_DCA,
++          CPUID_EXT_XTPR, CPUID_EXT_PDCM, CPUID_EXT_DCA,
+           CPUID_EXT_TSC_DEADLINE_TIMER
+           */
+ 
+diff --git a/target/i386/helper.c b/target/i386/helper.c
+index 72b2e19..3f6f3a3 100644
+--- a/target/i386/helper.c
++++ b/target/i386/helper.c
+@@ -193,7 +193,8 @@ void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4)
+ #endif
+     if ((new_cr4 ^ env->cr[4]) &
+         (CR4_PGE_MASK | CR4_PAE_MASK | CR4_PSE_MASK |
+-         CR4_SMEP_MASK | CR4_SMAP_MASK | CR4_LA57_MASK)) {
++         CR4_SMEP_MASK | CR4_SMAP_MASK | CR4_LA57_MASK |
++         CR4_PCIDE_MASK)) {
+         tlb_flush(env_cpu(env));
+     }
+ 
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index 0c32424..18e1f94 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -89,6 +89,22 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+         cpu_x86_update_cr0(env, t0);
+         break;
+     case 3:
++        /*
++         * With CR4.PCIDE set, CR3 bit 63 is the "do not invalidate" hint and
++         * bits 11:0 are the PCID, not part of the page-table base. Strip the
++         * hint before the reserved-bit check below, which would otherwise see
++         * bit 63 as an address bit above MAXPHYADDR and fault a legitimate
++         * MOV to CR3.
++         *
++         * The hint itself is then ignored and the TLB flushed unconditionally.
++         * Flushing more than architecturally required is always permitted, and
++         * TCG's softmmu has no PCID-tagged entries to retain selectively. This
++         * is correct but not optimal, which is the right trade here: the point
++         * is that guests which enable PCID keep running, not that they run fast.
++         */
++        if (env->cr[4] & CR4_PCIDE_MASK) {
++            t0 &= ~(1ULL << 63);
++        }
+         if ((env->efer & MSR_EFER_LMA) &&
+                 (t0 & ((~0ULL) << env_archcpu(env)->phys_bits))) {
+             cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+@@ -106,6 +122,17 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+             (env->hflags & HF_CS64_MASK)) {
+             raise_exception_ra(env, EXCP0D_GPF, GETPC());
+         }
++        /*
++         * SDM 4.10.1: CR4.PCIDE may only be set in IA-32e mode, and only when
++         * CR3[11:0] is zero. Enforcing this matters because a guest that
++         * enables PCID incorrectly should see #GP rather than silently running
++         * with a PCID smeared into its page-table base.
++         */
++        if ((t0 & CR4_PCIDE_MASK) && !(env->cr[4] & CR4_PCIDE_MASK)) {
++            if (!(env->efer & MSR_EFER_LMA) || (env->cr[3] & 0xfff)) {
++                raise_exception_ra(env, EXCP0D_GPF, GETPC());
++            }
++        }
+         cpu_x86_update_cr4(env, t0);
+         break;
+     case 8:
