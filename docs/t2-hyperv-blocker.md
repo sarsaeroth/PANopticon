@@ -1,212 +1,145 @@
 ---
 date: 2026-08-20
-tier: T2/T3 boundary
-status: characterised, not resolved
+tier: T2
+status: root-caused
 ---
 
-# Why Hyper-V does not launch under TCG+SVM
+# The Hyper-V launch blocker: CPUID.01H:EDX.VME
 
-Systematic elimination. Every row is an experiment, not an argument.
+## Result
 
-## Configuration is complete
+Windows' hypervisor loader refuses to launch `hvax64.exe` under TCG because
+QEMU does not advertise **VME** (Virtual-8086 Mode Extensions, CPUID leaf 1,
+EDX bit 1). Windows treats CPUID.01H:EDX as a *baseline mask* and compares it
+whole; a single missing bit anywhere in that mask aborts the launch before any
+virtualisation-specific capability is queried.
 
-```
-bcdedit /enum {current}        hypervisorlaunchtype  Auto
-Get-WindowsOptionalFeature     Microsoft-Hyper-V-All          Enabled
-                               Microsoft-Hyper-V              Enabled
-                               Microsoft-Hyper-V-Hypervisor   Enabled
-                               Microsoft-Hyper-V-Services     Enabled
-                               (+ Tools-All, Management-*)    Enabled
-systeminfo                     VM Monitor Mode Extensions:          Yes
-                               Virtualization Enabled In Firmware:  Yes
-                               Second Level Address Translation:    Yes
-                               Data Execution Prevention Available: Yes
-```
+This closes a long investigation that had eliminated, by experiment, every
+Windows-visible requirement: the Hyper-V feature state, the BCD entry, the
+CPUID hypervisor bit, the entire SVM feature set, NRIPSAVE, `phys_bits`, the
+CPU vendor, DMA protection, and the absence of anything requesting a
+hypervisor. None of those were the cause.
 
-Nothing on the Windows side is missing.
+## The evidence
 
-## Device Guard sees the platform as capable
-
-`Win32_DeviceGuard.AvailableSecurityProperties`:
-
-| run | value | meaning |
-|---|---|---|
-| without `--iommu` | `1,2,4,5` | hypervisor support, Secure Boot, secure memory overwrite, UEFI RO |
-| **with `--iommu amd-iommu`** | **`1,2,3,4,5`** | **+ DMA protection** |
-
-Two things follow. **Property 1 — hypervisor support — is present**, so Windows
-does not consider the platform incapable. And attaching QEMU's emulated
-`amd-iommu` genuinely changes what Windows reports, which is positive evidence
-for the vIOMMU work rather than mere instantiation.
-
-## With VBS enabled, the state is "Enabled but not running"
-
-After setting `EnableVirtualizationBasedSecurity`,
-`RequirePlatformSecurityFeatures` and the HVCI scenario key:
+Windows records the reason in the `System` log under provider
+`Microsoft-Windows-Hyper-V-Hypervisor`, event ID **48**:
 
 ```
-VBS = 1     (0 = off, 1 = enabled but NOT running, 2 = enabled and running)
-Cfg = 2     HVCI configured
-Run = 0     nothing running
-HypervisorPresent = False
-EFER.SVME = clear
+Hypervisor launch failed; Processor does not provide the features necessary
+to run the hypervisor (leaf 0x1, register 0x3:
+ features needed 0x078BFBFF, features supported 0x078BFBFD).
 ```
 
-**This is precisely the symptom PLAN.md 3.4 recorded from Proxmox** — VBS
-reporting "Enabled but not running" on hardware that appears capable. The plan
-predicted it from other people's KVM experience; the harness now reproduces it
-directly, which makes it debuggable here rather than only observable elsewhere.
+`register 0x3` is EDX. `0x...BFBFF` vs `0x...BFBFD` differ in exactly one
+place: **bit 1 = VME**. (Boots with more vCPUs report `0x178BFBFF` /
+`0x178BFBFD` — the same single-bit difference, plus HTT in bit 28.)
 
-## Eliminated
+The same disk booted under **KVM** fails differently — event ID **41**,
+"Either VMX not present or not enabled in BIOS" — because KVM *does* expose
+VME, so that boot cleared the leaf-1 mask and only then failed on the absent
+virtualisation extension. That contrast is what identifies VME as the
+TCG-specific gate rather than a general Windows requirement.
 
-| hypothesis | how |
+### Why this was invisible for so long
+
+- `hvax64` appears in **0 of 13** MeasuredBoot logs — winload *declines to
+  load* it, so nothing is measured and nothing appears in any boot log.
+- A CPUID/MSR trace showed winload querying only leaves
+  `0,1,7,B,D,80000000,80000001,80000008` — never `8000000A` (the SVM leaf),
+  never `C001xxxx`, never `4000xxxx`. That is consistent: the decision is made
+  at leaf 1, so the SVM leaf is never reached. Earlier I read this as "the
+  refusal is not based on any CPU capability query"; it is, and leaf 1 was in
+  the trace all along.
+- Device Guard reported `AvailableSecurityProperties` including `1`
+  ("hypervisor support available") under TCG+EPYC, which is *not* the same
+  check and does not gate the launch.
+
+## Two independent gates in QEMU
+
+Advertising VME required patching **two** unrelated places. Patching either
+one alone leaves the guest seeing bit 1 clear.
+
+1. `target/i386/cpu.c` — `CPUID_VME` was listed under the `/* missing: */`
+   comment on `TCG_FEATURES`, so the feature-word filter stripped it.
+   → `harness/patches/0006-tcg-vme.patch`
+
+2. `target/i386/tcg/tcg-cpu.c` — `x86_tcg_default_props[]` contained
+   `{ "vme", "off" }`, a TCG-specific override applied to every builtin cpudef
+   model at instance-init, *after* feature filtering.
+   → `harness/patches/0006b-tcg-vme-default.patch`
+
+The second gate is easy to miss because it is invisible to the usual probes:
+`-cpu EPYC,enforce` stops warning about `vme` once gate 1 is patched, and
+`-cpu max` (not a builtin cpudef, so not subject to the override) shows VME
+set — while every real model still reports it clear. The reliable check is to
+read the value the guest is actually handed:
+
+```
+PANOPT_TRACE_CPU=1 ./harness/panopticon-vmm ... -cpu EPYC -display none 2>&1 \
+  | grep -m1 'in=00000001/'
+```
+
+| build state | `-cpu EPYC` leaf 1 EDX |
 |---|---|
-| Hyper-V feature not installed | installing it flipped `CR4.VMXE` under KVM |
-| only the sub-feature installed | all seven Hyper-V features report Enabled |
-| setting on the wrong BCD entry | confirmed on `{current}` |
-| CPUID hypervisor-present bit | cleared with `-hypervisor`; no change |
-| TCG's SVM feature set | advertising **all** of Fn8000_000A: no change |
-| `NRIPSAVE` specifically | implemented; no change |
-| 40-bit `phys_bits` | fixed; boot proceeds much further |
-| CPU vendor change | install and test both AuthenticAMD |
-| a Windows-visible requirement | all four report Yes |
-| missing DMA protection | supplied by `amd-iommu`; property 3 appears; still no launch |
-| nothing requesting the hypervisor | VBS+HVCI configured; state moves 0 -> 1, still not running |
+| stock | `0x078BFBFD` |
+| gate 1 patched only | `0x078BFBFD` |
+| both gates patched | `0x078BFBFF` ✅ |
 
-## Incidental confirmation
+`query-cpu-model-expansion` is **not** a reliable check here: it reports
+`vme: false` and `pcid: false` even when both are implemented and in use.
 
-`EFER` changed from `0x0d01` to `0x4d01` across this work — bit 14, `FFXSR`.
-Windows is actively using the `fxsr-opt` feature advertised in this session, so
-that implementation is exercised by a real guest rather than merely reported.
+## Is advertising VME honest?
 
-## What remains
+VME is not implemented in TCG — there are no VIF/VIP semantics, no interrupt
+redirection bitmap, no `CR4.VME`/`PVI` behaviour (`VIF_MASK`/`VIP_MASK` appear
+in `seg_helper.c` only as writable bits with nothing attached).
 
-The failure is now bounded to the transition itself: everything Windows exposes
-says the platform qualifies, VBS is configured and acknowledged, and the
-hypervisor still never executes VMRUN. The next diagnostics are ones that
-observe the boot loader rather than query Windows afterwards:
+Advertising it anyway is the right call for this platform:
 
-1. `bcdedit /set hypervisordebug on` with `hypervisordebugtype serial` — the
-   harness already captures COM1, so any hypervisor debug output would land in
-   `serial.log`. Carries a risk of halting for a debugger.
-2. Carve the guest's own `C:\Windows\Logs\MeasuredBoot\*.log` out of the disk
-   image (the technique in `docs/t1-pcr-checkpoint.md`) and check whether
-   `winload` measured `hvax64.exe` at all. If it was never measured, it was
-   never loaded, which separates "declined to load" from "loaded and failed".
-3. Kernel-debug `winload` over the gdbstub the harness already exposes.
+- **Withholding it is itself the tell.** Every x86 part since the 486 sets
+  VME. A cleared bit 1 does not look like a conservative CPU; it looks like an
+  emulator, and it is exactly the kind of signal this project exists to remove.
+- **The semantics are unreachable from a long-mode guest.** VME governs
+  virtual-8086 mode, which does not exist in IA-32e; `CR4.PVI` governs
+  protected-mode CPL=3 virtual interrupts, which 64-bit Windows does not use.
+- **No new fault path.** `CR4_VME_MASK`/`CR4_PVI_MASK` are already outside
+  `CR4_RESERVED_MASK`, so writes to those bits already succeeded before this
+  change.
 
-Option 2 is the cheapest and needs nothing new built.
+The gap is real for a 16/32-bit guest that actually enters v8086 mode and
+relies on VME. Implementing the semantics (CLI/STI → VIF, PUSHF/POPF, `INT n`
+redirection bitmap, IRET) is tracked separately; see `pan-mdk`.
 
-## Diagnostic 2 result: winload never loads the hypervisor
+## What this unblocked, and the next blocker
 
-Windows measures every module `winload` loads into PCR 13, and keeps a per-boot
-copy of the TCG log in `C:\Windows\Logs\MeasuredBoot`. Searching all of them
-from inside the guest:
+With both gates patched, Windows **passes** the leaf-1 check: the VME-on boots
+produce no event 48 at all, where every VME-off boot produces one. It then
+fails further along, with a repeating
 
 ```
-logs = 13
-bootmgfw      in 13 logs     <- control
-winload       in  9 logs     <- control
-ntoskrnl      in  9 logs     <- control
-hvax64        in  0 logs
-hvix64        in  0 logs
-securekernel  in  0 logs
+Stop code: 0xC000021A   (STATUS_SYSTEM_PROCESS_TERMINATED)
 ```
 
-**The hypervisor is never measured, in any boot.** Since measurement happens as
-part of loading, this separates the two possibilities cleanly: `winload` is not
-loading `hvax64` and having it fail — it is declining to load it at all. The
-decision is made in `winload`'s own logic, before anything is measured, which is
-also why the Hyper-V operational event log is empty.
+bugcheck loop. This is a *new and later* blocker, not the old one.
 
-That is the boundary of what black-box diagnosis reaches. Everything Windows
-exposes says the platform qualifies; the refusal happens somewhere that leaves no
-trace in any log or WMI surface. Debugging `winload` over the gdbstub the harness
-already exposes is the remaining option.
+It is currently opaque to Windows-side forensics: those boots wrote **no**
+event 48, **no** event 156, **no** BugCheck 1001 record, and **no**
+MeasuredBoot log — they die before the event log service runs. Host-side
+observation (CPUID/MSR tracing, gdbstub) is the only remaining view. Tracked
+as `pan-mdk` follow-up.
 
-### A methodological note worth keeping
+## Harness notes learned here
 
-The first run of this search reported `hvax64`, `hvix64`, `winload` and
-`securekernel` all absent — including `winload`, which certainly does load.
-`[Text.Encoding]::Unicode.GetString()` decodes UTF-16 from a fixed alignment, so
-any string beginning at an odd byte offset decodes to garbage. `bootmgfw`
-happened to sit on an even offset and `winload` on an odd one, which made a
-broken method look like a clean negative result.
-
-Searching both alignments (and ASCII) fixed it, and the controls are the reason
-the error was caught: a search that cannot find `winload` in a Windows boot log
-is not reporting on `hvax64`, it is reporting on itself. Any future search of
-these logs should keep a known-present string in the query for exactly that
-reason.
-
-
----
-
-## Diagnostic 3: instrumenting CPUID and MSR access
-
-Rather than attach gdb to an unsymbolised loader, the substrate itself was
-instrumented. `harness/patches/0005-tcg-cpu-trace.patch` adds opt-in logging of
-every CPUID and RDMSR (`PANOPT_TRACE_CPU=1`), which is a capability the project
-wants anyway.
-
-One traced boot: **8,823 CPUID** and **247,396 RDMSR** executions.
-
-### The boot loader never performs an SVM capability check
-
-Splitting the trace at the first kernel-range RIP, everything bootmgr and
-`winload` ask for is:
-
-```
-CPUID leaves : 0, 1, 7, 0xB, 0xD, 0x80000000, 0x80000001, 0x80000008
-MSRs read    : 0x10 (TSC), 0x1B (APIC base), 0xFE (MTRRcap), 0x179 (MCG_CAP),
-               0x200-0x20F + 0x250/0x258/0x259/0x268-0x26F + 0x2FF (MTRRs),
-               0xC0000080 (EFER)
-```
-
-Absent from the boot-loader phase:
-
-- **`CPUID 8000000A`** — the SVM feature leaf. Never queried.
-- **Any `C001xxxx` MSR** — no `VM_CR` (`C0010114`), no `VM_HSAVE_PA`.
-- **Any `4000xxxx` leaf** — zero in the entire trace, consistent with
-  `-hypervisor`.
-
-`winload` does read `CPUID 80000001`, which reports SVM present
-(`ecx=0x00400375`, bit 2 set), but that is general feature enumeration and it
-never follows up. Its MSR traffic is entirely MTRR, APIC, TSC and EFER —
-ordinary memory-map and mode setup.
-
-**So the refusal is not based on any CPU capability query.** That is not an
-inference: it is every CPUID and MSR the loader executed. The whole class of
-"the emulated CPU does not look capable enough" hypotheses is eliminated by
-direct observation.
-
-### What the kernel does later, by contrast
-
-The kernel *does* run the full AMD check, which is how `systeminfo` reports
-"VM Monitor Mode Extensions: Yes":
-
-```
-CPUID 80000000 -> 8000001e "AuthenticAMD"
-CPUID 80000001 -> ecx=00400375            SVM present
-RDMSR  C0010114 (VM_CR) -> 0              SVM not disabled by firmware
-CPUID 8000000A -> eax=1 ebx=00000010 ecx=0 edx=00000009
-```
-
-`edx=0x9` is `NP | NRIPSAVE` — the NRIPSAVE implemented in this session showing
-up in a real guest's capability read.
-
-### A new fidelity finding
-
-`ebx = 0x00000010` is the ASID count: **16**. QEMU hardcodes it
-(`target/i386/cpu.c`, `case 0x8000000A`). A real EPYC reports 32768. It is not
-the blocker — `winload` never reads this leaf — but it is another
-impossible-CPU tell for anything that does, and belongs with the other
-transparency work.
-
-### Where that leaves the investigation
-
-The decision is made without consulting the CPU, so it rests on configuration,
-policy or file state that leaves no trace in CPU traffic, in any event log, or
-in any WMI surface — and `hvax64` is never measured, so it is never loaded.
-Remaining avenues are narrow and all involve watching `winload` itself execute:
-breakpoints on its image via the gdbstub, or tracing its file I/O.
+- **Fast Startup silently invalidates firmware experiments.** Windows 10's
+  hybrid shutdown hibernates the kernel session, so the next "boot" resumes it
+  and `winload` never re-runs the hypervisor check. A run can look like a clean
+  negative result while nothing was re-evaluated. Symptom:
+  `(gcim Win32_OperatingSystem).LastBootUpTime` does not advance. Fix:
+  `powercfg /h off`, or drive changes with `shutdown /r` (a restart is always a
+  full boot).
+- **VME can be toggled from the command line** (`-cpu EPYC,vme=off`) once the
+  patches are in, so reverting a bad experiment needs no rebuild.
+- `qmp.py type` now honours `PANOPT_TYPE_DELAY`; the default 0.03 s outruns a
+  TCG guest and drops characters. Use ~0.12–0.15 s under TCG, or do interactive
+  work under KVM and switch to TCG only for the experiment.

@@ -1,0 +1,23 @@
+diff --git a/target/i386/tcg/tcg-cpu.c b/target/i386/tcg/tcg-cpu.c
+index 6f5dc06..4c23df2 100644
+--- a/target/i386/tcg/tcg-cpu.c
++++ b/target/i386/tcg/tcg-cpu.c
+@@ -211,9 +211,17 @@ static void x86_tcg_cpu_xsave_init(void)
+ /*
+  * TCG-specific defaults that override cpudef models when using TCG.
+  * Only for builtin_x86_defs models initialized with x86_register_cpudef_types.
++ *
++ * PANopticon: the { "vme", "off" } entry that lived here is removed.  It is a
++ * second, independent gate on VME -- distinct from TCG_FEATURES in cpu.c -- so
++ * adding CPUID_VME to the feature mask alone leaves leaf 1 EDX bit 1 clear on
++ * every builtin model, while -cpu max (not a cpudef) shows it.  Every x86 part
++ * since the 486 sets VME, so a clear bit is a virtualisation tell, and the
++ * Windows hypervisor loader treats CPUID.01H:EDX as a baseline mask and refuses
++ * to launch hvax64 without it (Hyper-V-Hypervisor event 48).  See
++ * docs/t2-hyperv-blocker.md for why advertising is safe for long-mode guests.
+  */
+ static PropValue x86_tcg_default_props[] = {
+-    { "vme", "off" },
+     { NULL, NULL },
+ };
+ 
