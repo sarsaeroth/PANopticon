@@ -12,6 +12,8 @@
 #
 # Usage:
 #   t1-qemu.sh [--state DIR] [--disk IMG] [--cdrom ISO] [--debug] [--mem N] [-- ...]
+#     --cpu     CPU model (default qemu64). Use an AMD model such as EPYC to
+#               expose SVM, which TCG implements; it does not implement VMX.
 #     --accel   tcg (default) or kvm. Install under kvm for speed, then run the
 #               same disk under tcg for analysis — -cpu is pinned either way.
 #     --record F  record a deterministic session into F
@@ -24,12 +26,18 @@ set -euo pipefail
 
 STATE="${PWD}/harness/state/default"
 DISK=""; CDROM=""; DEBUG=0; MEM=4096; ACCEL=tcg; SMP=2; UNATTEND=""
-RR_MODE=""; RR_FILE=""; ICOUNT_SHIFT=7
+RR_MODE=""; RR_FILE=""; ICOUNT_SHIFT=7; CPU=qemu64
 
 # Prefer the patched tree: upstream QEMU does not journal TPM traffic, so
 # record/replay of a measured boot only works with harness/patches applied.
 QEMU_BIN="${QEMU_BIN:-$PWD/vendor/qemu/build/qemu-system-x86_64}"
 [[ -x "$QEMU_BIN" ]] || QEMU_BIN=qemu-system-x86_64
+
+# QEMU locates pc-bios relative to its own executable, so a binary copied out of
+# the build tree cannot find its ROMs. Point -L at the source tree explicitly.
+# (The binary is deliberately not named qemu-system-* so that a stray
+# `pkill -f qemu-system-...` from an unrelated project cannot kill our VMs.)
+QEMU_DATA="${QEMU_DATA:-$PWD/vendor/qemu/pc-bios}"
 PASSTHRU=()
 
 while [[ $# -gt 0 ]]; do
@@ -40,6 +48,7 @@ while [[ $# -gt 0 ]]; do
     --mem)   MEM="$2";   shift 2 ;;
     --smp)   SMP="$2";   shift 2 ;;
     --accel) ACCEL="$2"; shift 2 ;;
+    --cpu)   CPU="$2";   shift 2 ;;
     --unattend) UNATTEND="$2"; shift 2 ;;
     --record) RR_MODE=record; RR_FILE="$2"; shift 2 ;;
     --replay) RR_MODE=replay; RR_FILE="$2"; shift 2 ;;
@@ -94,7 +103,8 @@ fi
 ARGS=(
   -machine q35,smm=on
   -accel "$ACCEL"
-  -cpu qemu64
+  -L "$QEMU_DATA"
+  -cpu "$CPU"
   -smp "$SMP"
   -m "$MEM"
   -global driver=cfi.pflash01,property=secure,value=on
@@ -131,6 +141,7 @@ fi
 
 echo "qemu:    $QEMU_BIN"
 echo "state:   $STATE"
+echo "cpu:     $CPU"
 echo "accel:   $ACCEL$([[ $ACCEL == tcg ]] && echo '  (emulated — required for PANDA record/replay)')"
 [[ -n "$RR_MODE" ]] && echo "rr:      $RR_MODE -> $RR_FILE (icount shift=$ICOUNT_SHIFT)"
 echo "gdbstub: $([[ $DEBUG == 1 ]] && echo 'tcp::1234 (halted at reset)' || echo disabled)"

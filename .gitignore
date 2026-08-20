@@ -48,3 +48,6 @@ vendor/
 *.db
 .beads-credential-key
 .beads/proxieddb/
+
+# Renamed QEMU binary (avoids cross-session pkill -f qemu-system-* collisions)
+harness/panopticon-vmm
