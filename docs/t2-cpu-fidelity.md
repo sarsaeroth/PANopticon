@@ -27,7 +27,7 @@ Surveyed with `-accel tcg`, counting features QEMU drops:
 | Haswell, Broadwell | 3 | `hle`, `invpcid`, `rtm` |
 | Skylake-Client | 4 | + `xsavec` |
 | Opteron_G4 | 3 | `misalignsse`, `xop`, `fma4` |
-| EPYC | 5 | `fxsr-opt`, `misalignsse`, `osvw`, `topoext`, `xsavec` |
+| EPYC | **2** | `misalignsse`, `xsavec` (was 5) |
 | Icelake-Server | 16 | AVX-512 family + above |
 
 **`-cpu IvyBridge` is the most modern model TCG presents faithfully**, and it is
@@ -54,3 +54,32 @@ TSX. Note TSX is legitimately implementable as always-abort: `XBEGIN` may always
 take the abort path, which is architecturally valid and is what a CPU with TSX
 disabled in microcode does — several real parts ship exactly that way after the
 TAA mitigations. That would make Haswell and Broadwell faithful too.
+
+
+---
+
+## Update: three more AMD gaps closed
+
+`osvw`, `topoext` and `fxsr-opt` are now advertised, taking EPYC from five
+dropped features to two. None required new emulation:
+
+- **OSVW** needed only the two MSRs (`0xC0010140/41`). Reporting an ID length of
+  zero — "no erratum bits defined" — is the truthful answer for an emulated CPU
+  and is what real parts carrying no OS-visible workarounds report.
+- **TOPOEXT** was purely a missing feature bit: `cpu_x86_cpuid()` already
+  implements leaves `0x8000001D` and `0x8000001E`, which are exactly what the
+  feature advertises.
+- **FXSR_OPT** was also just a missing bit. `fpu_helper.c` already implements the
+  `EFER.FFXSR` behaviour — the comment there reads "Fast FXSAVE leaves out the
+  XMM registers" — but no `CPUID_EXT2_FXSR_OPT` constant existed to advertise it.
+
+Two remain, and both need real work rather than a bit:
+
+- **`misalignsse`** would require gating TCG's `MO_ALIGN_16`/`MO_ALIGN_32` on
+  `MSR_AMD64_HWCR` bit 17, which means threading a runtime flag into translation
+  state. Advertising it without that would be a false claim, since TCG does
+  currently fault on misaligned SSE.
+- **`xsavec`** is compacted XSAVE, a genuine implementation.
+
+Closing those two would make EPYC faithful and remove the last reason to prefer
+an Intel model for transparency while doing hypervisor work.

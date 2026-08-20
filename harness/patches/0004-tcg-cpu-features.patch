@@ -96,7 +96,7 @@ index 4a62fdc..eef2c80 100644
      int wait_for_sipi;
  
 diff --git a/target/i386/cpu.c b/target/i386/cpu.c
-index 6417775..706fd13 100644
+index 6417775..11ff0a0 100644
 --- a/target/i386/cpu.c
 +++ b/target/i386/cpu.c
 @@ -913,8 +913,8 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
@@ -126,7 +126,25 @@ index 6417775..706fd13 100644
            CPUID_EXT_TSC_DEADLINE_TIMER
            */
  
-@@ -983,7 +985,14 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+@@ -963,6 +965,9 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+           CPUID_EXT2_NX | CPUID_EXT2_MMXEXT | CPUID_EXT2_RDTSCP | \
+           CPUID_EXT2_3DNOW | CPUID_EXT2_3DNOWEXT | CPUID_EXT2_PDPE1GB | \
+           CPUID_EXT2_SYSCALL | TCG_EXT2_X86_64_FEATURES | \
++          /* EFER.FFXSR behaviour is implemented in fpu_helper.c, so the
++             CPUID bit was simply never advertised. */ \
++          CPUID_EXT2_FXSR_OPT | \
+           CPUID_EXT2_KERNEL_FEATURES)
+ 
+ #if defined CONFIG_USER_ONLY
+@@ -974,6 +979,7 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+ #define TCG_EXT3_FEATURES (CPUID_EXT3_LAHF_LM | CPUID_EXT3_SVM | \
+           CPUID_EXT3_CR8LEG | CPUID_EXT3_ABM | CPUID_EXT3_SSE4A | \
+           CPUID_EXT3_3DNOWPREFETCH | CPUID_EXT3_KERNEL_FEATURES | \
++          CPUID_EXT3_OSVW | CPUID_EXT3_TOPOEXT | \
+           CPUID_EXT3_CMP_LEG)
+ 
+ #define TCG_EXT4_FEATURES 0
+@@ -983,7 +989,14 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
  #else
  #define CPUID_SVM_KERNEL_FEATURES 0
  #endif
@@ -141,7 +159,7 @@ index 6417775..706fd13 100644
            CPUID_SVM_SVME_ADDR_CHK | CPUID_SVM_KERNEL_FEATURES)
  
  #define TCG_KVM_FEATURES 0
-@@ -1019,7 +1028,15 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+@@ -1019,7 +1032,15 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
  #else
  #define CPUID_7_0_EDX_KERNEL_FEATURES 0
  #endif
@@ -159,10 +177,27 @@ index 6417775..706fd13 100644
  #define TCG_7_1_EAX_FEATURES (CPUID_7_1_EAX_FZRM | CPUID_7_1_EAX_FSRS | \
            CPUID_7_1_EAX_FSRC | CPUID_7_1_EAX_CMPCCXADD)
 diff --git a/target/i386/cpu.h b/target/i386/cpu.h
-index cee1f69..5d43eb8 100644
+index cee1f69..871b130 100644
 --- a/target/i386/cpu.h
 +++ b/target/i386/cpu.h
-@@ -1847,6 +1847,13 @@ typedef struct CPUArchState {
+@@ -538,6 +538,8 @@ typedef enum X86Seg {
+ #define MSR_K7_HWCR                     0xc0010015
+ 
+ #define MSR_VM_HSAVE_PA                 0xc0010117
++#define MSR_AMD_OSVW_ID_LENGTH          0xc0010140
++#define MSR_AMD_OSVW_STATUS             0xc0010141
+ 
+ #define MSR_IA32_XFD                    0x000001c4
+ #define MSR_IA32_XFD_ERR                0x000001c5
+@@ -778,6 +780,7 @@ uint64_t x86_cpu_get_supported_feature_word(X86CPU *cpu, FeatureWord w);
+ #define CPUID_EXT2_FXSR    (1U << 24)
+ #define CPUID_EXT2_FFXSR   (1U << 25)
+ #define CPUID_EXT2_PDPE1GB (1U << 26)
++#define CPUID_EXT2_FXSR_OPT (1U << 25)
+ #define CPUID_EXT2_RDTSCP  (1U << 27)
+ #define CPUID_EXT2_LM      (1U << 29)
+ #define CPUID_EXT2_3DNOWEXT (1U << 30)
+@@ -1847,6 +1850,13 @@ typedef struct CPUArchState {
      /* standard registers */
      target_ulong regs[CPU_NB_REGS];
      target_ulong eip;
@@ -214,7 +249,7 @@ index 1bd7844..541fb91 100644
  
  struct QEMU_PACKED vmcb_seg {
 diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
-index 0c32424..7064828 100644
+index 0c32424..38ad2e3 100644
 --- a/target/i386/tcg/system/misc_helper.c
 +++ b/target/i386/tcg/system/misc_helper.c
 @@ -89,6 +89,22 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
@@ -258,10 +293,18 @@ index 0c32424..7064828 100644
          cpu_x86_update_cr4(env, t0);
          break;
      case 8:
-@@ -285,6 +312,28 @@ void helper_wrmsr(CPUX86State *env)
+@@ -285,6 +312,36 @@ void helper_wrmsr(CPUX86State *env)
      case MSR_TSC_AUX:
          env->tsc_aux = val;
          break;
++    case MSR_AMD_OSVW_ID_LENGTH:
++    case MSR_AMD_OSVW_STATUS:
++        /*
++         * OS Visible Workaround. Writes are accepted and discarded: an
++         * emulated CPU has no errata for an OS to work around, so the status
++         * bits have nothing to convey.
++         */
++        break;
 +    case MSR_IA32_TSCDEADLINE:
 +        /*
 +         * TSC-deadline mode arms the local APIC timer to fire once when the
@@ -287,12 +330,23 @@ index 0c32424..7064828 100644
      case MSR_IA32_MISC_ENABLE:
          env->msr_ia32_misc_enable = val;
          break;
-@@ -459,6 +508,14 @@ void helper_rdmsr(CPUX86State *env)
+@@ -459,6 +516,25 @@ void helper_rdmsr(CPUX86State *env)
      case MSR_MCG_STATUS:
          val = env->mcg_status;
          break;
 +    case MSR_IA32_SPEC_CTRL:
 +        val = env->spec_ctrl;
++        break;
++    case MSR_AMD_OSVW_ID_LENGTH:
++        /*
++         * Length zero means "no erratum bits defined", which is the truthful
++         * answer for an emulated CPU and the one real parts give when they
++         * carry no OS-visible workarounds.
++         */
++        val = 0;
++        break;
++    case MSR_AMD_OSVW_STATUS:
++        val = 0;
 +        break;
 +    case MSR_IA32_TSCDEADLINE:
 +        bql_lock();
