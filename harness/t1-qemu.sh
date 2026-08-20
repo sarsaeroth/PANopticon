@@ -14,6 +14,9 @@
 #   t1-qemu.sh [--state DIR] [--disk IMG] [--cdrom ISO] [--debug] [--mem N] [-- ...]
 #     --cpu     CPU model (default qemu64). Use an AMD model such as EPYC to
 #               expose SVM, which TCG implements; it does not implement VMX.
+#     --iommu   amd-iommu | intel-iommu. VBS wants an IOMMU for its
+#               DMA-protection platform security level (PLAN.md 3.4); QEMU
+#               emulates both, so this needs no new device model.
 #     --accel   tcg (default) or kvm. Install under kvm for speed, then run the
 #               same disk under tcg for analysis — -cpu is pinned either way.
 #     --record F  record a deterministic session into F
@@ -26,7 +29,7 @@ set -euo pipefail
 
 STATE="${PWD}/harness/state/default"
 DISK=""; CDROM=""; DEBUG=0; MEM=4096; ACCEL=tcg; SMP=2; UNATTEND=""
-RR_MODE=""; RR_FILE=""; ICOUNT_SHIFT=7; CPU=qemu64
+RR_MODE=""; RR_FILE=""; ICOUNT_SHIFT=7; CPU=qemu64; IOMMU=""
 
 # Prefer the patched tree: upstream QEMU does not journal TPM traffic, so
 # record/replay of a measured boot only works with harness/patches applied.
@@ -49,6 +52,7 @@ while [[ $# -gt 0 ]]; do
     --smp)   SMP="$2";   shift 2 ;;
     --accel) ACCEL="$2"; shift 2 ;;
     --cpu)   CPU="$2";   shift 2 ;;
+    --iommu) IOMMU="$2"; shift 2 ;;
     --unattend) UNATTEND="$2"; shift 2 ;;
     --record) RR_MODE=record; RR_FILE="$2"; shift 2 ;;
     --replay) RR_MODE=replay; RR_FILE="$2"; shift 2 ;;
@@ -135,6 +139,7 @@ fi
 [[ -n "$UNATTEND" ]] && ARGS+=(
   -drive file="$UNATTEND",if=none,id=cd1,media=cdrom,readonly=on
   -device ide-cd,drive=cd1,bus=ahci.2)
+[[ -n "$IOMMU" ]] && ARGS+=(-device "$IOMMU")
 [[ -n "$RR_MODE" ]] && ARGS+=(
   -icount "shift=$ICOUNT_SHIFT,rr=$RR_MODE,rrfile=$RR_FILE")
 [[ "$DEBUG" == 1 ]] && ARGS+=(-s -S)
