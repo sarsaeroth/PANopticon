@@ -55,6 +55,37 @@ EVENT_TYPES = {
 }
 
 
+def printable(b: bytes, limit: int = 160) -> str:
+    """Extract readable text from an event blob.
+
+    Windows writes boot options and module paths as UTF-16LE inside otherwise
+    binary structures, so try that first and fall back to ASCII runs.
+    """
+    out = []
+    try:
+        u = b.decode("utf-16-le", "ignore")
+        run = "".join(c if 32 <= ord(c) < 127 else " " for c in u)
+        out += [w for w in run.split() if len(w) >= 4]
+    except Exception:
+        pass
+    ascii_run, cur = [], ""
+    for by in b:
+        if 32 <= by < 127:
+            cur += chr(by)
+        else:
+            if len(cur) >= 4:
+                ascii_run.append(cur)
+            cur = ""
+    if len(cur) >= 4:
+        ascii_run.append(cur)
+    out += ascii_run
+    seen, uniq = set(), []
+    for w in out:
+        if w.lower() not in seen:
+            seen.add(w.lower()); uniq.append(w)
+    return " ".join(uniq)[:limit]
+
+
 def u32(b, o):
     return int.from_bytes(b[o:o + 4], "little")
 
@@ -64,7 +95,7 @@ def u16(b, o):
 
 
 def parse(data: bytes):
-    """Yield (pcr_index, event_type, {alg_id: digest})."""
+    """Yield (pcr_index, event_type, {alg_id: digest}, event_data)."""
     o = 0
     # Event 0 is always the legacy-format SpecID event.
     if len(data) < 32:
@@ -72,7 +103,7 @@ def parse(data: bytes):
     pcr, etype = u32(data, 0), u32(data, 4)
     size = u32(data, 28)
     o = 32 + size
-    yield pcr, etype, {0x0004: data[8:28]}
+    yield pcr, etype, {0x0004: data[8:28]}, data[32:32 + size]
 
     while o + 12 <= len(data):
         pcr, etype = u32(data, o), u32(data, o + 4)
@@ -95,8 +126,10 @@ def parse(data: bytes):
         if not ok or o + 4 > len(data):
             break
         size = u32(data, o)
-        o += 4 + size
-        yield pcr, etype, digests
+        o += 4
+        ev = data[o:o + size]
+        o += size
+        yield pcr, etype, digests, ev
 
 
 def main() -> int:
@@ -105,6 +138,11 @@ def main() -> int:
     ap.add_argument("--bank", default="sha256", choices=[a[0] for a in ALGS.values()])
     ap.add_argument("--max-pcr", type=int, default=7)
     ap.add_argument("--events", action="store_true")
+    ap.add_argument("--data", action="store_true",
+                    help="also show printable strings from the event data; "
+                         "Windows encodes boot options and module names there")
+    ap.add_argument("--grep", help="only show events whose data contains this "
+                                   "string (case-insensitive)")
     args = ap.parse_args()
 
     alg_id = next(k for k, v in ALGS.items() if v[0] == args.bank)
@@ -117,7 +155,7 @@ def main() -> int:
     counts = {i: 0 for i in range(24)}
     total = 0
 
-    for pcr, etype, digests in parse(args.log.read_bytes()):
+    for pcr, etype, digests, ev in parse(args.log.read_bytes()):
         total += 1
         # EV_NO_ACTION is informational and never extended.
         if etype == 0x00000003 or pcr > 23:
@@ -128,8 +166,11 @@ def main() -> int:
         pcrs[pcr] = ctor(pcrs[pcr] + d).digest()
         counts[pcr] += 1
         if args.events and pcr <= args.max_pcr:
+            extra = ""
+            if args.data and ev:
+                extra = "  " + printable(ev)
             print(f"  PCR{pcr:<2} {EVENT_TYPES.get(etype, hex(etype)):<34} "
-                  f"{d.hex()[:32]}…")
+                  f"{d.hex()[:32]}…{extra}")
 
     print(f"log:    {args.log.name}")
     print(f"events: {total}   bank: {name}\n")

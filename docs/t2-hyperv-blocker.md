@@ -96,3 +96,45 @@ observe the boot loader rather than query Windows afterwards:
 3. Kernel-debug `winload` over the gdbstub the harness already exposes.
 
 Option 2 is the cheapest and needs nothing new built.
+
+## Diagnostic 2 result: winload never loads the hypervisor
+
+Windows measures every module `winload` loads into PCR 13, and keeps a per-boot
+copy of the TCG log in `C:\Windows\Logs\MeasuredBoot`. Searching all of them
+from inside the guest:
+
+```
+logs = 13
+bootmgfw      in 13 logs     <- control
+winload       in  9 logs     <- control
+ntoskrnl      in  9 logs     <- control
+hvax64        in  0 logs
+hvix64        in  0 logs
+securekernel  in  0 logs
+```
+
+**The hypervisor is never measured, in any boot.** Since measurement happens as
+part of loading, this separates the two possibilities cleanly: `winload` is not
+loading `hvax64` and having it fail — it is declining to load it at all. The
+decision is made in `winload`'s own logic, before anything is measured, which is
+also why the Hyper-V operational event log is empty.
+
+That is the boundary of what black-box diagnosis reaches. Everything Windows
+exposes says the platform qualifies; the refusal happens somewhere that leaves no
+trace in any log or WMI surface. Debugging `winload` over the gdbstub the harness
+already exposes is the remaining option.
+
+### A methodological note worth keeping
+
+The first run of this search reported `hvax64`, `hvix64`, `winload` and
+`securekernel` all absent — including `winload`, which certainly does load.
+`[Text.Encoding]::Unicode.GetString()` decodes UTF-16 from a fixed alignment, so
+any string beginning at an odd byte offset decodes to garbage. `bootmgfw`
+happened to sit on an even offset and `winload` on an odd one, which made a
+broken method look like a clean negative result.
+
+Searching both alignments (and ASCII) fixed it, and the controls are the reason
+the error was caught: a search that cannot find `winload` in a Windows boot log
+is not reporting on `hvax64`, it is reporting on itself. Any future search of
+these logs should keep a known-present string in the query for exactly that
+reason.
