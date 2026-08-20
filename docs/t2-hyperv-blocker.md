@@ -138,3 +138,75 @@ the error was caught: a search that cannot find `winload` in a Windows boot log
 is not reporting on `hvax64`, it is reporting on itself. Any future search of
 these logs should keep a known-present string in the query for exactly that
 reason.
+
+
+---
+
+## Diagnostic 3: instrumenting CPUID and MSR access
+
+Rather than attach gdb to an unsymbolised loader, the substrate itself was
+instrumented. `harness/patches/0005-tcg-cpu-trace.patch` adds opt-in logging of
+every CPUID and RDMSR (`PANOPT_TRACE_CPU=1`), which is a capability the project
+wants anyway.
+
+One traced boot: **8,823 CPUID** and **247,396 RDMSR** executions.
+
+### The boot loader never performs an SVM capability check
+
+Splitting the trace at the first kernel-range RIP, everything bootmgr and
+`winload` ask for is:
+
+```
+CPUID leaves : 0, 1, 7, 0xB, 0xD, 0x80000000, 0x80000001, 0x80000008
+MSRs read    : 0x10 (TSC), 0x1B (APIC base), 0xFE (MTRRcap), 0x179 (MCG_CAP),
+               0x200-0x20F + 0x250/0x258/0x259/0x268-0x26F + 0x2FF (MTRRs),
+               0xC0000080 (EFER)
+```
+
+Absent from the boot-loader phase:
+
+- **`CPUID 8000000A`** — the SVM feature leaf. Never queried.
+- **Any `C001xxxx` MSR** — no `VM_CR` (`C0010114`), no `VM_HSAVE_PA`.
+- **Any `4000xxxx` leaf** — zero in the entire trace, consistent with
+  `-hypervisor`.
+
+`winload` does read `CPUID 80000001`, which reports SVM present
+(`ecx=0x00400375`, bit 2 set), but that is general feature enumeration and it
+never follows up. Its MSR traffic is entirely MTRR, APIC, TSC and EFER —
+ordinary memory-map and mode setup.
+
+**So the refusal is not based on any CPU capability query.** That is not an
+inference: it is every CPUID and MSR the loader executed. The whole class of
+"the emulated CPU does not look capable enough" hypotheses is eliminated by
+direct observation.
+
+### What the kernel does later, by contrast
+
+The kernel *does* run the full AMD check, which is how `systeminfo` reports
+"VM Monitor Mode Extensions: Yes":
+
+```
+CPUID 80000000 -> 8000001e "AuthenticAMD"
+CPUID 80000001 -> ecx=00400375            SVM present
+RDMSR  C0010114 (VM_CR) -> 0              SVM not disabled by firmware
+CPUID 8000000A -> eax=1 ebx=00000010 ecx=0 edx=00000009
+```
+
+`edx=0x9` is `NP | NRIPSAVE` — the NRIPSAVE implemented in this session showing
+up in a real guest's capability read.
+
+### A new fidelity finding
+
+`ebx = 0x00000010` is the ASID count: **16**. QEMU hardcodes it
+(`target/i386/cpu.c`, `case 0x8000000A`). A real EPYC reports 32768. It is not
+the blocker — `winload` never reads this leaf — but it is another
+impossible-CPU tell for anything that does, and belongs with the other
+transparency work.
+
+### Where that leaves the investigation
+
+The decision is made without consulting the CPU, so it rests on configuration,
+policy or file state that leaves no trace in CPU traffic, in any event log, or
+in any WMI surface — and `hvax64` is never measured, so it is never loaded.
+Remaining avenues are narrow and all involve watching `winload` itself execute:
+breakpoints on its image via the gdbstub, or tracing its file I/O.
