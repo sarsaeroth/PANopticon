@@ -120,3 +120,65 @@ while missing it can detect the lie with one CPUID.
 That work is tracked as `pan-48e`'s AMD-side counterpart rather than Intel VMX:
 the SVM path already round-trips, so completing its feature set is a
 substantially smaller job than implementing VMX from nothing.
+
+
+---
+
+# Follow-up: the blocker is not any Windows-visible requirement
+
+After implementing NRIPSAVE and re-testing, `systeminfo` on the guest — with the
+hypervisor CPUID bit cleared, so Windows reports the underlying platform rather
+than "a hypervisor has been detected" — says:
+
+```
+Hyper-V Requirements:  VM Monitor Mode Extensions:          Yes
+                       Virtualization Enabled In Firmware:  Yes
+                       Second Level Address Translation:    Yes
+                       Data Execution Prevention Available: Yes
+```
+
+All four pass. Windows considers the platform fully capable, the Hyper-V feature
+is Enabled, `hypervisorlaunchtype` is Auto, the Hyper-V network stack is
+installed and running (`Hyper-V Virtual Ethernet Adapter` present,
+`Hyper-V-VmSwitch` events in the System log) — and `hvax64` still never executes
+VMRUN.
+
+That `systeminfo` lists the four requirements at all, rather than reporting a
+detected hypervisor, independently confirms the `EFER.SVME` reading: nothing is
+running underneath Windows.
+
+## What has been ruled out
+
+Each of these was a plausible cause, and each is now eliminated by experiment
+rather than argument:
+
+| hypothesis | how it was excluded |
+|---|---|
+| Hyper-V feature not installed | installing it flipped `CR4.VMXE` clear->set under KVM |
+| CPUID hypervisor-present bit | cleared via `-hypervisor`; no change |
+| TCG's SVM feature set | advertising **all** of Fn8000_000A left SVME clear |
+| `NRIPSAVE` specifically | implemented; no change |
+| 40-bit `phys_bits` | fixed with `phys-bits=48`; boot proceeds much further |
+| CPU vendor mismatch | install and test both on AuthenticAMD; no BSOD, still no launch |
+| a Windows-visible requirement | all four report Yes |
+
+## Where that leaves Intel VMX (`pan-48e`)
+
+The case for implementing VMX was that Hyper-V might need it. The evidence now
+argues against that reasoning: the SVM path round-trips VMRUN/#VMEXIT (an L2
+guest executes on it), every SVM feature can be advertised without changing the
+outcome, and every requirement Windows exposes is satisfied. A blocker that
+survives all of that is unlikely to be a virtualisation-extension gap, so
+implementing VMX — the largest single item in T2 — would probably meet the same
+wall after a great deal of work.
+
+The remaining argument for VMX is transparency, not capability: SVM exists only
+on AMD CPU models, and `docs/t2-cpu-fidelity.md` shows only AMD models retain
+unfixable feature gaps. Today one must choose between a faithful CPU
+(`IvyBridge`, zero dropped features, Intel) and a virtualisation-capable one
+(`EPYC`, five gaps). VMX would remove that trade-off.
+
+**Recommendation: do not start VMX yet.** The next cheap step is to find the
+actual blocker — enable `bcdedit /set bootlog yes` and read `ntbtlog.txt`, or
+attach a kernel debugger to `winload` — because whatever it is will very likely
+apply to the VMX path too.
