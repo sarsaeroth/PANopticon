@@ -1,0 +1,198 @@
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 6417775..fc50917 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -913,8 +913,9 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+  * in CPL=3; remove them if they are ever implemented for system emulation.
+  */
+ #if defined CONFIG_USER_ONLY
++/* PCID is now implemented for system emulation too; see TCG_EXT_FEATURES. */
+ #define CPUID_EXT_KERNEL_FEATURES \
+-          (CPUID_EXT_PCID | CPUID_EXT_TSC_DEADLINE_TIMER)
++          (CPUID_EXT_TSC_DEADLINE_TIMER)
+ #else
+ #define CPUID_EXT_KERNEL_FEATURES 0
+ #endif
+@@ -924,11 +925,12 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+           CPUID_EXT_XSAVE | /* CPUID_EXT_OSXSAVE is dynamic */   \
+           CPUID_EXT_MOVBE | CPUID_EXT_AES | CPUID_EXT_HYPERVISOR | \
+           CPUID_EXT_RDRAND | CPUID_EXT_AVX | CPUID_EXT_F16C | \
+-          CPUID_EXT_FMA | CPUID_EXT_X2APIC | CPUID_EXT_KERNEL_FEATURES)
++          CPUID_EXT_FMA | CPUID_EXT_X2APIC | CPUID_EXT_PCID | \
++          CPUID_EXT_KERNEL_FEATURES)
+           /* missing:
+           CPUID_EXT_DTES64, CPUID_EXT_DSCPL, CPUID_EXT_VMX, CPUID_EXT_SMX,
+           CPUID_EXT_EST, CPUID_EXT_TM2, CPUID_EXT_CID,
+-          CPUID_EXT_XTPR, CPUID_EXT_PDCM, CPUID_EXT_PCID, CPUID_EXT_DCA,
++          CPUID_EXT_XTPR, CPUID_EXT_PDCM, CPUID_EXT_DCA,
+           CPUID_EXT_TSC_DEADLINE_TIMER
+           */
+ 
+@@ -984,6 +986,7 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+ #define CPUID_SVM_KERNEL_FEATURES 0
+ #endif
+ #define TCG_SVM_FEATURES (CPUID_SVM_NPT | CPUID_SVM_VGIF | \
++          CPUID_SVM_NRIPSAVE | \
+           CPUID_SVM_SVME_ADDR_CHK | CPUID_SVM_KERNEL_FEATURES)
+ 
+ #define TCG_KVM_FEATURES 0
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index cee1f69..5d43eb8 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -1847,6 +1847,13 @@ typedef struct CPUArchState {
+     /* standard registers */
+     target_ulong regs[CPU_NB_REGS];
+     target_ulong eip;
++    /*
++     * Guest RIP of the instruction *after* the one being intercepted. The
++     * translator is the only place that knows an instruction's length, so it
++     * records it here for cpu_vmexit() to publish as VMCB nRIP. Only
++     * meaningful between an intercept check and the vmexit it triggers.
++     */
++    target_ulong svm_next_eip;
+     target_ulong eflags; /* eflags register. During CPU emulation, CC
+                         flags and DF are set to zero because they are
+                         stored elsewhere */
+diff --git a/target/i386/helper.c b/target/i386/helper.c
+index 72b2e19..3f6f3a3 100644
+--- a/target/i386/helper.c
++++ b/target/i386/helper.c
+@@ -193,7 +193,8 @@ void cpu_x86_update_cr4(CPUX86State *env, uint32_t new_cr4)
+ #endif
+     if ((new_cr4 ^ env->cr[4]) &
+         (CR4_PGE_MASK | CR4_PAE_MASK | CR4_PSE_MASK |
+-         CR4_SMEP_MASK | CR4_SMAP_MASK | CR4_LA57_MASK)) {
++         CR4_SMEP_MASK | CR4_SMAP_MASK | CR4_LA57_MASK |
++         CR4_PCIDE_MASK)) {
+         tlb_flush(env_cpu(env));
+     }
+ 
+diff --git a/target/i386/svm.h b/target/i386/svm.h
+index 1bd7844..541fb91 100644
+--- a/target/i386/svm.h
++++ b/target/i386/svm.h
+@@ -178,7 +178,17 @@ struct QEMU_PACKED vmcb_control_area {
+ 	uint32_t event_inj_err;
+ 	uint64_t nested_cr3;
+ 	uint64_t lbr_ctl;
+-	uint8_t reserved_5[832];
++	/*
++	 * reserved_5 previously covered 0xC0..0x400. The AMD spec defines
++	 * several fields in that range; split out the ones needed for
++	 * NRIPSAVE and DECODEASSIST rather than leaving them padding.
++	 */
++	uint32_t clean_bits;        /* 0xC0 */
++	uint32_t reserved_5a;       /* 0xC4 */
++	uint64_t next_rip;          /* 0xC8 -- nRIP, required by NRIPSAVE */
++	uint8_t insn_len;           /* 0xD0 -- DECODEASSIST fetch count */
++	uint8_t insn_bytes[15];     /* 0xD1 -- DECODEASSIST fetched bytes */
++	uint8_t reserved_5[800];    /* 0xE0..0x400 */
+ };
+ 
+ struct QEMU_PACKED vmcb_seg {
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index 0c32424..18e1f94 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -89,6 +89,22 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+         cpu_x86_update_cr0(env, t0);
+         break;
+     case 3:
++        /*
++         * With CR4.PCIDE set, CR3 bit 63 is the "do not invalidate" hint and
++         * bits 11:0 are the PCID, not part of the page-table base. Strip the
++         * hint before the reserved-bit check below, which would otherwise see
++         * bit 63 as an address bit above MAXPHYADDR and fault a legitimate
++         * MOV to CR3.
++         *
++         * The hint itself is then ignored and the TLB flushed unconditionally.
++         * Flushing more than architecturally required is always permitted, and
++         * TCG's softmmu has no PCID-tagged entries to retain selectively. This
++         * is correct but not optimal, which is the right trade here: the point
++         * is that guests which enable PCID keep running, not that they run fast.
++         */
++        if (env->cr[4] & CR4_PCIDE_MASK) {
++            t0 &= ~(1ULL << 63);
++        }
+         if ((env->efer & MSR_EFER_LMA) &&
+                 (t0 & ((~0ULL) << env_archcpu(env)->phys_bits))) {
+             cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+@@ -106,6 +122,17 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+             (env->hflags & HF_CS64_MASK)) {
+             raise_exception_ra(env, EXCP0D_GPF, GETPC());
+         }
++        /*
++         * SDM 4.10.1: CR4.PCIDE may only be set in IA-32e mode, and only when
++         * CR3[11:0] is zero. Enforcing this matters because a guest that
++         * enables PCID incorrectly should see #GP rather than silently running
++         * with a PCID smeared into its page-table base.
++         */
++        if ((t0 & CR4_PCIDE_MASK) && !(env->cr[4] & CR4_PCIDE_MASK)) {
++            if (!(env->efer & MSR_EFER_LMA) || (env->cr[3] & 0xfff)) {
++                raise_exception_ra(env, EXCP0D_GPF, GETPC());
++            }
++        }
+         cpu_x86_update_cr4(env, t0);
+         break;
+     case 8:
+diff --git a/target/i386/tcg/system/svm_helper.c b/target/i386/tcg/system/svm_helper.c
+index 4b86796..288b5c8 100644
+--- a/target/i386/tcg/system/svm_helper.c
++++ b/target/i386/tcg/system/svm_helper.c
+@@ -744,6 +744,15 @@ void cpu_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
+     x86_stq_phys(cs, env->vm_vmcb + offsetof(struct vmcb,
+                                              control.exit_info_1), exit_info_1),
+ 
++    /*
++     * NRIPSAVE: publish the RIP the guest would have resumed at had the
++     * intercepted instruction completed. The translator recorded it in
++     * svm_next_eip before invoking the intercept check; a hypervisor uses it
++     * to skip the instruction without decoding it by hand.
++     */
++    x86_stq_phys(cs, env->vm_vmcb + offsetof(struct vmcb, control.next_rip),
++                 env->svm_next_eip),
++
+     /* remove any pending exception */
+     env->old_exception = -1;
+     cpu_loop_exit(cs);
+diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
+index 0cb87d0..57f8c31 100644
+--- a/target/i386/tcg/translate.c
++++ b/target/i386/tcg/translate.c
+@@ -76,6 +76,7 @@
+ /* global register indexes */
+ static TCGv cpu_cc_dst, cpu_cc_src, cpu_cc_src2;
+ static TCGv cpu_eip;
++static TCGv cpu_svm_next_eip;
+ static TCGv_i32 cpu_cc_op;
+ static TCGv cpu_regs[CPU_NB_REGS];
+ static TCGv cpu_seg_base[6];
+@@ -2099,6 +2100,17 @@ static void gen_svm_check_intercept(DisasContext *s, uint32_t type)
+     if (likely(!GUEST(s))) {
+         return;
+     }
++    /*
++     * Publish the next instruction pointer for NRIPSAVE. s->pc is the decode
++     * position just past the current instruction, which is exactly what nRIP
++     * must contain: the RIP that would have been reached had the intercepted
++     * instruction completed.
++     */
++    if (CODE64(s)) {
++        tcg_gen_movi_tl(cpu_svm_next_eip, s->pc);
++    } else {
++        tcg_gen_movi_tl(cpu_svm_next_eip, (uint32_t)(s->pc - s->cs_base));
++    }
+     gen_helper_svm_check_intercept(tcg_env, tcg_constant_i32(type));
+ }
+ 
+@@ -3720,6 +3732,9 @@ void tcg_x86_init(void)
+     cpu_cc_src2 = tcg_global_mem_new(tcg_env, offsetof(CPUX86State, cc_src2),
+                                      "cc_src2");
+     cpu_eip = tcg_global_mem_new(tcg_env, offsetof(CPUX86State, eip), eip_name);
++    cpu_svm_next_eip = tcg_global_mem_new(tcg_env,
++                                          offsetof(CPUX86State, svm_next_eip),
++                                          "svm_next_eip");
+ 
+     for (i = 0; i < CPU_NB_REGS; ++i) {
+         cpu_regs[i] = tcg_global_mem_new(tcg_env,
