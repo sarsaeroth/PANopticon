@@ -15,6 +15,7 @@ Usage:
     qmp.py SOCK loadvm  <name>
     qmp.py SOCK pmemsave <addr> <size> <file>   # guest *physical* memory
     qmp.py SOCK memsave  <addr> <size> <file>   # guest *virtual*, current CPU
+    qmp.py SOCK type "text"                # type a string into the guest
     qmp.py SOCK hmp "<monitor command>"    # anything not wrapped above
     qmp.py SOCK raw '{"execute":"query-cpus-fast"}'
 """
@@ -22,6 +23,23 @@ Usage:
 import json
 import socket
 import sys
+import os
+import time
+
+# QEMU sendkey names for characters that are not bare alphanumerics.
+KEYMAP = {
+    " ": "spc", "-": "minus", "=": "equal", "[": "bracket_left",
+    "]": "bracket_right", ";": "semicolon", "'": "apostrophe",
+    "`": "grave_accent", "\\": "backslash", ",": "comma", ".": "dot",
+    "/": "slash", "\n": "ret", "\t": "tab",
+    "!": "shift-1", "@": "shift-2", "#": "shift-3", "$": "shift-4",
+    "%": "shift-5", "^": "shift-6", "&": "shift-7", "*": "shift-8",
+    "(": "shift-9", ")": "shift-0", "_": "shift-minus", "+": "shift-equal",
+    "{": "shift-bracket_left", "}": "shift-bracket_right",
+    ":": "shift-semicolon", '"': "shift-apostrophe", "~": "shift-grave_accent",
+    "|": "shift-backslash", "<": "shift-comma", ">": "shift-dot",
+    "?": "shift-slash",
+}
 
 
 class QMP:
@@ -90,6 +108,23 @@ def main() -> int:
         addr, size, path = int(rest[0], 0), int(rest[1], 0), rest[2]
         q.cmd("memsave", val=addr, size=size, filename=path)
         print(f"wrote {size} bytes of guest virtual memory from 0x{addr:x} to {path}")
+    elif op == "type":
+        # Driving a guest that has no network and no agent: the only input
+        # channel is the emulated keyboard, so text has to be sent a keystroke
+        # at a time. Shifted characters are sent as explicit chords.
+        text = " ".join(rest)
+        # Under TCG the guest consumes keystrokes far slower than under KVM;
+        # 0.03s outruns the shell and characters get dropped. Tunable.
+        delay = float(os.environ.get("PANOPT_TYPE_DELAY", "0.03"))
+        for ch in text:
+            if ch in KEYMAP:
+                q.hmp("sendkey " + KEYMAP[ch])
+            elif ch.isalnum():
+                q.hmp("sendkey " + (("shift-" + ch.lower()) if ch.isupper() else ch))
+            else:
+                continue
+            time.sleep(delay)
+        print(f"typed {len(text)} chars")
     elif op == "hmp":
         line = " ".join(rest)
         if line.strip() in ("quit", "q"):

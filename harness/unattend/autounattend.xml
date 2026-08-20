@@ -97,6 +97,21 @@
   </settings>
 
   <settings pass="specialize">
+    <!-- OOBE otherwise stops on the network-required screen ("Why did my PC
+         restart?"), because the harness deliberately attaches no NIC. BypassNRO
+         is the documented way to let OOBE proceed with no connectivity, so the
+         guest stays egress-blocked by construction rather than by policy. -->
+    <component name="Microsoft-Windows-Deployment"
+               processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35"
+               language="neutral" versionScope="nonSxS">
+      <RunSynchronous>
+        <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+          <Order>1</Order>
+          <Description>Allow OOBE to complete without a network</Description>
+          <Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path>
+        </RunSynchronousCommand>
+      </RunSynchronous>
+    </component>
     <component name="Microsoft-Windows-Shell-Setup"
                processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35"
                language="neutral" versionScope="nonSxS">
