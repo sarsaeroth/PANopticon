@@ -394,6 +394,63 @@ real-mode VP start is itself a *fallback* Hyper-V takes after something earlier
 did not go as expected, and the handler declines because it does not believe
 that VP should be executing there at all.
 
+### It was never a VP trampoline: it is SMM
+
+The "real-mode VP at `0x8000`" reading was wrong, and the register dump says so
+plainly:
+
+```
+EIP=00008000  CPL=0  SMM=1
+CS =f900 7bff9000 ffffffff 00809300
+```
+
+`SMM=1`. `CS.selector=0xf900` with `CS.base=0x7bff9000` is SMBASE with the
+selector being SMBASE>>4 truncated to 16 bits, and SMM entry is at
+SMBASE+0x8000 — which is `0x7c001000`, the faulting GPA exactly. This is an
+**SMI**, not a VP startup. The harness runs `-machine q35,smm=on` because the
+Secure Boot OVMF build needs SMM to protect variables, so SMIs happen.
+
+QEMU enters SMM while still in guest mode, so the SMM handler fetch at
+SMBASE+0x8000 is translated through the *guest's* nested page tables — where
+Hyper-V has every reason to have marked SMRAM non-executable. Hence an NPF that
+the hypervisor will never "fix", because from its point of view nothing is
+wrong.
+
+**Fix (0014):** SMM is more privileged than the hypervisor and SMRAM is
+protected physically, not by the guest's NPT, so nested translation must not
+apply while `HF_SMM_MASK` is set.
+
+Two other approaches were tried and rejected:
+
+- *`smm=off`.* The Secure Boot OVMF build hangs without SMM before it ever
+  reaches `bootmgfw` (`boots=0`), so this is not available to us.
+- *An unconditional `SVM_EXIT_SMI` on entering SMM from guest mode*, which is
+  what KVM's `svm_enter_smm()` does. Wrong here: KVM is L0 emulating SVM for an
+  L1 hypervisor and owns SMM itself, whereas we are L0. Handing a hypervisor an
+  exit it never set an intercept for stops it dead — Hyper-V issued exactly one
+  more VMRUN and then none, VMRUN count frozen at 1551.
+
+### A second missed nRIP site, in our own patch
+
+`0007` set out to publish nRIP for every helper-raised intercept and missed
+one: `helper_write_crN()` raises `SVM_EXIT_CR0_SEL_WRITE` from inside itself,
+but `gen_helper_write_crN` was not in the list. That leaves a stale nRIP on
+exactly the CR0 write a guest uses to enter protected mode. Fixed, along with
+`set_dr`/`get_dr`, which are intercepted for the same reason.
+
+### Still not booting
+
+With both fixes the failure has moved but not gone. Hyper-V now loops on
+`SVM_EXIT_CR0_SEL_WRITE` (0x65) at a guest RIP that never advances, taking the
+same intercept repeatedly without updating guest CR0 or clearing the intercept,
+until the machine ends up in SMM and stops. The SMM handler does now execute —
+it reaches a 64-bit RIP instead of faulting at SMBASE+0x8000 — so that part is
+genuinely fixed; what remains is why Hyper-V's CR0 emulation does not stick.
+
+Both fixes are kept because both are correct independently of this: SMM must
+not be subject to guest paging, and a helper-raised intercept must publish a
+correct nRIP. Neither is a workaround for the other.
+
 ### Falsified along the way
 
 None of these are the cause; recorded so they are not retried.

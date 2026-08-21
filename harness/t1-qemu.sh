@@ -29,7 +29,7 @@ set -euo pipefail
 
 STATE="${PWD}/harness/state/default"
 DISK=""; CDROM=""; DEBUG=0; MEM=4096; ACCEL=tcg; SMP=2; UNATTEND=""
-RR_MODE=""; RR_FILE=""; ICOUNT_SHIFT=7; CPU=qemu64; IOMMU=""
+RR_MODE=""; RR_FILE=""; ICOUNT_SHIFT=7; CPU=qemu64; IOMMU=""; SMM=on
 
 # Prefer the patched tree: upstream QEMU does not journal TPM traffic, so
 # record/replay of a measured boot only works with harness/patches applied.
@@ -67,6 +67,11 @@ while [[ $# -gt 0 ]]; do
     --cpu)   CPU="$2";   shift 2 ;;
     --iommu) IOMMU="$2"; shift 2 ;;
     --unattend) UNATTEND="$2"; shift 2 ;;
+    --smm)
+      # SMM interacts badly with a guest hypervisor: QEMU enters SMM while
+      # still in guest mode, so the SMRAM fetch at SMBASE+0x8000 is translated
+      # through the guest's nested page tables. See docs/t2-hyperv-blocker.md.
+      SMM="$2"; shift 2;;
     --record) RR_MODE=record; RR_FILE="$2"; shift 2 ;;
     --replay) RR_MODE=replay; RR_FILE="$2"; shift 2 ;;
     --icount-shift) ICOUNT_SHIFT="$2"; shift 2 ;;
@@ -118,7 +123,7 @@ if [[ -n "$RR_MODE" ]]; then
 fi
 
 ARGS=(
-  -machine q35,smm=on
+  -machine q35,smm=$SMM
   -accel "$ACCEL"
   -L "$QEMU_DATA"
   -cpu "$CPU"

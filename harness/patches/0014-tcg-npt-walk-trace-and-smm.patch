@@ -1,5 +1,5 @@
 diff --git a/target/i386/tcg/system/excp_helper.c b/target/i386/tcg/system/excp_helper.c
-index f622b5d..85fe457 100644
+index f622b5d..e83a1a3 100644
 --- a/target/i386/tcg/system/excp_helper.c
 +++ b/target/i386/tcg/system/excp_helper.c
 @@ -526,6 +526,64 @@ static G_NORETURN void raise_stage2(CPUX86State *env, TranslateFault *err,
@@ -67,3 +67,30 @@ index f622b5d..85fe457 100644
      switch (err->stage2) {
      case S2_GPT:
          exit_info_1 |= SVM_NPTEXIT_GPT;
+@@ -549,7 +607,25 @@ static bool get_physical_address(CPUX86State *env, vaddr addr,
+                                  uint64_t ra)
+ {
+     TranslateParams in;
+-    bool use_stage2 = env->hflags2 & HF2_NPT_MASK;
++    /*
++     * SMM is more privileged than the hypervisor, and SMRAM is protected at
++     * the physical level rather than by the guest's nested page tables. So
++     * nested translation must not apply while in SMM: the SMI handler is
++     * fetched from SMBASE+0x8000 as a host-physical address.
++     *
++     * Without this, an SMI taken in guest mode has its SMRAM fetch translated
++     * through the guest's NPT, where a hypervisor has every reason to have
++     * marked SMRAM non-executable -- under Hyper-V, an unresolvable
++     * SVM_EXIT_NPF with the CPU stuck at EIP=0x8000, CS.base=SMBASE, SMM=1.
++     *
++     * Taking an unconditional SVM_EXIT_SMI instead (as KVM's svm_enter_smm()
++     * does) is not the answer here: KVM is L0 emulating SVM for an L1 guest
++     * hypervisor and owns SMM itself, whereas we are L0. Handing a hypervisor
++     * an exit it never requested an intercept for stops it dead -- Hyper-V
++     * issues no further VMRUNs after receiving one.
++     */
++    bool use_stage2 = (env->hflags2 & HF2_NPT_MASK) &&
++                      !(env->hflags & HF_SMM_MASK);
+ 
+     in.addr = addr;
+     in.access_type = access_type;

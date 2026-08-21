@@ -1,8 +1,37 @@
 diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
-index 1a7fab9..a4d2b92 100644
+index 1a7fab9..085938a 100644
 --- a/target/i386/tcg/emit.c.inc
 +++ b/target/i386/tcg/emit.c.inc
-@@ -1900,6 +1900,7 @@ static void gen_CPUID(DisasContext *s, X86DecodedInsn *decode)
+@@ -261,6 +261,7 @@ static void gen_load(DisasContext *s, X86DecodedInsn *decode, int opn, TCGv v)
+         break;
+     case X86_OP_DR:
+         /* CR4.DE tested in the helper.  */
++        gen_svm_next_eip(s);
+         gen_helper_get_dr(v, tcg_env, tcg_constant_i32(op->n));
+         break;
+ #endif
+@@ -365,11 +366,20 @@ static void gen_writeback(DisasContext *s, X86DecodedInsn *decode, int opn, TCGv
+         if (op->n == 8) {
+             translator_io_start(&s->base);
+         }
++        /*
++         * helper_write_crN() raises SVM_EXIT_CR0_SEL_WRITE from inside itself,
++         * so this is one of the helper-raised intercepts that needs nRIP
++         * published here -- the helper cannot know the instruction length.
++         * Missing it leaves a stale nRIP on exactly the CR0 write a guest uses
++         * to enter protected mode.
++         */
++        gen_svm_next_eip(s);
+         gen_helper_write_crN(tcg_env, tcg_constant_i32(op->n), v);
+         s->base.is_jmp = DISAS_EOB_NEXT;
+         break;
+     case X86_OP_DR:
+         /* CR4.DE tested in the helper.  */
++        gen_svm_next_eip(s);
+         gen_helper_set_dr(tcg_env, tcg_constant_i32(op->n), v);
+         s->base.is_jmp = DISAS_EOB_NEXT;
+         break;
+@@ -1900,6 +1910,7 @@ static void gen_CPUID(DisasContext *s, X86DecodedInsn *decode)
  {
      gen_update_cc_op(s);
      gen_update_eip_cur(s);
@@ -10,7 +39,7 @@ index 1a7fab9..a4d2b92 100644
      gen_helper_cpuid(tcg_env);
  }
  
-@@ -2046,6 +2047,7 @@ static void gen_HLT(DisasContext *s, X86DecodedInsn *decode)
+@@ -2046,6 +2057,7 @@ static void gen_HLT(DisasContext *s, X86DecodedInsn *decode)
  #ifdef CONFIG_SYSTEM_ONLY
      gen_update_cc_op(s);
      gen_update_eip_next(s);
@@ -18,7 +47,7 @@ index 1a7fab9..a4d2b92 100644
      gen_helper_hlt(tcg_env);
      s->base.is_jmp = DISAS_NORETURN;
  #endif
-@@ -2819,6 +2821,7 @@ static void gen_PAUSE(DisasContext *s, X86DecodedInsn *decode)
+@@ -2819,6 +2831,7 @@ static void gen_PAUSE(DisasContext *s, X86DecodedInsn *decode)
  {
      gen_update_cc_op(s);
      gen_update_eip_next(s);
@@ -26,7 +55,7 @@ index 1a7fab9..a4d2b92 100644
      gen_helper_pause(tcg_env);
      s->base.is_jmp = DISAS_NORETURN;
  }
-@@ -3560,6 +3563,7 @@ static void gen_RDMSR(DisasContext *s, X86DecodedInsn *decode)
+@@ -3560,6 +3573,7 @@ static void gen_RDMSR(DisasContext *s, X86DecodedInsn *decode)
  {
      gen_update_cc_op(s);
      gen_update_eip_cur(s);
@@ -34,7 +63,7 @@ index 1a7fab9..a4d2b92 100644
      gen_helper_rdmsr(tcg_env);
  }
  #else
-@@ -3571,6 +3575,7 @@ static void gen_RDPMC(DisasContext *s, X86DecodedInsn *decode)
+@@ -3571,6 +3585,7 @@ static void gen_RDPMC(DisasContext *s, X86DecodedInsn *decode)
      gen_update_cc_op(s);
      gen_update_eip_cur(s);
      translator_io_start(&s->base);
@@ -42,7 +71,7 @@ index 1a7fab9..a4d2b92 100644
      gen_helper_rdpmc(tcg_env);
      s->base.is_jmp = DISAS_NORETURN;
  }
-@@ -3580,6 +3585,7 @@ static void gen_RDTSC(DisasContext *s, X86DecodedInsn *decode)
+@@ -3580,6 +3595,7 @@ static void gen_RDTSC(DisasContext *s, X86DecodedInsn *decode)
      gen_update_cc_op(s);
      gen_update_eip_cur(s);
      translator_io_start(&s->base);
@@ -50,7 +79,7 @@ index 1a7fab9..a4d2b92 100644
      gen_helper_rdtsc(tcg_env);
  }
  
-@@ -4708,6 +4714,7 @@ static void gen_WRMSR(DisasContext *s, X86DecodedInsn *decode)
+@@ -4708,6 +4724,7 @@ static void gen_WRMSR(DisasContext *s, X86DecodedInsn *decode)
  {
      gen_update_cc_op(s);
      gen_update_eip_cur(s);
@@ -58,8 +87,23 @@ index 1a7fab9..a4d2b92 100644
      gen_helper_wrmsr(tcg_env);
      s->base.is_jmp = DISAS_EOB_NEXT;
  }
+@@ -4815,6 +4832,14 @@ static void gen_XSAVE(DisasContext *s, X86DecodedInsn *decode)
+     gen_helper_xsave(tcg_env, s->A0, features);
+ }
+ 
++static void gen_XSAVEC(DisasContext *s, X86DecodedInsn *decode)
++{
++    TCGv_i64 features = tcg_temp_new_i64();
++
++    tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
++    gen_helper_xsavec(tcg_env, s->A0, features);
++}
++
+ static void gen_XSAVEOPT(DisasContext *s, X86DecodedInsn *decode)
+ {
+     TCGv_i64 features = tcg_temp_new_i64();
 diff --git a/target/i386/tcg/translate.c b/target/i386/tcg/translate.c
-index 0cb87d0..d6ba631 100644
+index 0cb87d0..5cb1273 100644
 --- a/target/i386/tcg/translate.c
 +++ b/target/i386/tcg/translate.c
 @@ -76,6 +76,7 @@
@@ -181,7 +225,15 @@ index 0cb87d0..d6ba631 100644
              gen_helper_clgi(tcg_env);
              break;
  
-@@ -3456,6 +3499,7 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
+@@ -3420,6 +3463,7 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
+             tcg_gen_andi_tl(s->T0, s->T0, 0xf);
+             tcg_gen_andi_tl(s->T1, s->T1, ~0xe);
+             tcg_gen_or_tl(s->T0, s->T0, s->T1);
++            gen_svm_next_eip(s);
+             gen_helper_write_crN(tcg_env, tcg_constant_i32(0), s->T0);
+             s->base.is_jmp = DISAS_EOB_NEXT;
+             break;
+@@ -3456,6 +3500,7 @@ static void gen_multi0F(DisasContext *s, X86DecodedInsn *decode)
              gen_update_cc_op(s);
              gen_update_eip_cur(s);
              translator_io_start(&s->base);
@@ -189,7 +241,7 @@ index 0cb87d0..d6ba631 100644
              gen_helper_rdtsc(tcg_env);
              gen_helper_rdpid(s->T0, tcg_env);
              gen_op_mov_reg_v(s, dflag, R_ECX, s->T0);
-@@ -3720,6 +3764,9 @@ void tcg_x86_init(void)
+@@ -3720,6 +3765,9 @@ void tcg_x86_init(void)
      cpu_cc_src2 = tcg_global_mem_new(tcg_env, offsetof(CPUX86State, cc_src2),
                                       "cc_src2");
      cpu_eip = tcg_global_mem_new(tcg_env, offsetof(CPUX86State, eip), eip_name);
