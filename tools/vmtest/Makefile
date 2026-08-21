@@ -116,8 +116,28 @@ at_%.c: payload3.c
 at_%: at_%.c
 	$(CC) $(ATFLAGS) -o $@ $< -lm -lpthread
 
+# Channel inventory: one binary per implicit-flow laundering channel. These are
+# hand-written rather than tool-generated on purpose -- the point is to
+# enumerate the CHANNELS an obfuscator can use, so that detection and repair do
+# not depend on recognising Tigress, VMProtect or anything else in particular.
+LDCHANS = none count bitcopy table switch scaled bitserial file pipe
+
+launder: $(addprefix ld_,$(LDCHANS))
+	@python3 ../taintlab/symmap.py $(addprefix ld_,$(LDCHANS))
+
+ld_%: launder.c
+	$(CC) $(CFLAGS) -DLD_$(shell echo $* | tr a-z A-Z) -o $@ $<
+
+# Same channels without the volatile barriers, to see which ones gcc folds back
+# into a data move. docs/anti-taint.md: counter_int is undone this way while
+# still paying full runtime cost, so fold-susceptibility is a property of the
+# channel worth measuring separately from whether the channel works at all.
+ldfold_%: launder.c
+	$(CC) $(CFLAGS) -DLD_$(shell echo $* | tr a-z A-Z) -DLD_NO_VOLATILE -o $@ $<
+
 clean:
 	rm -f vm_switch vm_indirect vm_hard vm_hard_sym vm_antitaint payload_plain \
+	      $(addprefix ld_,$(LDCHANS)) at_none \
 	      payload_virt payload_virt_stripped
 
-.PHONY: all clean tigress tigress-taint antitaint
+.PHONY: all clean tigress tigress-taint antitaint launder

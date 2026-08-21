@@ -37,20 +37,50 @@ Two modes:
           discovery: we already know the answer for vm_antitaint and are asking
           whether the repair works, not whether it can be found.
 
-Usage: run.sh launder_detect.py [detect|defeat]
+Two target shapes are supported:
+
+  vm_antitaint    the hand-written VM. Labelled region is the bytecode; the
+                  repair is validated against the vPC stack slot.
+  anything in     the launder.c channel inventory and the Tigress at_* builds.
+  symmap.json     Labelled region is seed[]; the repair is validated by asking
+                  whether compute's return value regains its label.
+
+The second shape is what makes this a channel inventory rather than a
+Tigress-specific result -- the same detector is pointed at counting copies, bit
+copies, table indexing, switch dispatch and kernel round trips without knowing
+which is which.
+
+Usage: run.sh launder_detect.py <target> [detect|defeat]
 """
-import sys
+import json, os, sys
 from pandare import Panda
 
-MODE = sys.argv[1] if len(sys.argv) > 1 else "detect"
+TARGET = sys.argv[1] if len(sys.argv) > 1 else "vm_antitaint"
+MODE = sys.argv[2] if len(sys.argv) > 2 else "detect"
 if MODE not in ("detect", "defeat"):
     sys.exit("mode must be detect or defeat")
 
-TARGET = "vm_antitaint"
-RUN_LO, RUN_HI = 0x4018a0, 0x4018a0 + 0x53a
-PROG, PROG_LEN = 0x487060, 37
-# Validation only, and only in defeat mode.
-DISPATCH, SLOT_OFF = 0x4018f0, -0x6c
+_SM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "symmap.json")
+SYMS = json.load(open(_SM)) if os.path.exists(_SM) else {}
+
+if TARGET == "vm_antitaint":
+    SHAPE = "vm"
+    LABEL_AT = 0x4018a0                     # run() entry
+    RUN_LO, RUN_HI = 0x4018a0, 0x4018a0 + 0x53a
+    PROG, PROG_LEN = 0x487060, 37
+    DISPATCH, SLOT_OFF = 0x4018f0, -0x6c
+    RESULT_AT = None
+elif TARGET in SYMS:
+    S = SYMS[TARGET]
+    SHAPE = "seed"
+    LABEL_AT = S["main"]                    # not compute: see taint_seed.py
+    RUN_LO = S.get("count_lo", S["compute"])
+    RUN_HI = S.get("count_hi", S["compute"] + S.get("compute_size", 0))
+    PROG, PROG_LEN = S["seed"], S["seed_len"]
+    DISPATCH, SLOT_OFF = None, None
+    RESULT_AT = S["post_call"]
+else:
+    sys.exit(f"unknown target {TARGET}; run symmap.py or use vm_antitaint")
 
 LABEL = 1
 REGS = ["RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP",
@@ -64,10 +94,11 @@ MIN_VALUE = 4
 
 panda = Panda(generic="x86_64")
 state = {"labelled": 0, "blocks": 0, "witnesses": {}, "relabels": 0,
-         "slot_tainted": 0, "slot_checks": 0, "done": False, "log": []}
+         "slot_tainted": 0, "slot_checks": 0, "done": False, "log": [],
+         "result": None}
 
 
-@panda.hook(RUN_LO, kernel=False)
+@panda.hook(LABEL_AT, kernel=False)
 def at_run(cpu, tb, h):
     if state["labelled"]:
         return
@@ -83,7 +114,8 @@ def at_run(cpu, tb, h):
         except Exception:
             pass
     state["labelled"] = n
-    state["log"].append(f"labelled {n}/{PROG_LEN} bytecode bytes")
+    state["log"].append(f"labelled {n}/{PROG_LEN} bytes at {PROG:#x} "
+                        f"({'bytecode' if SHAPE == 'vm' else 'seed'})")
 
 
 @panda.cb_before_block_exec
@@ -138,7 +170,8 @@ def scan(cpu, tb):
             w["count"] += 1
             if len(w["vals"]) < 16:
                 w["vals"].add(cv)
-            if MODE == "defeat" and cv < PROG_LEN:
+            plausible = (cv < PROG_LEN) if SHAPE == "vm" else True
+            if MODE == "defeat" and plausible:
                 # Plausible index into the labelled region: re-apply the label
                 # so propagation continues past the laundering point.
                 try:
@@ -154,8 +187,9 @@ def scan(cpu, tb):
             break
 
 
-@panda.hook(DISPATCH, kernel=False)
-def at_dispatch(cpu, tb, h):
+if SHAPE == "vm":
+  @panda.hook(DISPATCH, kernel=False)
+  def at_dispatch(cpu, tb, h):
     """Validation: did the vPC slot regain its label?"""
     if not state["labelled"] or state["done"]:
         return
@@ -170,6 +204,21 @@ def at_dispatch(cpu, tb, h):
         state["done"] = True
         report()
         panda.end_analysis()
+else:
+  @panda.hook(RESULT_AT, kernel=False)
+  def at_result(cpu, tb, h):
+    """Validation: did compute's return value regain its label?"""
+    if not state["labelled"] or state["done"]:
+        return
+    state["done"] = True
+    val = panda.arch.get_reg(cpu, "RAX") & 0xffffffff
+    try:
+        hit = panda.taint_check_reg(panda.arch.registers["RAX"])
+    except Exception:
+        hit = None
+    state["result"] = (val, bool(hit))
+    report()
+    panda.end_analysis()
 
 
 def report():
@@ -191,15 +240,22 @@ def report():
         print(f"    {pc:#x}  {cn:<12s} == {tn:<4s} x{w['count']:<4d} "
               f"distinct={len(vals):<2d} values={[hex(v) for v in vals[:8]]}"
               f"{'  <- all index the labelled region' if idx else ''}")
-    print(f"  vPC slot tainted at {state['slot_tainted']}/{state['slot_checks']} "
-          f"dispatch checks")
+    if SHAPE == "vm":
+        print(f"  vPC slot tainted at {state['slot_tainted']}/"
+              f"{state['slot_checks']} dispatch checks")
+        recovered = state["slot_tainted"] > 0
+    else:
+        val, hit = state.get("result", (0, False))
+        print(f"  result value={val:#010x} correct={val == 0x59d4c3ff} "
+              f"tainted={'YES' if hit else 'NO'}")
+        recovered = bool(hit)
+    print(f"  MACHINE  {TARGET},{MODE},{len(state['witnesses'])},"
+          f"{state['relabels']},{'RECOVERED' if recovered else 'no'}")
     if MODE == "defeat":
         print(f"  relabels applied: {state['relabels']}")
-        if state["slot_tainted"] > 0:
-            print("  VERDICT  the laundered value was re-labelled and the vPC "
-                  "signal is back")
-        else:
-            print("  VERDICT  relabelling did not restore the vPC signal")
+        print("  VERDICT  " + ("the laundered value was re-labelled and the "
+                               "signal is back" if recovered else
+                               "relabelling did not restore the signal"))
 
 
 @panda.queue_blocking

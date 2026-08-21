@@ -71,7 +71,16 @@ for b in sys.argv[1:]:
     pc = post_call(b, c)
     if pc is None:
         print(f"{name}: SKIP (no call site found)"); continue
+    # Block counting must span every function that does the work. In the
+    # launder.c targets the channel lives in launder(), called from compute(),
+    # so a range covering compute alone would miss all of it.
+    lo, hi = c, c + (nm_size(b, "compute") or 0)
+    la = nm_sym(b, "launder")
+    if la is not None:
+        lo = min(lo, la)
+        hi = max(hi, la + (nm_size(b, "launder") or 0))
     out[name] = {"main": m, "compute": c, "compute_size": nm_size(b, "compute") or 0,
+                 "count_lo": lo, "count_hi": hi,
                  "seed": s, "seed_len": 12, "post_call": pc}
     print(f"{name}: main={m:#x} compute={c:#x} (+{out[name]['compute_size']:#x}) "
           f"seed={s:#x} post_call={pc:#x}")

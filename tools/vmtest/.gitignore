@@ -12,3 +12,5 @@ at_*
 probe.c
 at_none
 payload_virt
+ld_*
+ldfold_*

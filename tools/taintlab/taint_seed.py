@@ -59,8 +59,8 @@ def at_main(cpu, tb, h):
                         f"(at main, before compute is translated)")
 
 
-COMPUTE_LO = S["compute"]
-COMPUTE_HI = S["compute"] + S.get("compute_size", 0)
+COMPUTE_LO = S.get("count_lo", S["compute"])
+COMPUTE_HI = S.get("count_hi", S["compute"] + S.get("compute_size", 0))
 
 
 @panda.cb_before_block_exec
@@ -90,7 +90,8 @@ def at_result(cpu, tb, h):
         print(" ", line)
     print(f"  RESULT   value={val:#010x} correct={val == 0x59d4c3ff}")
     print(f"  TAINTED  {'YES' if hit else 'NO'}")
-    print(f"  BLOCKS   {state['blocks']} basic blocks executed inside compute()")
+    print(f"  BLOCKS   {state['blocks']} basic blocks in "
+          f"[{COMPUTE_LO:#x},{COMPUTE_HI:#x})")
     print(f"  MACHINE  {TARGET},{val:#010x},{val == 0x59d4c3ff},"
           f"{'YES' if hit else 'NO'},{state['blocks']}")
     panda.end_analysis()
