@@ -10,3 +10,5 @@ vm_antitaint
 v333*
 at_*
 probe.c
+at_none
+payload_virt

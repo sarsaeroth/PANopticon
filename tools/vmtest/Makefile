@@ -83,8 +83,41 @@ v333: v333.c
 at_pc: at_pc.c
 	$(CC) $(CFLAGS) -o $@ $<
 
+# AntiTaintAnalysis variants, one per implicit-flow primitive, WITHOUT
+# Virtualize -- so the transform is measured on its own rather than composed
+# with virtualisation as in at_pc. Inputs come from payload3.c's global seed[]
+# so there is one labelable region in every variant.
+#
+# TIGRESS_ENV alone is not enough here: the timing kinds need InitEntropy, and
+# nearly all of them need libc symbols that payload3.c declares by hand because
+# CIL cannot parse glibc headers.
+#
+# -Wno-incompatible-pointer-types: gcc 14 rejects Tigress's qsort comparator.
+ATFLAGS = $(CFLAGS) -Wno-incompatible-pointer-types -Wno-builtin-declaration-mismatch
+ATKINDS = counter_int counter_float bitcopy_loop bitcopy_unrolled file_write
+
+antitaint: at_none $(addprefix at_,$(ATKINDS))
+	@python3 ../taintlab/symmap.py at_none $(addprefix at_,$(ATKINDS))
+
+at_none: payload3.c
+	$(CC) $(ATFLAGS) -o $@ $< -lm -lpthread
+
+at_%.c: payload3.c
+	tigress --Environment=$(TIGRESS_ENV) \
+	        --Transform=InitEntropy --Functions=main \
+	        --Transform=InitImplicitFlow --Functions=main \
+	          --InitImplicitFlowKinds=$* --InitImplicitFlowHandlerCount=4 \
+	        --Transform=AntiTaintAnalysis --Functions=compute \
+	          --AntiTaintAnalysisKinds=vars \
+	          --LocalVariables='compute:r0,r1,r2,acc' \
+	          --AntiTaintAnalysisImplicitFlow='(single $*)' \
+	        --out=$@ $< -lm -lpthread
+
+at_%: at_%.c
+	$(CC) $(ATFLAGS) -o $@ $< -lm -lpthread
+
 clean:
 	rm -f vm_switch vm_indirect vm_hard vm_hard_sym vm_antitaint payload_plain \
 	      payload_virt payload_virt_stripped
 
-.PHONY: all clean tigress tigress-taint
+.PHONY: all clean tigress tigress-taint antitaint

@@ -1,0 +1,81 @@
+#!/usr/bin/env python3
+"""
+Derive the addresses taint_seed.py needs, straight from each binary.
+
+Hand-maintaining a SYMS table stopped scaling once there was a variant per
+implicit-flow primitive, and hardcoded addresses are how the earlier runs ended
+up pointing at an ad-hoc build. Everything here comes from nm/objdump on the
+binary that will actually be executed.
+
+  main      : where taint is enabled and `seed` is labelled. NOT compute --
+              compute loads seed in its first basic block, and enabling taint
+              inside a block that is already executing leaves that block
+              uninstrumented, so the loads happen untracked and even the
+              control comes back untainted.
+  compute   : entry, used to bound the block count
+  post_call : the block main's `call compute` returns into; RAX is the result
+  seed      : the labelled input array
+
+Usage: symmap.py <binary>...   -> writes tools/taintlab/symmap.json
+"""
+import json, re, subprocess, sys, os
+
+def nm_sym(binary, name):
+    out = subprocess.run(["nm", binary], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) >= 3 and p[2] == name:
+            return int(p[0], 16)
+    return None
+
+
+def nm_size(binary, name):
+    out = subprocess.run(["nm", "-S", binary], capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        p = line.split()
+        if len(p) >= 4 and p[3] == name:
+            return int(p[1], 16)
+    return None
+
+def post_call(binary, compute_addr):
+    """Address of the instruction following `call compute` inside main."""
+    out = subprocess.run(["objdump", "-d", "--no-show-raw-insn", binary],
+                         capture_output=True, text=True).stdout
+    in_main = False
+    prev_was_call = False
+    for line in out.splitlines():
+        if re.match(r'^[0-9a-f]+ <main>:', line):
+            in_main = True; continue
+        if in_main and re.match(r'^[0-9a-f]+ <', line):
+            break
+        m = re.match(r'\s*([0-9a-f]+):\s+(.*)', line)
+        if not m or not in_main:
+            continue
+        addr, insn = int(m.group(1), 16), m.group(2)
+        if prev_was_call:
+            return addr
+        # match the call by target address, not by symbol text
+        c = re.match(r'call\s+([0-9a-f]+)', insn)
+        if c and int(c.group(1), 16) == compute_addr:
+            prev_was_call = True
+    return None
+
+out = {}
+for b in sys.argv[1:]:
+    name = os.path.basename(b)
+    c = nm_sym(b, "compute")
+    s = nm_sym(b, "seed")
+    m = nm_sym(b, "main")
+    if c is None or s is None or m is None:
+        print(f"{name}: SKIP (compute={c} seed={s} main={m})"); continue
+    pc = post_call(b, c)
+    if pc is None:
+        print(f"{name}: SKIP (no call site found)"); continue
+    out[name] = {"main": m, "compute": c, "compute_size": nm_size(b, "compute") or 0,
+                 "seed": s, "seed_len": 12, "post_call": pc}
+    print(f"{name}: main={m:#x} compute={c:#x} (+{out[name]['compute_size']:#x}) "
+          f"seed={s:#x} post_call={pc:#x}")
+
+dest = os.path.join(os.path.dirname(os.path.abspath(__file__)), "symmap.json")
+json.dump(out, open(dest, "w"), indent=2, sort_keys=True)
+print(f"-> {dest} ({len(out)} targets)")
