@@ -1,9 +1,16 @@
 # vmtest — a virtualised program with known ground truth
 
-Built for the Phase 0 question in `docs/build-order.md`: **does taint answer
-devirtualisation questions better than the cheap alternatives?** That is only
-checkable against a target whose answers we already know, which is why the first
-one is written rather than found.
+**These are workflow-prototyping targets, not benchmarks.**
+
+Their job is to let the tooling be built and debugged against known answers:
+can we label the bytecode, does taint propagate where it should, can we read the
+output and check it against ground truth we already hold. That is what makes
+them useful, and it is independent of how hard they are.
+
+They are explicitly *not* an adversary. Tigress at defaults and a 200-line
+hand-written interpreter say nothing about VMProtect on `vgk.sys`, which has
+MBA-mangled handlers, encrypted bytecode and a rotating counter. Prototype here,
+then apply to the real thing.
 
 All three variants compute the same value, `result=0x59d4c3ff`, so a wrong
 devirtualisation produces a wrong number rather than a plausible-looking one.
@@ -115,13 +122,23 @@ output — structural analysis finds the dispatcher and the vPC. The
 "incremented by different constants in different handlers" signature survives
 the switch from an index to a pointer.
 
-**This is the central Phase 0 finding so far, and it is unfavourable to the
-premise.** Taint has to beat this, not merely reproduce it.
+**What this does and does not mean.** An earlier version of this document called
+it "the central Phase 0 finding, unfavourable to the premise". That was wrong on
+two counts and is retracted.
 
-Caveat worth keeping: this is Tigress 3.0 `Virtualize` at defaults, with no
-hardening options applied, and real VMProtect adds MBA-obfuscated handlers,
-encrypted bytecode and a rotating vPC. `vm_hard` is currently the only target
-where the structural rule actually fails.
+First, the "baseline" is a human reading disassembly while knowing the answer,
+not a tool run blind. It was already caveated below, and then headlined anyway.
+
+Second, and more basically: nobody claimed taint was needed for *undefended*
+virtualisation. The premise in `docs/taint-assessment.md` concerns real
+protected code. Tigress at defaults cannot adjudicate it in either direction.
+
+What the measurement is actually good for is narrower and still worth having:
+**dispatcher detection looks cheap and robust.** Hub in-degree separated the
+dispatcher decisively in all four targets, including across index-vs-pointer and
+register-vs-stack designs. If that holds up on real targets, `vmp_dispatcher_detect`
+may not need dataflow at all — which is a useful thing to know when deciding
+what to spend taint on.
 
 ## What taint has to demonstrate
 

@@ -83,9 +83,19 @@ a deliberate choice rather than momentum.
 
 ## The two gates
 
-**After Phase 0.** If `taint2` does not demonstrate value on a real corpus
-target, stop and revisit `pan-ty7` before spending Phase 2. That is the whole
-point of putting it first.
+**After Phase 0.** If `taint2` does not demonstrate value, stop and revisit
+`pan-ty7` before spending Phase 2.
+
+Two things that gate must be read carefully about, because the first attempt at
+it got both wrong:
+
+- **It is judged against a representative target, not a scaffold.** The
+  Tigress and hand-rolled binaries in `tools/vmtest` exist to prototype the
+  workflow against known answers — to get the labelling, propagation and
+  readout working. They are not adversaries, and taint underperforming a
+  heuristic on them decides nothing.
+- **A heuristic beating taint on an easy target is not evidence against
+  taint.** It is evidence that the target is easy.
 
 **After Phase 1 step 4.** If Vanguard pins certificates and the hardware report
 is unreadable, the network layer still has value for other targets, but the
