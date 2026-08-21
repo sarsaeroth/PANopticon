@@ -1,7 +1,15 @@
 ---
 tags: [internals, operational, security, isolation, riot-account]
-status: REVISIT-PENDING
+status: RESOLVED 2026-08-21
 ---
+
+> **Resolved 2026-08-21.** The posture is decided and recorded in
+> `docs/network-posture.md`: the lab is neither airgapped nor connected — we
+> *are* the network. Traffic terminates at infrastructure we control, is
+> decrypted and logged, and is dropped by default, forwarded upstream only for
+> destinations chosen explicitly per run. The throwaway-account and
+> egress-blocked rules below are superseded by that document; read it first.
+
 
 # Operational isolation — Vanguard runtime safety
 
