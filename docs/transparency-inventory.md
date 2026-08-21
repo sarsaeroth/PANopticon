@@ -113,40 +113,40 @@ acpi_oem=ALASKA - 1 ...
 bios=American Megatrends Inc. v5.17
 ```
 
-## Timing, measured
+## Timing, measured and tuned
 
 `tools/svmtest` test 7 brackets CPUID with RDTSC, taking the minimum over 64
-repeats (the minimum is what a detector uses; noise only ever adds):
+repeats (the minimum is what a detector uses; noise only ever adds).
 
-| | `rdtsc`→`rdtsc` | `rdtsc`→`cpuid`→`rdtsc` | ratio |
+| | `rdtsc`->`rdtsc` | `rdtsc`->`cpuid`->`rdtsc` | ratio |
 |---|---:|---:|---:|
-| no icount | 58 | 80 | **1.4x** |
-| `-icount shift=7` | 384 | 768 | **2.0x** |
+| no icount | 64 | 84 | 1.3x |
+| `-icount shift=7`, before | 384 | 768 | 2.0x |
+| **`-icount shift=7`, now** | **384** | **3072** | **8.0x** |
 
-Bare metal is roughly 5–15x, because CPUID is serialising and costs a couple of
-hundred cycles against a ~20–30 cycle RDTSC pair. An intercepting hypervisor is
-50x or more, since each CPUID is a world switch.
+Bare metal is roughly 5-15x, because CPUID is serialising and costs a couple of
+hundred cycles against a ~20-30 cycle RDTSC pair. An intercepting hypervisor is
+50x or more, since each CPUID is a world switch. The tell originally pointed the
+*opposite* way from the one usually looked for: CPUID was too cheap, not too
+expensive.
 
-The tell is therefore the opposite of the one usually looked for: CPUID is too
-*cheap* here, not too expensive. Code checking "is CPUID slow, so am I in a VM"
-sees nothing; code that knows what CPUID should cost sees an anomaly, and the
-RDTSC pair is itself slow in absolute terms.
+The cause was that icount charges every instruction exactly one tick, so the
+CPUID path was simply one instruction longer than the baseline and nothing else
+distinguished them. The fix is a per-instruction cost weight
+(`0015-icount-cost-weights.patch`): `DisasContextBase` carries an
+`icount_extra_weight` that `gen_tb_end()` adds to the TB's icount charge,
+leaving `tb->icount` counting instructions as before. CPUID adds
+`PANOPT_CPUID_WEIGHT` (default 18).
 
-Tuning this is not a small change. Under icount every instruction costs the
-same one tick scaled by the shift, which is exactly why the ratio sits near
-2.0 — the CPUID path is simply one instruction longer. Making it
-bare-metal-shaped needs per-instruction cost weights in icount, which would
-also have to stay deterministic to keep replay sound. Tracked in `pan-7r1`.
+The ratio behaves as `2 + W/3`, so 18 lands at 8x. The weight is a fixed
+per-opcode constant, so it is deterministic and record/replay is unaffected;
+`PANOPT_CPUID_WEIGHT` exists so it can be recalibrated against a reference
+machine rather than argued about.
 
-### Why type 0 needs the harness
-
-QEMU emits a Type 0 unconditionally and now defaults it to the same AMI values,
-but that is not enough: OVMF installs its own Type 0 from `PcdFirmwareVendor`,
-and the firmware's wins. Only a table passed on the command line — a *user
-blob* — takes precedence. The string is not reachable by patching the firmware
-image either: OVMF's DXE volume is LZMA-compressed, so it does not appear in
-`OVMF_CODE_4M.secboot.fd` at all. Hence `-smbios type=0,...` lives in
-`t1-qemu.sh` next to the machine type, and no firmware rebuild is needed.
+**Limitation, stated plainly:** this only applies under `-icount`. Without it
+there is no instruction accounting to weight, and the ratio stays at 1.3x. That
+is the right place for it to work — record/replay is the mode this project runs
+in — but a non-icount run is still distinguishable on timing.
 
 ## Still open
 
