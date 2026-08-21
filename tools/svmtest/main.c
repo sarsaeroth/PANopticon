@@ -570,6 +570,62 @@ static int test_cpuid_transparency(void)
     return good;
 }
 
+/* ---- test 7: rdtsc / cpuid timing ----------------------------------- */
+
+/*
+ * A cheap and popular VM check: bracket CPUID with RDTSC. On bare metal CPUID
+ * is a serialising instruction costing a couple of hundred cycles; under a
+ * hypervisor that intercepts it, the same sequence costs thousands, because it
+ * is a world switch. Detectors compare the ratio against a plain RDTSC-to-RDTSC
+ * baseline rather than any absolute number, which makes it robust to clock
+ * speed and hard to fake by scaling the TSC.
+ *
+ * Characterisation only -- this reports what the harness looks like, so the
+ * numbers can be argued about with data instead of intuition.
+ */
+static u64 rdtsc_now(void)
+{
+    u32 lo, hi;
+    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((u64)hi << 32) | lo;
+}
+
+static int test_timing(void)
+{
+    u64 t0, t1, base = ~0ULL, withcpuid = ~0ULL;
+    u32 a, b, c, d;
+    int i;
+
+    puts("\n[test 7] rdtsc / cpuid timing\n");
+
+    /* Minimum over repeats: the minimum is what a detector uses, since noise
+     * only ever adds. */
+    for (i = 0; i < 64; i++) {
+        t0 = rdtsc_now();
+        t1 = rdtsc_now();
+        if (t1 - t0 < base) {
+            base = t1 - t0;
+        }
+    }
+
+    for (i = 0; i < 64; i++) {
+        t0 = rdtsc_now();
+        cpuid(0x00000000, &a, &b, &c, &d);
+        t1 = rdtsc_now();
+        if (t1 - t0 < withcpuid) {
+            withcpuid = t1 - t0;
+        }
+    }
+
+    puts("   rdtsc->rdtsc      = "); puthex(base); puts("\n");
+    puts("   rdtsc->cpuid->rdtsc = "); puthex(withcpuid); puts("\n");
+    puts("   ratio x100        = ");
+    puthex(base ? (withcpuid * 100) / base : 0);
+    puts("\n");
+    puts("   (bare metal is roughly 5-15x; an intercepting hypervisor 50x+)\n");
+    return 1;
+}
+
 void kmain(void)
 {
     u32 a, b, c, d;
@@ -646,6 +702,7 @@ void kmain(void)
      */
     pass &= test_xsavec();
     pass &= test_cpuid_transparency();
+    pass &= test_timing();
 
     noting = 1;
     test_realmode(0, "EFER=0, as a real guest has it");

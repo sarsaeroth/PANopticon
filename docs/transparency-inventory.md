@@ -113,6 +113,31 @@ acpi_oem=ALASKA - 1 ...
 bios=Ubuntu distribution of EDK II v2025.11-3ubuntu7      <- still a tell
 ```
 
+## Timing, measured
+
+`tools/svmtest` test 7 brackets CPUID with RDTSC, taking the minimum over 64
+repeats (the minimum is what a detector uses; noise only ever adds):
+
+| | `rdtsc`→`rdtsc` | `rdtsc`→`cpuid`→`rdtsc` | ratio |
+|---|---:|---:|---:|
+| no icount | 58 | 80 | **1.4x** |
+| `-icount shift=7` | 384 | 768 | **2.0x** |
+
+Bare metal is roughly 5–15x, because CPUID is serialising and costs a couple of
+hundred cycles against a ~20–30 cycle RDTSC pair. An intercepting hypervisor is
+50x or more, since each CPUID is a world switch.
+
+The tell is therefore the opposite of the one usually looked for: CPUID is too
+*cheap* here, not too expensive. Code checking "is CPUID slow, so am I in a VM"
+sees nothing; code that knows what CPUID should cost sees an anomaly, and the
+RDTSC pair is itself slow in absolute terms.
+
+Tuning this is not a small change. Under icount every instruction costs the
+same one tick scaled by the shift, which is exactly why the ratio sits near
+2.0 — the CPUID path is simply one instruction longer. Making it
+bare-metal-shaped needs per-instruction cost weights in icount, which would
+also have to stay deterministic to keep replay sound. Tracked in `pan-7r1`.
+
 ## Still open
 
 - **6 (partly)** — SMBIOS type 0 BIOS vendor still names EDK II and the distro
