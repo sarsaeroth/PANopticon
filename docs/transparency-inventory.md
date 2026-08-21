@@ -22,8 +22,8 @@ hypervisor. A single tell blocked the tier.
 
 | # | Tell | Where | Fix |
 |---|---|---|---|
-| 1 | `CPUID.01H:ECX.31` hypervisor-present, set unconditionally | `target/i386/cpu.c:7745` | `-cpu ...,-hypervisor` — **in use now** |
-| 2 | CPUID leaf `0x40000000` returns `TCGTCGTCGTCG` | `target/i386/cpu.c:8321` | already a property: `-cpu ...,tcg-cpuid=off` (`expose_tcg`, default true) |
+| 1 | `CPUID.01H:ECX.31` hypervisor-present, set unconditionally | `target/i386/cpu.c:7745` | **FIXED** — no longer forced; off by default, `+hypervisor` opts back in |
+| 2 | CPUID leaf `0x40000000` returns `TCGTCGTCGTCG` | `target/i386/cpu.c:8321` | **FIXED** — `expose_tcg` now defaults false, so the leaf reads as absent |
 | 3 | ACPI OEM IDs `BOCHS ` / `BXPC    ` | `include/hw/acpi/aml-build.h:7-8` | hardcoded; needs a patch or table override |
 | 4 | ATA/ATAPI model strings `QEMU HARDDISK`, `QEMU DVD-ROM` | `hw/ide/core.c:2649,2655`, `hw/ide/atapi.c:802` | settable per-drive via `model=`, or patch the defaults |
 | 5 | Disk/UEFI boot entries showing `QM00013`-style serials | observed in our own firmware serial log | set `serial=` per drive |
@@ -43,7 +43,11 @@ TCG doesn't support requested feature: CPUID[80000001h].EDX.fxsr-opt
 TCG doesn't support requested feature: CPUID[0Dh,ecx=01h].EAX.xsavec
 ```
 
-The guest is therefore told it is an EPYC while missing six features every real
+**Resolved.** All six are now implemented or honestly advertised, and `-cpu
+EPYC,enforce` under TCG drops nothing. The text below is kept as the record of
+what the problem was.
+
+The guest was therefore told it is an EPYC while missing six features every real
 EPYC has. That combination does not exist in silicon, and checking it is far
 cheaper for a detector than any timing attack. Advertising a CPU model whose
 feature set the emulator cannot honour is itself a fingerprint.
@@ -84,3 +88,27 @@ capability.
 That does not make VMX urgent yet. It does mean the decision should be driven by
 what the target corpus actually checks, which is a question to answer by
 measurement rather than assumption.
+
+
+## Regression tests
+
+Both CPUID tells and the CPU feature set are checked on every run of
+`tools/svmtest` (tests 5 and 6), so a change that quietly reintroduces one is
+caught by a test rather than by a driver deciding it is being watched:
+
+```
+ok 13 hypervisor-present bit clear
+   leaf 0x40000000 = 0x0 0x0 0x0 0x0
+ok 14 hypervisor leaf 0x40000000 reads as absent
+```
+
+## Still open
+
+- **3, 6** — ACPI OEM IDs (`BOCHS `/`BXPC`) and SMBIOS defaults (`pan-7c7`).
+- **4, 5** — ATA/ATAPI model strings and disk serials (`pan-7c7`).
+- **7** — MAC OUI: moot, the harness attaches no NIC.
+- Timing: `rdtsc`/`cpuid` cost under icount (`pan-7r1`).
+- `misalignsse` is advertised and TCG never enforces SSE alignment, so the
+  MXCSR.MM=0 case — where a fault is architected — still does not fault.
+- VME is advertised without semantics; unreachable from a long-mode guest, but
+  real for a 16/32-bit guest that enters v8086 mode (`pan-4a4`).

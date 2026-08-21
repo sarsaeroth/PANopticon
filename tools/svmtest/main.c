@@ -532,6 +532,44 @@ static int test_xsavec(void)
     return 1;
 }
 
+/* ---- test 6: CPUID transparency ------------------------------------- */
+
+/*
+ * The two CPUID tells that announce this is an emulator. Both are now off by
+ * default in the build (see 0013), and this is here so that a change which
+ * quietly turns either back on is caught by a test rather than by a driver
+ * deciding it is being watched.
+ */
+static int test_cpuid_transparency(void)
+{
+    u32 a, b, c, d;
+    int good = 1;
+
+    puts("\n[test 6] CPUID transparency\n");
+
+    cpuid(0x00000001, &a, &b, &c, &d);
+    puts("   leaf 1 ECX="); puthex(c); puts("\n");
+    if (c & (1u << 31)) {
+        fail("CPUID.01H:ECX.31 hypervisor-present is SET");
+        good = 0;
+    } else {
+        ok("hypervisor-present bit clear");
+    }
+
+    cpuid(0x40000000, &a, &b, &c, &d);
+    puts("   leaf 0x40000000 = "); puthex(a);
+    puts(" "); puthex(b); puts(" "); puthex(c); puts(" "); puthex(d);
+    puts("\n");
+    if (a || b || c || d) {
+        fail("hypervisor leaf 0x40000000 is populated (TCGTCGTCGTCG?)");
+        good = 0;
+    } else {
+        ok("hypervisor leaf 0x40000000 reads as absent");
+    }
+
+    return good;
+}
+
 void kmain(void)
 {
     u32 a, b, c, d;
@@ -607,6 +645,7 @@ void kmain(void)
      * same reason, so requiring it is correct, not an emulator artefact.
      */
     pass &= test_xsavec();
+    pass &= test_cpuid_transparency();
 
     noting = 1;
     test_realmode(0, "EFER=0, as a real guest has it");
