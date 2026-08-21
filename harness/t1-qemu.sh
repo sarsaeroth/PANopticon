@@ -33,8 +33,21 @@ RR_MODE=""; RR_FILE=""; ICOUNT_SHIFT=7; CPU=qemu64; IOMMU=""
 
 # Prefer the patched tree: upstream QEMU does not journal TPM traffic, so
 # record/replay of a measured boot only works with harness/patches applied.
-QEMU_BIN="${QEMU_BIN:-$PWD/vendor/qemu/build/qemu-system-x86_64}"
-[[ -x "$QEMU_BIN" ]] || QEMU_BIN=qemu-system-x86_64
+#
+# Order matters. harness/panopticon-vmm is the optimised, patched build we
+# actually ship and test against; vendor/qemu/build is the --enable-debug tree,
+# which is roughly 2x slower (5.5s vs 2.7s just to reach the firmware prompt)
+# and was the old default -- so every run had to remember to override QEMU_BIN,
+# and a forgotten override cost half the throughput silently. Stock
+# qemu-system-x86_64 is the last resort and cannot do T1 at all.
+for _cand in "$PWD/harness/panopticon-vmm" \
+             "$PWD/vendor/qemu/build-opt/qemu-system-x86_64" \
+             "$PWD/vendor/qemu/build/qemu-system-x86_64"; do
+  [[ -n "${QEMU_BIN:-}" ]] && break
+  [[ -x "$_cand" ]] && QEMU_BIN="$_cand"
+done
+QEMU_BIN="${QEMU_BIN:-qemu-system-x86_64}"
+[[ -x "$QEMU_BIN" ]] || command -v "$QEMU_BIN" >/dev/null || QEMU_BIN=qemu-system-x86_64
 
 # QEMU locates pc-bios relative to its own executable, so a binary copied out of
 # the build tree cannot find its ROMs. Point -L at the source tree explicitly.
