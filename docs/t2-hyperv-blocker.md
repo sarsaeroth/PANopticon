@@ -231,11 +231,46 @@ SVM vmexit code=00000400 info1=0000000100000004 rip=0000000000008000
 EFER.SVME clear      <- Hyper-V gives up, machine reboots
 ```
 
-`0x8000` is the real-mode VP startup trampoline. `info1=0x100000004` decodes as
-present=0, write=0, **user=1**, plus bit 32 (guest page-table walk). US=1 is
-suspicious for a real-mode guest at CPL 0 and may mean TCG is composing the
-nested fault error code wrongly — which would explain a handler that maps
-nothing and re-faults forever. Not yet confirmed; tracked as `pan-utu`.
+`0x8000` is the real-mode VP startup trampoline. Logging `exit_info_2` (the
+faulting GPA) and the guest paging state at the fault gives the full picture --
+four NPFs per boot, identical every time:
+
+```
+NPF stage2=S2_GPA cr2=000000007c001000  cr0=50032 (pg=0) efer=0    lma=0 cpl=0
+NPF stage2=S2_GPA cr2=fffff8053f70c048  cr0=50032 (pg=0) efer=1000 lma=0 cpl=0
+NPF stage2=S2_GPA cr2=fffff8053f70c034  cr0=50032 (pg=0) efer=1000 lma=0 cpl=0
+NPF stage2=S2_GPA cr2=fffff8053f70c020  cr0=50032 (pg=0) efer=1000 lma=0 cpl=0
+segs: cs.base=7bff9000 cs.flags=00809300 ds.base=0 ss.base=0 es.base=0 vm86=0
+```
+
+The contradiction is the finding. All four are **final-translation** faults
+(bit 32, `SVM_NPTEXIT_GPA` -- not the guest-page-table bit 33), so
+`exit_info_2` is a guest *physical* address. But the guest has paging disabled
+(`CR0.PG=0`, `EFER.LMA=0`), so GVA == GPA -- and `0xfffff8053f70c048` is not a
+representable physical address at `phys-bits=48`. Three of the four sit `0x14`
+apart, like fields at `+0x20/+0x34/+0x48` of one structure.
+
+So either the guest is running with state it should not have, or TCG is
+reporting an address the guest never accessed.
+
+Two hypotheses were tested and **falsified**. Recorded so they are not retried:
+
+- *The NPF error code's US bit is wrong.* It is set unconditionally, because
+  the stage-2 walk deliberately uses a user `mmu_idx` so that NPT U/S bits are
+  enforced -- so every NPF claims US=1 even at CPL 0. Reporting the true guest
+  CPL instead changed nothing; the loop was byte-identical. Reverted rather
+  than carried: it fixed nothing, and AMD may legitimately walk nested page
+  tables with user privilege.
+- *A stale 64-bit segment base is applied to the real-mode guest.* The `0x14`
+  stride suggested a structure reached through a leftover long-mode base. The
+  bases at the fault are sane (`ds`/`ss`/`es` zero), so the address does not
+  come from a segment base.
+
+Note that `efer=0x1000` in three of the four is *our* forced SVME bit (fix 3)
+showing through where Hyper-V wrote zero. Worth holding in mind as a possible
+confounder in this state, though it is not what produces the faulting address.
+
+Tracked as `pan-31w.1`.
 
 ### A resolved red herring
 
