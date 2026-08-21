@@ -27,7 +27,7 @@ hypervisor. A single tell blocked the tier.
 | 3 | ACPI OEM IDs `BOCHS ` / `BXPC    ` | `include/hw/acpi/aml-build.h:7-8` | **FIXED** — default is now `ALASKA`/`A M I`; verified in-guest |
 | 4 | ATA/ATAPI model strings `QEMU HARDDISK`, `QEMU DVD-ROM` | `hw/ide/core.c:2649,2655`, `hw/ide/atapi.c:802` | **FIXED** — defaults are now `SATA SSD` / `DVD-ROM SH-216BB` |
 | 5 | Disk/UEFI boot entries showing `QM00013`-style serials | observed in our own firmware serial log | **FIXED** — serials now look like real drive serials |
-| 6 | SMBIOS defaults identifying QEMU/SeaBIOS/EDK II | `hw/smbios/smbios.c` `smbios_set_defaults()` | **PARTLY FIXED** — types 1/2/3/4/17 defaulted; type 0 still overridden by OVMF (`pan-31w.2`) |
+| 6 | SMBIOS defaults identifying QEMU/SeaBIOS/EDK II | `hw/smbios/smbios.c` `smbios_set_defaults()` | **FIXED** — types 1/2/3/4/17 defaulted in QEMU; type 0 supplied by the harness, which is the only way to beat OVMF's own table |
 | 7 | MAC OUI `52:54:00` | `net/net.c:183` | moot today: the harness attaches no NIC |
 
 ## The subtler one: an impossible CPU
@@ -110,7 +110,7 @@ Checked with WMI from inside Windows rather than assumed from the source:
 sys=System manufacturer / System Product Name
 disk=SATA SSD   sn=S3Z9NB0K000013
 acpi_oem=ALASKA - 1 ...
-bios=Ubuntu distribution of EDK II v2025.11-3ubuntu7      <- still a tell
+bios=American Megatrends Inc. v5.17
 ```
 
 ## Timing, measured
@@ -138,12 +138,18 @@ same one tick scaled by the shift, which is exactly why the ratio sits near
 bare-metal-shaped needs per-instruction cost weights in icount, which would
 also have to stay deterministic to keep replay sound. Tracked in `pan-7r1`.
 
+### Why type 0 needs the harness
+
+QEMU emits a Type 0 unconditionally and now defaults it to the same AMI values,
+but that is not enough: OVMF installs its own Type 0 from `PcdFirmwareVendor`,
+and the firmware's wins. Only a table passed on the command line — a *user
+blob* — takes precedence. The string is not reachable by patching the firmware
+image either: OVMF's DXE volume is LZMA-compressed, so it does not appear in
+`OVMF_CODE_4M.secboot.fd` at all. Hence `-smbios type=0,...` lives in
+`t1-qemu.sh` next to the machine type, and no firmware rebuild is needed.
+
 ## Still open
 
-- **6 (partly)** — SMBIOS type 0 BIOS vendor still names EDK II and the distro
-  that built it. QEMU is not the source: it emits a Type 0 with generic AMI
-  values, but OVMF installs its own from `PcdFirmwareVendor` and that is what
-  Windows reports. Needs a firmware rebuild (`pan-31w.2`).
 - **7** — MAC OUI: moot, the harness attaches no NIC.
 - Timing: `rdtsc`/`cpuid` cost under icount (`pan-7r1`).
 - `misalignsse` is advertised and TCG never enforces SSE alignment, so the

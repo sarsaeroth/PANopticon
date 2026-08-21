@@ -104,10 +104,10 @@ index 8c380ab..d7d9ab0 100644
          }
      }
 diff --git a/hw/smbios/smbios.c b/hw/smbios/smbios.c
-index 7558b2a..b674087 100644
+index 7558b2a..df61697 100644
 --- a/hw/smbios/smbios.c
 +++ b/hw/smbios/smbios.c
-@@ -1027,6 +1027,21 @@ void smbios_set_defaults(const char *manufacturer, const char *product,
+@@ -1027,6 +1027,29 @@ void smbios_set_defaults(const char *manufacturer, const char *product,
  {
      smbios_have_defaults = true;
  
@@ -125,6 +125,14 @@ index 7558b2a..b674087 100644
 +    SMBIOS_SET_DEFAULT(smbios_type0.vendor, "American Megatrends Inc.");
 +    SMBIOS_SET_DEFAULT(smbios_type0.version, "5.17");
 +    SMBIOS_SET_DEFAULT(smbios_type0.date, "04/12/2024");
++    /*
++     * uefi=on is what actually makes the guest take this table. Setting only
++     * vendor/version/date leaves Win32_BIOS.Manufacturer reading "Ubuntu
++     * distribution of EDK II" -- the firmware's own Type 0 wins. It is also
++     * simply true: this platform boots UEFI, so the BIOS characteristics
++     * extension should say so.
++     */
++    smbios_type0.uefi = true;
 +
      SMBIOS_SET_DEFAULT(smbios_type1.manufacturer, manufacturer);
      SMBIOS_SET_DEFAULT(smbios_type1.product, product);

@@ -124,6 +124,13 @@ fi
 
 ARGS=(
   -machine q35,smm=$SMM
+  # SMBIOS type 0 must be supplied here rather than left to QEMU's built-in
+  # defaults. OVMF installs its own Type 0 from PcdFirmwareVendor, and Windows
+  # then reports Win32_BIOS.Manufacturer as "Ubuntu distribution of EDK II",
+  # naming both the firmware and the distro that built it. Only a table passed
+  # on the command line -- a user blob -- takes precedence over the firmware's.
+  # Verified in-guest; see docs/transparency-inventory.md.
+  -smbios "type=0,vendor=American Megatrends Inc.,version=5.17,date=04/12/2024,uefi=on"
   -accel "$ACCEL"
   -L "$QEMU_DATA"
   -cpu "$CPU"
