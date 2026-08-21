@@ -140,6 +140,25 @@ register-vs-stack designs. If that holds up on real targets, `vmp_dispatcher_det
 may not need dataflow at all — which is a useful thing to know when deciding
 what to spend taint on.
 
+## The adversarial test that has not been run yet
+
+Tigress 3.0 was probed for which transforms it accepts. It has
+**`AntiTaintAnalysis`** — a transform written by the obfuscator's author
+specifically to defeat taint analysis. Also available: `AntiAliasAnalysis`,
+`EncodeArithmetic` (mixed boolean-arithmetic), `EncodeLiterals`, `Flatten`,
+`InitOpaque`, `Split`. (`AddOpaque` requires `InitOpaque` to have run first, per
+the help example — a dependency, not an absence.)
+
+So the honest test of the premise is available right now and has not been done:
+virtualise **and** apply `AntiTaintAnalysis`, then see whether the vPC signal
+survives. A positive result against a transform designed to defeat the technique
+would mean considerably more than the result below; a negative one would be just
+as informative and much cheaper to learn now than after a substrate port.
+
+Note also that 3.0's own option reference is unusable — `all_options.txt` ships
+empty and `tigress --options` prints nothing and exits 0 — which is an
+independent reason to move to 3.3.3.
+
 ## Result: taint finds the vPC where structure cannot
 
 Run with `tools/taintlab/taint_vpc.py`. Method: label all 37 bytes of `program[]`,
