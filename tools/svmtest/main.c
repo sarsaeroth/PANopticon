@@ -775,6 +775,79 @@ static int test_npt_4k(void)
     return 1;
 }
 
+/* ---- test 10: NPF fix-up is honoured -------------------------------- */
+
+/*
+ * The exact loop Hyper-V is stuck in: a nested entry marked no-execute, the
+ * guest faults on an instruction fetch, the hypervisor clears NX and resumes.
+ * If TCG did not notice the updated entry -- a stale nested TLB entry, say --
+ * the guest would re-fault forever on a mapping that is now executable, which
+ * is precisely the observed symptom.
+ *
+ * Mark the code page NX, take the fault, clear NX, VMRUN again, and require
+ * that the guest then runs. This proves the fix-up path works, so a hypervisor
+ * that re-faults is one that has not actually changed its tables.
+ */
+static int test_npf_fixup(void)
+{
+    u64 code;
+    u64 region = SEG_LIN & ~0x1FFFFFULL;
+    int pd_idx = (int)(region >> 21);
+
+    puts("\n[test 10] NPF fix-up: clear NX after a fault, guest must proceed\n");
+
+    /* Same segmented guest as test 8, but the code page is NX. */
+    n_pd[pd_idx] = ((u64)pd_idx << 21) | 0x87 | (1ULL << 63);
+
+    vmcb_clear();
+    set_seg(S_CS, 0x0000, 0x009B, 0xFFFF, SEG_BASE);
+    set_seg(S_DS, 0x0000, 0x0093, 0xFFFF, SEG_BASE);
+    set_seg(S_ES, 0x0000, 0x0093, 0xFFFF, SEG_BASE);
+    set_seg(S_SS, 0x0000, 0x0093, 0xFFFF, SEG_BASE);
+    set_seg(S_GDTR, 0, 0, 0xFFFF, 0);
+    set_seg(S_IDTR, 0, 0, 0xFFFF, 0);
+    vmcb_w64(S_EFER, EFER_SVME);
+    vmcb_w64(S_CR0, 0x60000010ULL);
+    vmcb_w64(S_CR3, 0);
+    vmcb_w64(S_CR4, 0);
+    vmcb_w64(S_RFLAGS, 0x2);
+    vmcb_w64(S_RIP, SEG_RIP);
+    vmcb_w64(S_RSP, 0x7000);
+    *(volatile u16 *)(unsigned long)(SEG_BASE + 0x9000) = 0;
+
+    code = do_vmrun();
+    report_exit(code);
+    if (code != SVM_EXIT_NPF) {
+        n_pd[pd_idx] = ((u64)pd_idx << 21) | 0x87;
+        fail("expected an NPF on the NX code page");
+        return 0;
+    }
+    puts("   faulted as expected; clearing NX and resuming\n");
+
+    /* The fix-up a hypervisor would perform, then re-enter. */
+    n_pd[pd_idx] = ((u64)pd_idx << 21) | 0x87;
+    vmcb_w32(C_TLB_CTL, 1);
+    vmcb_w64(S_RIP, SEG_RIP);
+
+    code = do_vmrun();
+    report_exit(code);
+
+    if (code == SVM_EXIT_NPF) {
+        fail("re-faulted after NX was cleared -- TCG missed the NPT update");
+        return 0;
+    }
+    if (code != SVM_EXIT_VMMCALL) {
+        fail("guest did not reach VMMCALL after fix-up");
+        return 0;
+    }
+    if (*(volatile u16 *)(unsigned long)(SEG_BASE + 0x9000) != 0x1234) {
+        fail("guest write not visible after fix-up");
+        return 0;
+    }
+    ok("NPT update after a fault is honoured; guest proceeded");
+    return 1;
+}
+
 void kmain(void)
 {
     u32 a, b, c, d;
@@ -851,6 +924,7 @@ void kmain(void)
      */
     pass &= test_segmented();
     pass &= test_npt_4k();
+    pass &= test_npf_fixup();
     pass &= test_xsavec();
     pass &= test_cpuid_transparency();
     pass &= test_timing();

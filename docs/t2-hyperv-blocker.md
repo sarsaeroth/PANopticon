@@ -344,6 +344,72 @@ Reading `save.cr0` from the VMCB instead gives the table above. The lesson is
 not subtle: an instrument that agrees with your hypothesis deserves more
 suspicion than one that does not.
 
+## Where it ends: the emulation is right, Hyper-V declines to fix its own mapping
+
+The VP that fails is started at `CS.base=0x7bff9000`, `RIP=0x8000` — which sums
+to `0x7c001000`, the faulting GPA. That is **not** an INIT-SIPI start: a SIPI
+vector is 8 bits, so an AP started that way begins at `CS.base = vector << 12`,
+at most `0xFF000`, with `IP=0`. This is Hyper-V's own paravirtual VP start.
+
+Dumping the bytes at that GPA shows a perfectly ordinary 16-bit trampoline —
+nothing corrupt, nothing mis-fetched:
+
+```
+bb 4d 80        mov bx, 0x804d
+2e a1 38 fb     mov ax, cs:[0xfb38]
+48              dec ax
+2e 89 07        mov cs:[bx], ax
+2e 66 a1 30 fb  mov eax, cs:[0xfb30]
+```
+
+And the page it lives on is marked no-execute **by Hyper-V**
+(`pde[480] = e00000007c0000e7`, NX=1), which is why the fetch faults. The
+hypervisor is expected to service that and clear NX. It does not: the same
+fault repeats with the entry unchanged, until Hyper-V clears `EFER.SVME` and
+the machine reboots.
+
+The obvious suspicion was that TCG loses the fix-up — a stale nested TLB entry
+would produce exactly this symptom. It does not. `svmtest` test 10 runs that
+sequence deliberately: mark the code page NX, take the fault, clear NX, re-enter.
+
+```
+[test 10] NPF fix-up: clear NX after a fault, guest must proceed
+   exit 0x400 info1=0x0000000100000015 info2=0x0000000000048000
+   faulted as expected; clearing NX and resuming
+   exit 0x81
+ok  NPT update after a fault is honoured; guest proceeded
+```
+
+The fault code reproduced there — `info1=0x0000000100000015` — is byte-identical
+to Hyper-V's. So the fault is delivered correctly, with the correct GPA and
+error code, and an update to the nested tables is honoured on re-entry. The
+emulation does its part.
+
+That leaves the answer inside `hvax64`'s own nested-fault handler: it receives a
+correct fault on a page it marked non-executable and declines to make it
+executable. Why is a question about Hyper-V, not about TCG — it needs either
+analysis of `hvax64` or an A/B against real AMD silicon, which is a different
+kind of work from everything above. The plausible reading is that this
+real-mode VP start is itself a *fallback* Hyper-V takes after something earlier
+did not go as expected, and the handler declines because it does not believe
+that VP should be executing there at all.
+
+### Falsified along the way
+
+None of these are the cause; recorded so they are not retried.
+
+| Hypothesis | Killed by |
+|---|---|
+| NPF error-code US bit is wrong | changed nothing; reverted |
+| Stale 64-bit segment base | `ds`/`ss`/`es` bases are zero at the fault |
+| TLB/ASID flushing | fixed properly; fault unchanged |
+| Real-mode guest under NPT is broken | `svmtest` test 3 passes |
+| Segmented guest, paging off | `svmtest` test 8 passes |
+| 4 KiB nested pages | `svmtest` test 9 passes |
+| AP startup path (`--smp 1` would avoid it) | identical failure with one CPU |
+| Guest paging state lost across VMRUN | ~17,000 VMRUNs run `pg=1 lma=1` fine |
+| TCG misses an NPT update after a fault | `svmtest` test 10 passes |
+
 ## Harness additions
 
 - `harness/new-run-disk.sh` — creates a throwaway qcow2 overlay over the base
