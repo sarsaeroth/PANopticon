@@ -1,8 +1,24 @@
 ---
 date: 2026-08-18
 answers: PLAN.md 9 Q3 (PANDA upstream relationship)
-status: decided
+status: superseded-in-part
 ---
+
+> **Read this first.** This page reads as though it were the reasoning behind
+> the original move away from PANDA. It is not. That decision was made in a
+> session whose transcript was lost, and its rationale was never recovered —
+> the user said as much when asking about it. What follows is an *independent
+> re-derivation*, written later, that happens to reach the same conclusion.
+>
+> Treating it as settled was a mistake: a rationale invented after the fact was
+> used to foreclose a question that had explicitly been left open. **The PANDA
+> question is open.** See `docs/what-this-is.md` for what actually
+> distinguishes this project, and `docs/taint-assessment.md` for what
+> reopening PANDA would cost and buy.
+>
+> The technical findings below — PANDA's QEMU 2.9.1 base, the absent
+> `tpm_emulator.c` and `tpm_crb.c`, and the TPM data channel bypassing the
+> replay-aware chardev layer — were verified in this tree and stand on their own.
 
 # Substrate: build on modern QEMU, not PANDA
 
