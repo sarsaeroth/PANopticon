@@ -1,3 +1,7 @@
 vm_switch
 vm_indirect
 vm_hard
+payload_plain
+payload_virt
+payload_virt_stripped
+payload_virt.c

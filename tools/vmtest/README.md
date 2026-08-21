@@ -72,6 +72,57 @@ under mixed boolean-arithmetic. But the simple rule fails here, which is the
 point: the comparison is only meaningful against a target that defeats the
 cheap method.
 
+## Second target: Tigress
+
+`payload.c` is the same computation written plainly, virtualised by Tigress 3.0
+(`--Transform=Virtualize --Functions=compute`). It produces the same
+`0x59d4c3ff`, so the whole set cross-checks: if the hand-written bytecode did
+not mean what we thought, the numbers would disagree.
+
+Tigress's VM is structurally **more realistic** than the hand-rolled one, which
+is why it is worth having:
+
+| | hand-rolled `vm_*` | Tigress |
+|---|---|---|
+| vPC | integer index into an array | `unsigned char *` **pointer**, `++`-advanced |
+| machine | register (`vreg[8]`) | **stack** (`STA_0`, `STA_1`) — as VMProtect is |
+| bounds | `vpc < len` check | `while (1)`, no bound |
+
+Ground truth from the generated source: vPC is `_1_compute_$pc[0]`, stack
+pointer `_1_compute_$sp[0]`, locals `_1_compute_$locals[16]`, handlers named by
+operation.
+
+Two practical notes. Tigress 3.0's CIL frontend cannot parse modern glibc
+headers — it trips over `__attribute__((__malloc__(fclose,1)))` in `stdio.h` —
+so `payload.c` declares `printf` by hand and includes nothing. And the binaries
+were checked for constant folding: `compute()` takes no input and returns a
+constant, so GCC could legitimately have evaluated the whole interpreter at
+compile time and produced a right answer that proves nothing. It did not —
+there is no `0x59d4c3ff` immediate in the binary and `compute()` retains 115
+instructions with a live `notrack jmp *%rsi`.
+
+### The baseline holds against Tigress too
+
+| target | hub in-degree | next | vPC found structurally? |
+|---|---:|---:|---|
+| `vm_switch` | 9 | 2 | yes — `%rbx` |
+| `vm_indirect` | 9 | 3 | yes — `%rbx` |
+| `vm_hard` | 10 | 2 | **no** — obfuscated in a stack slot |
+| `payload_virt` (Tigress) | 13 | 4 | yes — `%rdx`, advanced by `$0x1` ×8 and `$0x5` ×4 |
+
+So against *undefended* virtualisation — including a real obfuscator's default
+output — structural analysis finds the dispatcher and the vPC. The
+"incremented by different constants in different handlers" signature survives
+the switch from an index to a pointer.
+
+**This is the central Phase 0 finding so far, and it is unfavourable to the
+premise.** Taint has to beat this, not merely reproduce it.
+
+Caveat worth keeping: this is Tigress 3.0 `Virtualize` at defaults, with no
+hardening options applied, and real VMProtect adds MBA-obfuscated handlers,
+encrypted bytecode and a rotating vPC. `vm_hard` is currently the only target
+where the structural rule actually fails.
+
 ## What taint has to demonstrate
 
 Given the baseline above, finding the dispatcher proves nothing. To justify the
