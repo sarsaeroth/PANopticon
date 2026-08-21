@@ -143,8 +143,23 @@ varies: Microsoft ~1-year validity with an OCSP URL and 7 SANs, Google ~12-week
 validity with no OCSP and 1 SAN. Matching that per-issuer is a great deal of
 work to get consistently right.
 
-**Story A is the one to tell.** It is a real, common, unremarkable
-configuration, and its uniformity is a feature rather than something to hide.
+**Story A is the one to tell** — but which flavour depends on the target, and
+this is a weakness in the recommendation worth stating.
+
+A corporate TLS proxy is unremarkable on a *corporate* machine. Vanguard is
+consumer software on gaming PCs, which are overwhelmingly unmanaged; a home rig
+with Zscaler's root installed is odder than a corporate laptop with it. The
+story has to fit the population the target expects to see.
+
+For consumer targets the better-fitting story is **consumer antivirus HTTPS
+scanning**. Avast, Kaspersky, ESET and Bitdefender all install a root and
+intercept TLS on ordinary home machines, and have for years. That is both
+extremely common in the consumer population and produces exactly the same
+uniform-leaf-from-one-intermediate structure.
+
+So: enterprise-flavoured identity for EDR work, AV-flavoured for consumer
+anti-cheat. Same mechanism, different costume, chosen to match the population
+the target believes it is running in.
 
 ### So the CA needs to look like an enterprise CA
 
