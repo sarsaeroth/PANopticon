@@ -1,5 +1,5 @@
 diff --git a/target/i386/tcg/system/svm_helper.c b/target/i386/tcg/system/svm_helper.c
-index 4b86796..61b1483 100644
+index 4b86796..eca5ec8 100644
 --- a/target/i386/tcg/system/svm_helper.c
 +++ b/target/i386/tcg/system/svm_helper.c
 @@ -283,12 +283,26 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
@@ -29,7 +29,7 @@ index 4b86796..61b1483 100644
      if (nested_ctl & SVM_NPT_ENABLED) {
          env->nested_cr3 = x86_ldq_phys(cs,
                                  env->vm_vmcb + offsetof(struct vmcb,
-@@ -387,6 +401,21 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
+@@ -387,19 +401,58 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
      env->dr[6] = new_dr6;
  
      if (is_efer_invalid_state(env)) {
@@ -51,7 +51,45 @@ index 4b86796..61b1483 100644
          cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
      }
  
-@@ -470,12 +499,20 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
++    /*
++     * TCG does not tag TLB entries by ASID, so it cannot honour the
++     * distinction between the flush scopes -- every one of them has to become
++     * a full flush. Over-flushing is always architecturally permitted;
++     * under-flushing is not, and that is what happened before: the switch
++     * listed only DO_NOTHING and FLUSH_ALL_ASID and had no default, so
++     * TLB_CONTROL_FLUSH_ASID (3) and _LOCAL (7) silently did nothing.
++     */
+     switch (x86_ldub_phys(cs,
+                       env->vm_vmcb + offsetof(struct vmcb, control.tlb_ctl))) {
+     case TLB_CONTROL_DO_NOTHING:
+         break;
+     case TLB_CONTROL_FLUSH_ALL_ASID:
+-        /* FIXME: this is not 100% correct but should work for now */
++    case TLB_CONTROL_FLUSH_ASID:
++    case TLB_CONTROL_FLUSH_ASID_LOCAL:
++    default:
+         tlb_flush(cs);
+         break;
+     }
+ 
++    /*
++     * And flush on the world switch itself, whatever tlb_ctl said.
++     *
++     * Without ASID tagging, guest and host translations share one TLB, so
++     * entries from the previous world are indistinguishable from this one's.
++     * QEMU relied on the flushes that fall out of cpu_x86_update_cr0() and
++     * cpu_x86_update_cr3() above, but neither is guaranteed: the CR0 flush
++     * only fires when PG/WP/PE actually change, and cpu_x86_update_cr3()
++     * skips the flush entirely when CR0.PG is clear -- precisely the case for
++     * a hypervisor starting a VP in real mode. A guest is then translated
++     * through entries belonging to another address space.
++     */
++    tlb_flush(cs);
++
+     env->hflags2 |= HF2_GIF_MASK;
+ 
+     if (ctl_has_irq(env)) {
+@@ -470,12 +523,20 @@ void helper_vmrun(CPUX86State *env, int aflag, int next_eip_addend)
  
  void helper_vmmcall(CPUX86State *env)
  {
@@ -72,7 +110,7 @@ index 4b86796..61b1483 100644
      int mmu_idx = MMU_PHYS_IDX;
      target_ulong addr;
  
-@@ -537,6 +574,10 @@ void helper_vmload(CPUX86State *env, int aflag)
+@@ -537,6 +598,10 @@ void helper_vmload(CPUX86State *env, int aflag)
  
  void helper_vmsave(CPUX86State *env, int aflag)
  {
@@ -83,7 +121,7 @@ index 4b86796..61b1483 100644
      int mmu_idx = MMU_PHYS_IDX;
      target_ulong addr;
  
-@@ -588,6 +629,10 @@ void helper_vmsave(CPUX86State *env, int aflag)
+@@ -588,6 +653,10 @@ void helper_vmsave(CPUX86State *env, int aflag)
  
  void helper_stgi(CPUX86State *env)
  {
@@ -94,7 +132,7 @@ index 4b86796..61b1483 100644
      cpu_svm_check_intercept_param(env, SVM_EXIT_STGI, 0, GETPC());
  
      if (virtual_gif_enabled(env)) {
-@@ -600,6 +645,10 @@ void helper_stgi(CPUX86State *env)
+@@ -600,6 +669,10 @@ void helper_stgi(CPUX86State *env)
  
  void helper_clgi(CPUX86State *env)
  {
@@ -105,7 +143,7 @@ index 4b86796..61b1483 100644
      cpu_svm_check_intercept_param(env, SVM_EXIT_CLGI, 0, GETPC());
  
      if (virtual_gif_enabled(env)) {
-@@ -730,6 +779,17 @@ void cpu_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
+@@ -730,6 +803,17 @@ void cpu_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
  
      cpu_restore_state(cs, retaddr);
  
@@ -123,7 +161,7 @@ index 4b86796..61b1483 100644
      qemu_log_mask(CPU_LOG_TB_IN_ASM, "vmexit(%08x, %016" PRIx64 ", %016"
                    PRIx64 ", " TARGET_FMT_lx ")!\n",
                    (uint32_t)exit_code, exit_info_1,
-@@ -744,6 +804,15 @@ void cpu_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
+@@ -744,6 +828,15 @@ void cpu_vmexit(CPUX86State *env, uint64_t exit_code, uint64_t exit_info_1,
      x86_stq_phys(cs, env->vm_vmcb + offsetof(struct vmcb,
                                               control.exit_info_1), exit_info_1),
  
@@ -139,7 +177,7 @@ index 4b86796..61b1483 100644
      /* remove any pending exception */
      env->old_exception = -1;
      cpu_loop_exit(cs);
-@@ -789,8 +858,26 @@ void do_vmexit(CPUX86State *env)
+@@ -789,8 +882,26 @@ void do_vmexit(CPUX86State *env)
      x86_stl_phys(cs, env->vm_vmcb + offsetof(struct vmcb, save.idtr.limit),
               env->idt.limit);
  

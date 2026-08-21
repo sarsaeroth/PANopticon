@@ -1,0 +1,37 @@
+diff --git a/target/i386/svm.h b/target/i386/svm.h
+index 1bd7844..7d9595e 100644
+--- a/target/i386/svm.h
++++ b/target/i386/svm.h
+@@ -3,6 +3,13 @@
+ 
+ #define TLB_CONTROL_DO_NOTHING 0
+ #define TLB_CONTROL_FLUSH_ALL_ASID 1
++/*
++ * AMD APM vol.2 15.16.2. QEMU previously defined only the two values above,
++ * and the switch in helper_vmrun() had no default, so a hypervisor asking for
++ * either of these got silence -- its requested flush simply did not happen.
++ */
++#define TLB_CONTROL_FLUSH_ASID 3
++#define TLB_CONTROL_FLUSH_ASID_LOCAL 7
+ 
+ #define V_TPR_MASK 0x0f
+ 
+@@ -178,7 +185,17 @@ struct QEMU_PACKED vmcb_control_area {
+ 	uint32_t event_inj_err;
+ 	uint64_t nested_cr3;
+ 	uint64_t lbr_ctl;
+-	uint8_t reserved_5[832];
++	/*
++	 * reserved_5 previously covered 0xC0..0x400. The AMD spec defines
++	 * several fields in that range; split out the ones needed for
++	 * NRIPSAVE and DECODEASSIST rather than leaving them padding.
++	 */
++	uint32_t clean_bits;        /* 0xC0 */
++	uint32_t reserved_5a;       /* 0xC4 */
++	uint64_t next_rip;          /* 0xC8 -- nRIP, required by NRIPSAVE */
++	uint8_t insn_len;           /* 0xD0 -- DECODEASSIST fetch count */
++	uint8_t insn_bytes[15];     /* 0xD1 -- DECODEASSIST fetched bytes */
++	uint8_t reserved_5[800];    /* 0xE0..0x400 */
+ };
+ 
+ struct QEMU_PACKED vmcb_seg {
