@@ -31,12 +31,20 @@ already provides the record/replay primitive PANDA was wanted for.
 `vendor/panda` at HEAD `36502113`:
 
 - **Base is QEMU 2.9.1** (April 2017).
-- **One commit since 2024-06**, and it is `Update Labeler to fix the Node 24
-  warning too` — CI maintenance, not development. The 2026-06-05 HEAD date is
-  misleading. (`docs/phase0-roundtrip.md` recorded "last commit Jan 2023"; that
-  was the pinned commit in the pandawan image, not upstream. Both readings lead
-  to the same conclusion.)
-- **It cannot run the T1 harness at all.** `hw/tpm/` contains only
+- ~~**One commit since 2024-06**, and it is CI maintenance, not development.~~
+  **This was wrong** and is retracted. It was read off a `--depth=1` shallow
+  clone, which by construction contains exactly one commit; it said nothing
+  about upstream. Deepened, `origin/dev` shows **214 commits in 2023, 150 in
+  2024, 77 in 2025, 7 in 2026 so far**, including 37 in 2025-10 and 19 in
+  2025-11. PANDA is maintained.
+
+  What that maintenance consists of, from the commit messages, is Ubuntu 24
+  packaging, LLVM-14 dependency pinning, CI, PyPanda documentation, a
+  `syscalls2` null check, `pri_taint` fixes and RR snapshots via PyPanda —
+  work on the plugin and packaging layer, keeping a 2.9.1-based QEMU building
+  on current distributions. Nothing suggests the QEMU base is moving.
+- **It cannot run the T1 harness at all.** (Verified from the files present in
+  the tree, not inferred from commit history.) `hw/tpm/` contains only
   `tpm_passthrough.c` and `tpm_tis.c`:
 
   | needed | status in PANDA |
