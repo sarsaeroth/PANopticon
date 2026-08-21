@@ -282,6 +282,68 @@ advance past it. Fixing nRIP made the spin disappear. Worth remembering — a
 frozen counter looked like a timekeeping fault and was an instruction-length
 fault.
 
+## Running it down: the hypervisor works, one path does not
+
+Adding a nested-page-table walk to the fault path (`0014`) and the guest's
+requested CR0/EFER to the VMRUN trace (`0009`) answered the remaining question
+directly, instead of by elimination.
+
+### The first fault is correct behaviour
+
+Walking Hyper-V's *own* nested tables for the faulting GPA:
+
+```
+NPTWALK gpa=000000007c001000 ncr3=0000000100f91000
+  pml4e [  0] = 6000000100f99627  P=1 RW=1 US=1 PS=0 NX=0
+  pdpte [  1] = 6000000100fde427  P=1 RW=1 US=1 PS=0 NX=0
+  pde   [480] = e00000007c0000e7  P=1 RW=1 US=1 PS=1 NX=1
+```
+
+The page is mapped and deliberately marked **no-execute**. Refusing the
+instruction fetch is right — that is Hyper-V's own W^X policy on the trampoline
+page, and it expects to take the fault and fix the mapping. TCG is not at fault
+here, and `info1=0x...15` (present, user, instruction fetch) is the correct
+report. Note also that `CS.base=0x7bff9000` plus `RIP=0x8000` is exactly
+`0x7c001000`: the guest is a *segmented* trampoline, not a flat guest at
+physical `0x8000`, which is what the earlier reading assumed.
+
+### The hypervisor is substantially working
+
+Logging what each VMRUN actually asks for:
+
+| guest CR0 / EFER | VMRUNs |
+|---|---:|
+| `pg=1 pe=1`, `lme=1 lma=1` — long mode, paged | ~17,000 |
+| `pg=0 pe=0`, `lme=0 lma=0` — the real-mode trampoline | 33 |
+
+with `asid=566` and guest RIPs in kernel space (`fffff801...`). Hyper-V is
+running the Windows root partition in long mode with paging enabled, thousands
+of times over. This is not a hypervisor that fails to start.
+
+### What actually remains
+
+The failure is confined to the VP startup trampoline — 33 VMRUNs out of
+~17,000. It executes (an `RDMSR` of `EFER` from `0x7c0030d6` proves Hyper-V
+serviced the NX fault and resumed it), then references addresses like
+`0xfffff800_44f0c048`. With `CR0.PG=0`, guest-virtual equals guest-physical, so
+those kernel virtual addresses arrive at the nested walk as guest physical ones
+and hit `pml4e[496] = 0`, genuinely unmapped.
+
+So the trampoline appears not to complete its switch to paging, or the switch
+does not survive the world switch. The concrete lead is the ordering in
+`helper_vmrun()`: `cpu_x86_update_cr0/cr4/cr3` run before `cpu_load_efer`, so
+`CR0.PG` is applied while `env->efer` still holds the *host's* EFER, and LMA is
+derived from it. Tracked in `pan-31w.1`.
+
+### A correction worth recording
+
+An earlier version of the VMRUN trace printed `g_cr0=0` on every VMRUN, which
+read as "the guest's paging state is being lost". It was reading `new_cr0`
+before that local is assigned — the compiler warned and the warning was missed.
+Reading `save.cr0` from the VMCB instead gives the table above. The lesson is
+not subtle: an instrument that agrees with your hypothesis deserves more
+suspicion than one that does not.
+
 ## Harness additions
 
 - `harness/new-run-disk.sh` — creates a throwaway qcow2 overlay over the base

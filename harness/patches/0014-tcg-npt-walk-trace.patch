@@ -1,0 +1,52 @@
+diff --git a/target/i386/tcg/system/excp_helper.c b/target/i386/tcg/system/excp_helper.c
+index f622b5d..c812651 100644
+--- a/target/i386/tcg/system/excp_helper.c
++++ b/target/i386/tcg/system/excp_helper.c
+@@ -526,6 +526,47 @@ static G_NORETURN void raise_stage2(CPUX86State *env, TranslateFault *err,
+ {
+     uint64_t exit_info_1 = err->error_code;
+ 
++    /*
++     * PANopticon: on a nested fault, walk the hypervisor's own nested tables
++     * for the faulting address and print what they actually contain.
++     *
++     * Every NPT configuration we can construct in tools/svmtest works -- long
++     * mode, real mode, segmented with paging off, 2 MiB and 4 KiB leaves -- so
++     * the question is no longer whether the walker is sound in general, but
++     * what Hyper-V's entries say for the page it cannot execute. This answers
++     * it directly instead of by elimination.
++     */
++    if (panopt_cpu_trace() && (env->hflags2 & HF2_NPT_MASK)) {
++        CPUState *cs_ = env_cpu(env);
++        uint64_t gpa = err->cr2;
++        uint64_t mask = 0x000ffffffffff000ULL;
++        uint64_t tbl = env->nested_cr3 & mask;
++        const char *names[4] = { "pml4e", "pdpte", "pde  ", "pte  " };
++        int shifts[4] = { 39, 30, 21, 12 };
++        int lvl;
++
++        fprintf(stderr, "NPTWALK gpa=%016" PRIx64 " ncr3=%016" PRIx64 "\n",
++                gpa, (uint64_t)env->nested_cr3);
++        for (lvl = 0; lvl < 4; lvl++) {
++            uint64_t idx = (gpa >> shifts[lvl]) & 0x1ff;
++            uint64_t ent = x86_ldq_phys(cs_, tbl + idx * 8);
++
++            fprintf(stderr, "  %s [%3u] = %016" PRIx64
++                    "  P=%d RW=%d US=%d PS=%d NX=%d\n",
++                    names[lvl], (unsigned)idx, ent,
++                    (int)(ent & 1), (int)((ent >> 1) & 1),
++                    (int)((ent >> 2) & 1), (int)((ent >> 7) & 1),
++                    (int)((ent >> 63) & 1));
++            if (!(ent & 1)) {
++                break;
++            }
++            if (lvl >= 1 && (ent >> 7) & 1) {
++                break;              /* large-page leaf */
++            }
++            tbl = ent & mask;
++        }
++    }
++
+     switch (err->stage2) {
+     case S2_GPT:
+         exit_info_1 |= SVM_NPTEXIT_GPT;

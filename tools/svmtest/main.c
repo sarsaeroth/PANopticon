@@ -161,6 +161,7 @@ static u8 guest_stack[PAGE] __attribute__((aligned(PAGE)));
 static u64 n_pml4[512] __attribute__((aligned(PAGE)));
 static u64 n_pdpt[512] __attribute__((aligned(PAGE)));
 static u64 n_pd[512]   __attribute__((aligned(PAGE)));
+static u64 n_pt[512]   __attribute__((aligned(PAGE)));   /* 4KiB leaf level */
 
 /* VMCB field offsets (AMD APM vol.2 appendix B). */
 #define C_INTERCEPT_MISC1  0x00C   /* includes INTR/NMI... */
@@ -626,6 +627,154 @@ static int test_timing(void)
     return 1;
 }
 
+/* ---- test 8: segmented guest, paging off ---------------------------- */
+
+/*
+ * Hyper-V's failing VP is not a flat real-mode guest at physical 0x8000, which
+ * is what test 3 covers. Its CS.base is 0x7bff9000 with RIP 0x8000, and those
+ * sum to 0x7c001000 -- exactly the GPA of its first nested fault. So the guest
+ * is segmented, with paging off, and the fetch that faults is CS.base + RIP.
+ *
+ * That non-zero segment base is the one variable the earlier tests do not
+ * exercise. Same geometry here at a lower address so the existing 1 GiB
+ * identity NPT still covers it: code at physical 0x48000, reached as
+ * CS.base 0x40000 + RIP 0x8000.
+ *
+ * The fault to reproduce is info1=0x...15 -- present, user, instruction fetch --
+ * i.e. the page is mapped but not executable.
+ */
+#define SEG_BASE 0x00040000
+#define SEG_RIP  0x00008000
+#define SEG_LIN  (SEG_BASE + SEG_RIP)
+#define SEG_DATA (SEG_LIN + 0x1000)
+
+static int test_segmented(void)
+{
+    u64 code, info1;
+    volatile u8 *p = (volatile u8 *)(unsigned long)SEG_LIN;
+    static const u8 stub[] = {
+        0xB8, 0x34, 0x12,             /* mov ax, 0x1234        */
+        0xA3, 0x00, 0x90,             /* mov [0x9000], ax      */
+        0x0F, 0x01, 0xD9,             /* vmmcall               */
+        0xF4                          /* hlt                   */
+    };
+    unsigned i;
+
+    puts("\n[test 8] segmented guest (CS.base != 0), paging off\n");
+
+    for (i = 0; i < sizeof(stub); i++) {
+        p[i] = stub[i];
+    }
+    *(volatile u16 *)(unsigned long)(SEG_BASE + 0x9000) = 0;
+
+    vmcb_clear();
+    /* 16-bit segments with a non-zero base -- the Hyper-V trampoline shape. */
+    set_seg(S_CS, 0x0000, 0x009B, 0xFFFF, SEG_BASE);
+    set_seg(S_DS, 0x0000, 0x0093, 0xFFFF, SEG_BASE);
+    set_seg(S_ES, 0x0000, 0x0093, 0xFFFF, SEG_BASE);
+    set_seg(S_SS, 0x0000, 0x0093, 0xFFFF, SEG_BASE);
+    set_seg(S_GDTR, 0, 0, 0xFFFF, 0);
+    set_seg(S_IDTR, 0, 0, 0xFFFF, 0);
+
+    vmcb_w64(S_EFER, EFER_SVME);
+    vmcb_w64(S_CR0, 0x60000010ULL);   /* PE=0, PG=0 */
+    vmcb_w64(S_CR3, 0);
+    vmcb_w64(S_CR4, 0);
+    vmcb_w64(S_RFLAGS, 0x2);
+    vmcb_w64(S_RIP, SEG_RIP);
+    vmcb_w64(S_RSP, 0x7000);
+
+    code = do_vmrun();
+    info1 = vmcb_r64(C_EXITINFO1);
+    report_exit(code);
+
+    if (code == SVM_EXIT_NPF) {
+        puts("   -> REPRODUCED the Hyper-V fault shape: present=");
+        putc('0' + (int)(info1 & 1));
+        puts(" user="); putc('0' + (int)((info1 >> 2) & 1));
+        puts(" ifetch="); putc('0' + (int)((info1 >> 4) & 1));
+        puts("\n");
+        fail("segmented guest took a nested page fault");
+        return 0;
+    }
+    if (code != SVM_EXIT_VMMCALL) {
+        fail("segmented guest did not reach VMMCALL");
+        return 0;
+    }
+    if (*(volatile u16 *)(unsigned long)(SEG_BASE + 0x9000) != 0x1234) {
+        fail("segmented guest write not visible");
+        return 0;
+    }
+    ok("segmented guest ran, VMMCALL, NPT write visible");
+    return 1;
+}
+
+/* ---- test 9: 4 KiB nested pages ------------------------------------- */
+
+/*
+ * Everything above maps the nested tables with 2 MiB pages. A real hypervisor
+ * does not: Hyper-V manages guest physical memory at 4 KiB granularity, so its
+ * nested walk goes one level deeper, through a PTE level this test suite has
+ * never exercised. That is the last structural difference between what works
+ * here and what fails under Hyper-V.
+ *
+ * Re-map just the 2 MiB region containing the guest's code with 4 KiB entries,
+ * leave everything else alone, and run the same segmented guest.
+ */
+static int test_npt_4k(void)
+{
+    u64 code, info1;
+    u64 region = SEG_LIN & ~0x1FFFFFULL;      /* 2 MiB containing the code */
+    int pd_idx = (int)(region >> 21);
+    int i;
+
+    puts("\n[test 9] 4 KiB nested pages\n");
+
+    for (i = 0; i < 512; i++) {
+        n_pt[i] = (region + ((u64)i << 12)) | 0x7;   /* P|RW|US, 4KiB leaf */
+    }
+    n_pd[pd_idx] = ((u64)(unsigned long)n_pt) | 0x7; /* point at the PT, no PS */
+
+    vmcb_clear();
+    set_seg(S_CS, 0x0000, 0x009B, 0xFFFF, SEG_BASE);
+    set_seg(S_DS, 0x0000, 0x0093, 0xFFFF, SEG_BASE);
+    set_seg(S_ES, 0x0000, 0x0093, 0xFFFF, SEG_BASE);
+    set_seg(S_SS, 0x0000, 0x0093, 0xFFFF, SEG_BASE);
+    set_seg(S_GDTR, 0, 0, 0xFFFF, 0);
+    set_seg(S_IDTR, 0, 0, 0xFFFF, 0);
+    vmcb_w64(S_EFER, EFER_SVME);
+    vmcb_w64(S_CR0, 0x60000010ULL);
+    vmcb_w64(S_CR3, 0);
+    vmcb_w64(S_CR4, 0);
+    vmcb_w64(S_RFLAGS, 0x2);
+    vmcb_w64(S_RIP, SEG_RIP);
+    vmcb_w64(S_RSP, 0x7000);
+
+    *(volatile u16 *)(unsigned long)(SEG_BASE + 0x9000) = 0;
+
+    code = do_vmrun();
+    info1 = vmcb_r64(C_EXITINFO1);
+    report_exit(code);
+
+    /* restore the 2 MiB mapping for anything after this */
+    n_pd[pd_idx] = ((u64)pd_idx << 21) | 0x87;
+
+    if (code == SVM_EXIT_NPF) {
+        puts("   -> REPRODUCED: present="); putc('0' + (int)(info1 & 1));
+        puts(" user="); putc('0' + (int)((info1 >> 2) & 1));
+        puts(" ifetch="); putc('0' + (int)((info1 >> 4) & 1));
+        puts("  (Hyper-V sees present=1 user=1 ifetch=1)\n");
+        fail("4 KiB nested pages take a nested page fault");
+        return 0;
+    }
+    if (code != SVM_EXIT_VMMCALL) {
+        fail("guest did not reach VMMCALL under 4 KiB nested pages");
+        return 0;
+    }
+    ok("4 KiB nested pages: guest ran, VMMCALL, NPT write visible");
+    return 1;
+}
+
 void kmain(void)
 {
     u32 a, b, c, d;
@@ -700,6 +849,8 @@ void kmain(void)
      * NPT without U/S: faults. KVM sets PT_USER_MASK on every NPT SPTE for the
      * same reason, so requiring it is correct, not an emulator artefact.
      */
+    pass &= test_segmented();
+    pass &= test_npt_4k();
     pass &= test_xsavec();
     pass &= test_cpuid_transparency();
     pass &= test_timing();
