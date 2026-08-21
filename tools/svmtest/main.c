@@ -108,10 +108,18 @@ static void puthex(u64 v)
 
 static int step = 0;
 
+static void putdec(int v)
+{
+    if (v >= 10) {
+        putc('0' + (v / 10));
+    }
+    putc('0' + (v % 10));
+}
+
 static void ok(const char *what)
 {
     puts("ok ");
-    putc('0' + (++step));
+    putdec(++step);
     putc(' ');
     puts(what);
     putc('\n');
@@ -123,7 +131,7 @@ static int noting = 0;
 static void note(const char *what)
 {
     puts("note ");
-    putc('0' + (++step));
+    putdec(++step);
     putc(' ');
     puts(what);
     putc('\n');
@@ -136,7 +144,7 @@ static void fail(const char *what)
         return;
     }
     puts("FAIL ");
-    putc('0' + (++step));
+    putdec(++step);
     putc(' ');
     puts(what);
     putc('\n');
@@ -438,6 +446,92 @@ static int test_npt_nous(void)
     return faulted;
 }
 
+/* ---- test 5: XSAVEC ------------------------------------------------- */
+
+/*
+ * XSAVEC is the last CPU feature TCG was dropping for EPYC. Advertising it
+ * without implementing it would be worse than leaving it out -- a guest would
+ * take #UD on an instruction we told it exists -- so exercise it here rather
+ * than trusting the CPUID bit.
+ *
+ * The interesting risk is XRSTOR: it used to reject any image with XCOMP_BV
+ * bit 63 with #GP, so a compacted image round-tripping at all is the thing
+ * being proven. On EPYC's component set (FP, SSE, YMM) the compacted and
+ * standard layouts happen to coincide, so this cannot catch an offset error --
+ * noted rather than implied.
+ */
+static u8 xs_buf[4096] __attribute__((aligned(64)));
+
+#define XO_XSTATE_BV 512
+#define XO_XCOMP_BV  520
+
+static int test_xsavec(void)
+{
+    u32 a, b, c, d;
+    u64 cr4, xstate_bv, xcomp_bv;
+    u64 pattern = 0xA5A5C3C35A5A3C3CULL;
+    u64 readback = 0;
+    int i;
+
+    puts("\n[test 5] XSAVEC / XRSTOR compacted round-trip\n");
+
+    cpuid(0x0000000D, &a, &b, &c, &d);
+    __asm__ volatile("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d)
+                     : "a"(0xD), "c"(1));
+    if (!(a & (1u << 1))) {
+        fail("CPUID D:1 EAX.XSAVEC not advertised");
+        return 0;
+    }
+    ok("XSAVEC advertised");
+
+    /* OSFXSR | OSXMMEXCPT | OSXSAVE, then XCR0 = FP|SSE. */
+    __asm__ volatile("mov %%cr4, %0" : "=r"(cr4));
+    cr4 |= (1ULL << 9) | (1ULL << 10) | (1ULL << 18);
+    __asm__ volatile("mov %0, %%cr4" :: "r"(cr4));
+    __asm__ volatile("xsetbv" :: "c"(0), "a"(3), "d"(0));
+    ok("OSXSAVE enabled, XCR0=FP|SSE");
+
+    for (i = 0; i < 4096; i++) {
+        xs_buf[i] = 0;
+    }
+
+    /* Put a known value in xmm0, then save it compacted. */
+    __asm__ volatile("movq %0, %%xmm0" :: "m"(pattern) : "memory");
+    __asm__ volatile("xsavec %0" : "=m"(xs_buf) : "a"(3), "d"(0) : "memory");
+
+    xstate_bv = *(volatile u64 *)(xs_buf + XO_XSTATE_BV);
+    xcomp_bv  = *(volatile u64 *)(xs_buf + XO_XCOMP_BV);
+    puts("   xstate_bv="); puthex(xstate_bv);
+    puts(" xcomp_bv="); puthex(xcomp_bv);
+    puts("\n");
+
+    if (!(xcomp_bv & (1ULL << 63))) {
+        fail("XCOMP_BV bit 63 (compacted) not set");
+        return 0;
+    }
+    if ((xcomp_bv & ~(1ULL << 63)) != 3) {
+        fail("XCOMP_BV components != requested RFBM");
+        return 0;
+    }
+    ok("XSAVEC wrote a compacted header");
+
+    /* Clobber, then restore from the compacted image. */
+    {
+        u64 zero = 0;
+        __asm__ volatile("movq %0, %%xmm0" :: "m"(zero) : "memory");
+    }
+    __asm__ volatile("xrstor %0" :: "m"(xs_buf), "a"(3), "d"(0) : "memory");
+    __asm__ volatile("movq %%xmm0, %0" : "=m"(readback) :: "memory");
+
+    puts("   xmm0 after XRSTOR="); puthex(readback); puts("\n");
+    if (readback != pattern) {
+        fail("XRSTOR of a compacted image did not restore xmm0");
+        return 0;
+    }
+    ok("XRSTOR accepted the compacted image and restored state");
+    return 1;
+}
+
 void kmain(void)
 {
     u32 a, b, c, d;
@@ -512,6 +606,8 @@ void kmain(void)
      * NPT without U/S: faults. KVM sets PT_USER_MASK on every NPT SPTE for the
      * same reason, so requiring it is correct, not an emulator artefact.
      */
+    pass &= test_xsavec();
+
     noting = 1;
     test_realmode(0, "EFER=0, as a real guest has it");
     test_npt_nous();

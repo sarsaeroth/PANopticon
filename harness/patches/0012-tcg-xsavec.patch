@@ -1,0 +1,437 @@
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index cee1f69..57ac18b 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -538,6 +538,8 @@ typedef enum X86Seg {
+ #define MSR_K7_HWCR                     0xc0010015
+ 
+ #define MSR_VM_HSAVE_PA                 0xc0010117
++#define MSR_AMD_OSVW_ID_LENGTH          0xc0010140
++#define MSR_AMD_OSVW_STATUS             0xc0010141
+ 
+ #define MSR_IA32_XFD                    0x000001c4
+ #define MSR_IA32_XFD_ERR                0x000001c5
+@@ -609,6 +611,9 @@ typedef enum X86Seg {
+ 
+ #define XSTATE_DYNAMIC_MASK             (XSTATE_XTILE_DATA_MASK)
+ 
++/* XCOMP_BV bit 63: the save image is in the compacted (XSAVEC/XSAVES) form. */
++#define XCOMP_BV_COMPACT                (1ULL << 63)
++
+ #define ESA_FEATURE_ALIGN64_BIT         1
+ #define ESA_FEATURE_XFD_BIT             2
+ 
+@@ -778,6 +783,7 @@ uint64_t x86_cpu_get_supported_feature_word(X86CPU *cpu, FeatureWord w);
+ #define CPUID_EXT2_FXSR    (1U << 24)
+ #define CPUID_EXT2_FFXSR   (1U << 25)
+ #define CPUID_EXT2_PDPE1GB (1U << 26)
++#define CPUID_EXT2_FXSR_OPT (1U << 25)
+ #define CPUID_EXT2_RDTSCP  (1U << 27)
+ #define CPUID_EXT2_LM      (1U << 29)
+ #define CPUID_EXT2_3DNOWEXT (1U << 30)
+@@ -1847,6 +1853,13 @@ typedef struct CPUArchState {
+     /* standard registers */
+     target_ulong regs[CPU_NB_REGS];
+     target_ulong eip;
++    /*
++     * Guest RIP of the instruction *after* the one being intercepted. The
++     * translator is the only place that knows an instruction's length, so it
++     * records it here for cpu_vmexit() to publish as VMCB nRIP. Only
++     * meaningful between an intercept check and the vmexit it triggers.
++     */
++    target_ulong svm_next_eip;
+     target_ulong eflags; /* eflags register. During CPU emulation, CC
+                         flags and DF are set to zero because they are
+                         stored elsewhere */
+diff --git a/target/i386/helper.h b/target/i386/helper.h
+index 3f67098..08e6599 100644
+--- a/target/i386/helper.h
++++ b/target/i386/helper.h
+@@ -186,6 +186,7 @@ DEF_HELPER_FLAGS_2(fxsave, TCG_CALL_NO_WG, void, env, tl)
+ DEF_HELPER_FLAGS_2(fxrstor, TCG_CALL_NO_WG, void, env, tl)
+ DEF_HELPER_FLAGS_3(xsave, TCG_CALL_NO_WG, void, env, tl, i64)
+ DEF_HELPER_FLAGS_3(xsaveopt, TCG_CALL_NO_WG, void, env, tl, i64)
++DEF_HELPER_FLAGS_3(xsavec, TCG_CALL_NO_WG, void, env, tl, i64)
+ DEF_HELPER_FLAGS_3(xrstor, TCG_CALL_NO_WG, void, env, tl, i64)
+ DEF_HELPER_FLAGS_2(xgetbv, TCG_CALL_NO_WG, i64, env, i32)
+ DEF_HELPER_FLAGS_3(xsetbv, TCG_CALL_NO_WG, void, env, i32, i64)
+diff --git a/target/i386/tcg/decode-new.c.inc b/target/i386/tcg/decode-new.c.inc
+index 0f8c5d1..8c3a8fb 100644
+--- a/target/i386/tcg/decode-new.c.inc
++++ b/target/i386/tcg/decode-new.c.inc
+@@ -327,6 +327,9 @@ static void decode_group9(DisasContext *s, CPUX86State *env, X86OpEntry *entry,
+         X86_OP_ENTRY1(CMPXCHG8B,  M,q,  lock p_00 cpuid(CX8));
+     static const X86OpEntry cmpxchg16b =
+         X86_OP_ENTRY1(CMPXCHG16B, M,dq, lock p_00 cpuid(CX16));
++    /* 0F C7 /4: XSAVEC, the compacted-format save. */
++    static const X86OpEntry xsavec =
++        X86_OP_ENTRYw(XSAVEC,     M,y,  cpuid(XSAVEC) p_00);
+ 
+     int modrm = get_modrm(s, env);
+     int op = (modrm >> 3) & 7;
+@@ -335,6 +338,8 @@ static void decode_group9(DisasContext *s, CPUX86State *env, X86OpEntry *entry,
+         *entry = group9_reg;
+     } else if (op == 1) {
+         *entry = REX_W(s) ? cmpxchg16b : cmpxchg8b;
++    } else if (op == 4) {
++        *entry = xsavec;
+     } else {
+         *entry = UNKNOWN_OPCODE;
+     }
+@@ -2371,6 +2376,9 @@ static bool has_cpuid_feature(DisasContext *s, X86CPUIDFeature cpuid)
+     case X86_FEAT_CMPCCXADD:
+         return (s->cpuid_7_1_eax_features & CPUID_7_1_EAX_CMPCCXADD);
+ 
++    case X86_FEAT_XSAVEC:
++        return (s->cpuid_xsave_features & CPUID_XSAVE_XSAVEC);
++
+     case X86_FEAT_XSAVEOPT:
+         return (s->cpuid_xsave_features & CPUID_XSAVE_XSAVEOPT);
+     }
+diff --git a/target/i386/tcg/decode-new.h b/target/i386/tcg/decode-new.h
+index 7f23d37..a57fe6e 100644
+--- a/target/i386/tcg/decode-new.h
++++ b/target/i386/tcg/decode-new.h
+@@ -132,6 +132,7 @@ typedef enum X86CPUIDFeature {
+     X86_FEAT_SSE42,
+     X86_FEAT_SSE4A,
+     X86_FEAT_XSAVE,
++    X86_FEAT_XSAVEC,
+     X86_FEAT_XSAVEOPT,
+ } X86CPUIDFeature;
+ 
+diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
+index 1a7fab9..0b5deb7 100644
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -1900,6 +1900,7 @@ static void gen_CPUID(DisasContext *s, X86DecodedInsn *decode)
+ {
+     gen_update_cc_op(s);
+     gen_update_eip_cur(s);
++    gen_svm_next_eip(s);
+     gen_helper_cpuid(tcg_env);
+ }
+ 
+@@ -2046,6 +2047,7 @@ static void gen_HLT(DisasContext *s, X86DecodedInsn *decode)
+ #ifdef CONFIG_SYSTEM_ONLY
+     gen_update_cc_op(s);
+     gen_update_eip_next(s);
++    gen_svm_next_eip(s);
+     gen_helper_hlt(tcg_env);
+     s->base.is_jmp = DISAS_NORETURN;
+ #endif
+@@ -2819,6 +2821,7 @@ static void gen_PAUSE(DisasContext *s, X86DecodedInsn *decode)
+ {
+     gen_update_cc_op(s);
+     gen_update_eip_next(s);
++    gen_svm_next_eip(s);
+     gen_helper_pause(tcg_env);
+     s->base.is_jmp = DISAS_NORETURN;
+ }
+@@ -3560,6 +3563,7 @@ static void gen_RDMSR(DisasContext *s, X86DecodedInsn *decode)
+ {
+     gen_update_cc_op(s);
+     gen_update_eip_cur(s);
++    gen_svm_next_eip(s);
+     gen_helper_rdmsr(tcg_env);
+ }
+ #else
+@@ -3571,6 +3575,7 @@ static void gen_RDPMC(DisasContext *s, X86DecodedInsn *decode)
+     gen_update_cc_op(s);
+     gen_update_eip_cur(s);
+     translator_io_start(&s->base);
++    gen_svm_next_eip(s);
+     gen_helper_rdpmc(tcg_env);
+     s->base.is_jmp = DISAS_NORETURN;
+ }
+@@ -3580,6 +3585,7 @@ static void gen_RDTSC(DisasContext *s, X86DecodedInsn *decode)
+     gen_update_cc_op(s);
+     gen_update_eip_cur(s);
+     translator_io_start(&s->base);
++    gen_svm_next_eip(s);
+     gen_helper_rdtsc(tcg_env);
+ }
+ 
+@@ -4708,6 +4714,7 @@ static void gen_WRMSR(DisasContext *s, X86DecodedInsn *decode)
+ {
+     gen_update_cc_op(s);
+     gen_update_eip_cur(s);
++    gen_svm_next_eip(s);
+     gen_helper_wrmsr(tcg_env);
+     s->base.is_jmp = DISAS_EOB_NEXT;
+ }
+@@ -4815,6 +4822,14 @@ static void gen_XSAVE(DisasContext *s, X86DecodedInsn *decode)
+     gen_helper_xsave(tcg_env, s->A0, features);
+ }
+ 
++static void gen_XSAVEC(DisasContext *s, X86DecodedInsn *decode)
++{
++    TCGv_i64 features = tcg_temp_new_i64();
++
++    tcg_gen_concat_tl_i64(features, cpu_regs[R_EAX], cpu_regs[R_EDX]);
++    gen_helper_xsavec(tcg_env, s->A0, features);
++}
++
+ static void gen_XSAVEOPT(DisasContext *s, X86DecodedInsn *decode)
+ {
+     TCGv_i64 features = tcg_temp_new_i64();
+diff --git a/target/i386/tcg/fpu_helper.c b/target/i386/tcg/fpu_helper.c
+index b3b2382..077af58 100644
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -2736,6 +2736,35 @@ static uint64_t get_xinuse(CPUX86State *env)
+     return inuse;
+ }
+ 
++/*
++ * Offset of a state component in the compacted (XSAVEC) layout.
++ *
++ * Components appear in ascending index order, packed immediately after the
++ * legacy area and header, each preceded by 64-byte padding if its CPUID leaf D
++ * sub-leaf reports ESA_FEATURE_ALIGN64. The set present in the image -- and so
++ * the layout -- is given by XCOMP_BV, not by which components were actually
++ * written: the init optimisation may leave a component's space unwritten while
++ * still reserving it.
++ */
++static uint32_t xcomp_offset(uint64_t comp, int bit)
++{
++    uint32_t off = sizeof(X86LegacyXSaveArea) + sizeof(X86XSaveHeader);
++    int i;
++
++    for (i = 2; i < bit; i++) {
++        if ((comp >> i) & 1) {
++            if (x86_ext_save_areas[i].ecx & ESA_FEATURE_ALIGN64_MASK) {
++                off = ROUND_UP(off, 64);
++            }
++            off += x86_ext_save_areas[i].size;
++        }
++    }
++    if (x86_ext_save_areas[bit].ecx & ESA_FEATURE_ALIGN64_MASK) {
++        off = ROUND_UP(off, 64);
++    }
++    return off;
++}
++
+ static void do_xsave_access(X86Access *ac, target_ulong ptr, uint64_t rfbm,
+                             uint64_t inuse, uint64_t opt)
+ {
+@@ -2811,6 +2840,61 @@ void helper_xsaveopt(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+     do_xsave(env, ptr, rfbm, inuse, inuse, GETPC());
+ }
+ 
++/*
++ * XSAVEC: compacted layout plus the init optimisation. XCOMP_BV records the
++ * requested feature bitmap (so the layout is fixed by RFBM, not by what was
++ * in use) with bit 63 marking the image compacted; XSTATE_BV records what was
++ * actually written.
++ */
++static void do_xsavec_access(X86Access *ac, target_ulong ptr, uint64_t rfbm,
++                             uint64_t inuse)
++{
++    uint64_t opt = rfbm & inuse;
++
++    if (opt & XSTATE_FP_MASK) {
++        do_xsave_fpu(ac, ptr);
++    }
++    if (rfbm & XSTATE_SSE_MASK) {
++        /* As for XSAVE, MXCSR is not suppressed by the init optimisation. */
++        do_xsave_mxcsr(ac, ptr);
++    }
++    if (opt & XSTATE_SSE_MASK) {
++        do_xsave_sse(ac, ptr);
++    }
++    if (opt & XSTATE_YMM_MASK) {
++        do_xsave_ymmh(ac, ptr + xcomp_offset(rfbm, XSTATE_YMM_BIT));
++    }
++    if (opt & XSTATE_BNDREGS_MASK) {
++        do_xsave_bndregs(ac, ptr + xcomp_offset(rfbm, XSTATE_BNDREGS_BIT));
++    }
++    if (opt & XSTATE_BNDCSR_MASK) {
++        do_xsave_bndcsr(ac, ptr + xcomp_offset(rfbm, XSTATE_BNDCSR_BIT));
++    }
++    if (opt & XSTATE_PKRU_MASK) {
++        do_xsave_pkru(ac, ptr + xcomp_offset(rfbm, XSTATE_PKRU_BIT));
++    }
++
++    access_stq(ac, ptr + XO(header.xstate_bv), opt);
++    access_stq(ac, ptr + XO(header.xcomp_bv), rfbm | XCOMP_BV_COMPACT);
++    access_stq(ac, ptr + XO(header.reserve0), 0);
++}
++
++void helper_xsavec(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
++{
++    uintptr_t ra = GETPC();
++    X86Access ac;
++    unsigned size;
++
++    do_xsave_chk(env, ptr, ra);
++
++    /* Never save anything not enabled by XCR0. */
++    rfbm &= env->xcr0;
++    size = xsave_area_size(rfbm, true);
++
++    access_prepare(&ac, env, ptr, size, MMU_DATA_STORE, ra);
++    do_xsavec_access(&ac, ptr, rfbm, get_xinuse(env));
++}
++
+ static void do_xrstor_fpu(X86Access *ac, target_ulong ptr)
+ {
+     CPUX86State *env = ac->env;
+@@ -2972,7 +3056,7 @@ void helper_fxrstor(CPUX86State *env, target_ulong ptr)
+ }
+ 
+ static bool valid_xrstor_header(X86Access *ac, uint64_t *pxsbv,
+-                                target_ulong ptr)
++                                uint64_t *pxcbv, target_ulong ptr)
+ {
+     uint64_t xstate_bv, xcomp_bv, reserve0;
+ 
+@@ -2980,14 +3064,28 @@ static bool valid_xrstor_header(X86Access *ac, uint64_t *pxsbv,
+     xcomp_bv = access_ldq(ac, ptr + XO(header.xcomp_bv));
+     reserve0 = access_ldq(ac, ptr + XO(header.reserve0));
+     *pxsbv = xstate_bv;
++    *pxcbv = xcomp_bv;
+ 
+-    /*
+-     * XCOMP_BV bit 63 indicates compact form, which we do not support,
+-     * and thus must raise #GP.  That leaves us in standard form.
+-     * In standard form, bytes 23:8 must be zero -- which is both
+-     * XCOMP_BV and the following 64-bit field.
+-     */
+-    if (xcomp_bv || reserve0) {
++    if (reserve0) {
++        return false;
++    }
++
++    if (xcomp_bv & XCOMP_BV_COMPACT) {
++        /*
++         * Compacted form, as written by XSAVEC. The components present are
++         * those in XCOMP_BV, and XSTATE_BV must be a subset of them -- a
++         * component cannot be marked as saved if the layout reserved it no
++         * space.
++         */
++        uint64_t comp = xcomp_bv & ~XCOMP_BV_COMPACT;
++        if (comp & ~ac->env->xcr0) {
++            return false;
++        }
++        if (xstate_bv & ~comp) {
++            return false;
++        }
++    } else if (xcomp_bv) {
++        /* Standard form: bytes 23:8 must be zero. */
+         return false;
+     }
+ 
+@@ -2995,10 +3093,19 @@ static bool valid_xrstor_header(X86Access *ac, uint64_t *pxsbv,
+     return (xstate_bv & ~ac->env->xcr0) == 0;
+ }
+ 
++/*
++ * xcomp is the raw XCOMP_BV: zero for a standard-form image, or the component
++ * bitmap with bit 63 set for a compacted one. Component offsets are fixed in
++ * the standard form and computed in the compacted form.
++ */
+ static void do_xrstor(X86Access *ac, target_ulong ptr,
+-                      uint64_t rfbm, uint64_t xstate_bv)
++                      uint64_t rfbm, uint64_t xstate_bv, uint64_t xcomp)
+ {
+     CPUX86State *env = ac->env;
++    uint64_t comp = xcomp & ~XCOMP_BV_COMPACT;
++
++#define XRSTOR_OFF(bit, std) \
++    ((xcomp & XCOMP_BV_COMPACT) ? xcomp_offset(comp, (bit)) : (uint32_t)(std))
+ 
+     if (rfbm & XSTATE_FP_MASK) {
+         if (xstate_bv & XSTATE_FP_MASK) {
+@@ -3020,14 +3127,14 @@ static void do_xrstor(X86Access *ac, target_ulong ptr,
+     }
+     if (rfbm & XSTATE_YMM_MASK) {
+         if (xstate_bv & XSTATE_YMM_MASK) {
+-            do_xrstor_ymmh(ac, ptr + XO(avx_state));
++            do_xrstor_ymmh(ac, ptr + XRSTOR_OFF(XSTATE_YMM_BIT, XO(avx_state)));
+         } else {
+             do_clear_ymmh(env);
+         }
+     }
+     if (rfbm & XSTATE_BNDREGS_MASK) {
+         if (xstate_bv & XSTATE_BNDREGS_MASK) {
+-            do_xrstor_bndregs(ac, ptr + XO(bndreg_state));
++            do_xrstor_bndregs(ac, ptr + XRSTOR_OFF(XSTATE_BNDREGS_BIT, XO(bndreg_state)));
+             env->hflags |= HF_MPX_IU_MASK;
+         } else {
+             memset(env->bnd_regs, 0, sizeof(env->bnd_regs));
+@@ -3036,7 +3143,7 @@ static void do_xrstor(X86Access *ac, target_ulong ptr,
+     }
+     if (rfbm & XSTATE_BNDCSR_MASK) {
+         if (xstate_bv & XSTATE_BNDCSR_MASK) {
+-            do_xrstor_bndcsr(ac, ptr + XO(bndcsr_state));
++            do_xrstor_bndcsr(ac, ptr + XRSTOR_OFF(XSTATE_BNDCSR_BIT, XO(bndcsr_state)));
+         } else {
+             memset(&env->bndcs_regs, 0, sizeof(env->bndcs_regs));
+         }
+@@ -3045,7 +3152,7 @@ static void do_xrstor(X86Access *ac, target_ulong ptr,
+     if (rfbm & XSTATE_PKRU_MASK) {
+         uint64_t old_pkru = env->pkru;
+         if (xstate_bv & XSTATE_PKRU_MASK) {
+-            do_xrstor_pkru(ac, ptr + XO(pkru_state));
++            do_xrstor_pkru(ac, ptr + XRSTOR_OFF(XSTATE_PKRU_BIT, XO(pkru_state)));
+         } else {
+             env->pkru = 0;
+         }
+@@ -3062,7 +3169,7 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+ {
+     uintptr_t ra = GETPC();
+     X86Access ac;
+-    uint64_t xstate_bv;
++    uint64_t xstate_bv, xcomp_bv;
+     unsigned size, size_ext;
+ 
+     do_xsave_chk(env, ptr, ra);
+@@ -3070,18 +3177,22 @@ void helper_xrstor(CPUX86State *env, target_ulong ptr, uint64_t rfbm)
+     /* Begin with just the minimum size to validate the header. */
+     size = sizeof(X86LegacyXSaveArea) + sizeof(X86XSaveHeader);
+     access_prepare(&ac, env, ptr, size, MMU_DATA_LOAD, ra);
+-    if (!valid_xrstor_header(&ac, &xstate_bv, ptr)) {
++    if (!valid_xrstor_header(&ac, &xstate_bv, &xcomp_bv, ptr)) {
+         raise_exception_ra(env, EXCP0D_GPF, ra);
+     }
+ 
+     rfbm &= env->xcr0;
+-    size_ext = xsave_area_size(rfbm & xstate_bv, false);
++    if (xcomp_bv & XCOMP_BV_COMPACT) {
++        size_ext = xsave_area_size(xcomp_bv & ~XCOMP_BV_COMPACT, true);
++    } else {
++        size_ext = xsave_area_size(rfbm & xstate_bv, false);
++    }
+     if (size < size_ext) {
+         /* TODO: See if existing page probe has covered extra size. */
+         access_prepare(&ac, env, ptr, size_ext, MMU_DATA_LOAD, ra);
+     }
+ 
+-    do_xrstor(&ac, ptr, rfbm, xstate_bv);
++    do_xrstor(&ac, ptr, rfbm, xstate_bv, xcomp_bv);
+ }
+ 
+ #if defined(CONFIG_USER_ONLY)
+@@ -3156,7 +3267,7 @@ bool cpu_x86_xrstor(CPUX86State *env, void *host, size_t len, uint64_t rfbm)
+         .haddr1 = host,
+         .env = env,
+     };
+-    uint64_t xstate_bv;
++    uint64_t xstate_bv, xcomp_bv;
+ 
+     /*
+      * Since this is only called from user-level signal handling,
+@@ -3166,10 +3277,10 @@ bool cpu_x86_xrstor(CPUX86State *env, void *host, size_t len, uint64_t rfbm)
+     ac.size = xsave_area_size(rfbm, false);
+     assert(ac.size <= len);
+ 
+-    if (!valid_xrstor_header(&ac, &xstate_bv, 0)) {
++    if (!valid_xrstor_header(&ac, &xstate_bv, &xcomp_bv, 0)) {
+         return false;
+     }
+-    do_xrstor(&ac, 0, rfbm, xstate_bv);
++    do_xrstor(&ac, 0, rfbm, xstate_bv, xcomp_bv);
+     return true;
+ }
+ #endif

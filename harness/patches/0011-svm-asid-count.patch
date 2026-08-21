@@ -1,5 +1,5 @@
 diff --git a/target/i386/cpu.c b/target/i386/cpu.c
-index 6417775..2727e83 100644
+index 6417775..cf13df2 100644
 --- a/target/i386/cpu.c
 +++ b/target/i386/cpu.c
 @@ -901,11 +901,21 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
@@ -63,15 +63,32 @@ index 6417775..2727e83 100644
            CPUID_EXT2_KERNEL_FEATURES)
  
  #if defined CONFIG_USER_ONLY
-@@ -974,6 +989,7 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+@@ -974,7 +989,24 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
  #define TCG_EXT3_FEATURES (CPUID_EXT3_LAHF_LM | CPUID_EXT3_SVM | \
            CPUID_EXT3_CR8LEG | CPUID_EXT3_ABM | CPUID_EXT3_SSE4A | \
            CPUID_EXT3_3DNOWPREFETCH | CPUID_EXT3_KERNEL_FEATURES | \
 +          CPUID_EXT3_OSVW | CPUID_EXT3_TOPOEXT | \
++          CPUID_EXT3_MISALIGNSSE | \
            CPUID_EXT3_CMP_LEG)
++          /*
++           * PANopticon: MISALIGNSSE is advertised because TCG's behaviour
++           * already matches it. MISALIGNSSE says a misaligned SSE operand does
++           * not #GP when MXCSR.MM is set; TCG never enforces SSE alignment at
++           * all (the sole MO_ALIGN in emit.c.inc is CMPXCHG16B, which requires
++           * alignment on real hardware irrespective of this bit). So a guest
++           * told the feature is present gets exactly the behaviour it expects.
++           *
++           * Withholding it was the worse answer: every AMD part since Barcelona
++           * sets it, and a guest told it is absent still finds misaligned SSE
++           * working, which is a divergence it can probe for directly. The
++           * residual gap is the MXCSR.MM=0 case, where a fault is architected
++           * and TCG still will not raise one -- recorded in
++           * docs/transparency-inventory.md rather than papered over.
++           */
  
  #define TCG_EXT4_FEATURES 0
-@@ -983,7 +999,14 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+ 
+@@ -983,7 +1015,14 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
  #else
  #define CPUID_SVM_KERNEL_FEATURES 0
  #endif
@@ -86,7 +103,7 @@ index 6417775..2727e83 100644
            CPUID_SVM_SVME_ADDR_CHK | CPUID_SVM_KERNEL_FEATURES)
  
  #define TCG_KVM_FEATURES 0
-@@ -1019,7 +1042,15 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+@@ -1019,7 +1058,15 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
  #else
  #define CPUID_7_0_EDX_KERNEL_FEATURES 0
  #endif
@@ -103,7 +120,20 @@ index 6417775..2727e83 100644
  
  #define TCG_7_1_EAX_FEATURES (CPUID_7_1_EAX_FZRM | CPUID_7_1_EAX_FSRS | \
            CPUID_7_1_EAX_FSRC | CPUID_7_1_EAX_CMPCCXADD)
-@@ -8477,7 +8508,14 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
+@@ -1028,9 +1075,10 @@ void x86_cpu_vendor_words2str(char *dst, uint32_t vendor1,
+ #define TCG_7_2_EDX_FEATURES 0
+ #define TCG_APM_FEATURES 0
+ #define TCG_6_EAX_FEATURES CPUID_6_EAX_ARAT
+-#define TCG_XSAVE_FEATURES (CPUID_XSAVE_XSAVEOPT | CPUID_XSAVE_XGETBV1)
++#define TCG_XSAVE_FEATURES (CPUID_XSAVE_XSAVEOPT | CPUID_XSAVE_XGETBV1 | \
++          CPUID_XSAVE_XSAVEC)
+           /* missing:
+-          CPUID_XSAVE_XSAVEC, CPUID_XSAVE_XSAVES */
++          CPUID_XSAVE_XSAVES */
+ #define TCG_14_0_ECX_FEATURES 0
+ #define TCG_SGX_12_0_EAX_FEATURES 0
+ #define TCG_SGX_12_0_EBX_FEATURES 0
+@@ -8477,7 +8525,14 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
      case 0x8000000A:
          if (env->features[FEAT_8000_0001_ECX] & CPUID_EXT3_SVM) {
              *eax = 0x00000001; /* SVM Revision */
