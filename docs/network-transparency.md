@@ -52,7 +52,7 @@ OS believes about its network is what it would believe on a real one".
 
 | # | Tell | Requirement |
 |---|---|---|
-| T1 | our CA sits in the root store under an obvious name | Enumerating roots and finding an unrecognised issuer is a standard check. Naming it plausibly is mitigation, not a fix. |
+| T1 | our CA **looks like a tool** rather than like an enterprise | See "the CA is not the problem people assume" below. Not "an extra root exists" — that is normal — but *what it looks like*. |
 | T2 | one certificate for every host | Per-host certificates with correct SANs, plausible issuers, sane validity windows — not 100-year, not expired, not all issued the same second. |
 | T3 | proxy's TLS fingerprint | ServerHello cipher order, extensions and ALPN are a server fingerprint (JA3S). A Cloudflare-fronted service that suddenly negotiates like mitmproxy is visibly not itself. |
 | T4 | revocation endpoints that do not answer | OCSP/CRL URLs in our certificates must resolve *and respond*. A cert whose OCSP responder times out is suspicious in a way a self-signed cert is not. |
@@ -90,14 +90,91 @@ the guest, late.
   public CT log. A client that requires SCTs and validates them cannot be
   intercepted, full stop. The mitigation is target-specific: patch the check,
   which requires reversing it.
-- **T1, the root store.** Any interception CA is discoverable by enumeration.
-  Plausible naming raises the bar; it does not remove the tell.
+- ~~**T1, the root store.**~~ **Downgraded — see below.** An interception CA is
+  discoverable, but discoverability is not the same as suspicion.
 - **Pinning**, from `network-posture.md`: circular, and gated on the analysis
   capability rather than the network layer.
 
 These three share a shape: they are not defeated by building a better network,
 only by modifying the target. That is worth knowing before effort goes into the
 network layer expecting it to solve them.
+
+## The CA is not the problem it first appears
+
+An earlier version of this document treated "our CA is in the root store" as a
+tell that could only be mitigated. That was wrong twice over.
+
+**Self-signed is not a signal.** Every trust root is self-signed — that is what
+being a root means. DigiCert's is, Microsoft's is. The question is never
+"is it self-signed" but "is it one I recognise, and does it look the part".
+
+**Intercepted TLS is the normal state of a managed fleet.** Zscaler, Netskope,
+Palo Alto, Forcepoint, Cisco, and countless in-house CAs sit in the root store
+of an enormous number of legitimate corporate Windows machines, breaking and
+re-issuing TLS as designed policy. Users install certificates for VPN
+authentication and proxy egress as routine IT.
+
+So a driver cannot treat "there is a non-public root and TLS is being
+intercepted" as evidence of analysis, because that state describes a large
+share of its own paying customers. An EDR that did so would fail across
+enterprise deployments — the environments it is most sold into.
+
+What this changes:
+
+- The goal is **not** to avoid an extra CA. It is to have one that does not
+  stand out.
+- What stands out is a certificate that looks like a *tool*: mitmproxy's
+  default issuer is literally `mitmproxy`, and every analyst who has ever used
+  it has that string in a root store somewhere.
+
+### Consistency matters more than realism
+
+There are two stories we could tell, and the cheap one is much more convincing.
+
+**Story A — "this machine is behind a corporate TLS proxy."** All leaf
+certificates are issued by one intermediate under one root, with uniform
+properties. That uniformity is *correct*, because that is exactly what a
+corporate MITM produces. A Zscaler-intercepted connection to Google presents a
+Zscaler certificate, not Google's.
+
+**Story B — "this is the real internet."** Then every leaf must match its
+issuer's real characteristics, and the ground-truth capture shows how much that
+varies: Microsoft ~1-year validity with an OCSP URL and 7 SANs, Google ~12-week
+validity with no OCSP and 1 SAN. Matching that per-issuer is a great deal of
+work to get consistently right.
+
+**Story A is the one to tell.** It is a real, common, unremarkable
+configuration, and its uniformity is a feature rather than something to hide.
+
+### So the CA needs to look like an enterprise CA
+
+- A plausible organisation name, and specifically **not** a tool name.
+- Era-appropriate crypto: RSA-4096 or ECDSA P-384 for a root, sensible for the
+  intermediate.
+- A validity window that started in the past. Roots live 10–25 years; one issued
+  this morning and expiring in a decade is odd.
+- **A proper hierarchy: root → intermediate → leaf.** Real corporate
+  interception signs from an intermediate. A root signing leaves directly is
+  unusual and is itself the tell.
+- Correct extensions — `basicConstraints CA:TRUE` with a `pathLen`, `keyUsage`
+  of `keyCertSign`/`cRLSign`, subject key identifiers — and CRL/OCSP
+  distribution points that **resolve and answer inside our simulated network**.
+- Serial numbers with real entropy.
+
+### What actually defeats us is still pinning
+
+Worth keeping in proportion. A target that wants to resist interception does not
+enumerate the root store — that signal is weak and full of false positives, for
+the corporate reasons above. It **pins**, and then our certificate is never
+consulted at all.
+
+So store-walking is the check we can defeat by looking unremarkable, and pinning
+is the one we cannot. Effort spent on certificate plausibility is worthwhile and
+bounded; it does not touch the harder problem.
+
+**Open, and answerable by the platform:** whether Vanguard specifically walks
+the root store, pins, or neither. That is an observation to make once we can
+watch it, not something to assume in either direction.
 
 ## Consequence for the build order
 

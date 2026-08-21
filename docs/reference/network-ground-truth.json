@@ -1,0 +1,371 @@
+{
+  "captured": "2026-08-21T03:27:02-0600",
+  "resolver": "10.255.255.254",
+  "notes": [
+    "NEEDS-WINDOWS: Windows stub resolver caching and negative-cache behaviour.",
+    "NEEDS-WINDOWS: exact NCSI request headers and User-Agent as Windows sends them.",
+    "NEEDS-WINDOWS: certificate chain as the Windows CryptoAPI validates it (root store, CT).",
+    "Measured through the WSL resolver, so TTLs are upstream values minus cache age; the shape (variance, CNAME chains, multi-A) is representative, absolute TTLs are not.",
+    "Target-specific endpoints deliberately not probed; those come from a record-and-drop run."
+  ],
+  "ncsi": {
+    "dns.msftncsi.com": {
+      "rcode": "NOERROR",
+      "answers": [
+        {
+          "name": "dns.msftncsi.com",
+          "type": "A",
+          "ttl": 21,
+          "data": "131.107.255.255"
+        }
+      ],
+      "rtt_ms": 16.81
+    },
+    "connecttest": {
+      "body": "Microsoft Connect Test",
+      "body_repr": "'Microsoft Connect Test'",
+      "len": 22,
+      "exact_match": true,
+      "headers": [
+        "HTTP/1.1 200 OK",
+        "Content-Length: 22",
+        "Date: Fri, 21 Aug 2026 09:27:03 GMT",
+        "Connection: keep-alive",
+        "Content-Type: text/plain",
+        "Cache-Control: max-age=30, must-revalidate"
+      ],
+      "ms": 190.44
+    }
+  },
+  "dns": {
+    "www.microsoft.com": {
+      "rcode": "NOERROR",
+      "rtt_ms": 13.54,
+      "answers": [
+        {
+          "name": "www.microsoft.com",
+          "type": "CNAME",
+          "ttl": 1108,
+          "data": "www.microsoft.com-c-3.edgekey.net"
+        },
+        {
+          "name": "www.microsoft.com-c-3.edgekey.net",
+          "type": "CNAME",
+          "ttl": 124,
+          "data": "e13678.dscb.akamaiedge.net"
+        },
+        {
+          "name": "e13678.dscb.akamaiedge.net",
+          "type": "A",
+          "ttl": 18,
+          "data": "184.29.36.91"
+        }
+      ],
+      "a_count": 1,
+      "cname_count": 2,
+      "ttls": [
+        18,
+        124,
+        1108
+      ]
+    },
+    "www.google.com": {
+      "rcode": "NOERROR",
+      "rtt_ms": 10.57,
+      "answers": [
+        {
+          "name": "www.google.com",
+          "type": "A",
+          "ttl": 263,
+          "data": "142.251.156.119"
+        },
+        {
+          "name": "www.google.com",
+          "type": "A",
+          "ttl": 263,
+          "data": "142.251.154.119"
+        },
+        {
+          "name": "www.google.com",
+          "type": "A",
+          "ttl": 263,
+          "data": "142.251.151.119"
+        },
+        {
+          "name": "www.google.com",
+          "type": "A",
+          "ttl": 263,
+          "data": "142.251.155.119"
+        },
+        {
+          "name": "www.google.com",
+          "type": "A",
+          "ttl": 263,
+          "data": "142.251.150.119"
+        },
+        {
+          "name": "www.google.com",
+          "type": "A",
+          "ttl": 263,
+          "data": "142.251.152.119"
+        },
+        {
+          "name": "www.google.com",
+          "type": "A",
+          "ttl": 263,
+          "data": "142.251.153.119"
+        },
+        {
+          "name": "www.google.com",
+          "type": "A",
+          "ttl": 263,
+          "data": "142.251.157.119"
+        }
+      ],
+      "a_count": 8,
+      "cname_count": 0,
+      "ttls": [
+        263
+      ]
+    },
+    "outlook.office365.com": {
+      "rcode": "NOERROR",
+      "rtt_ms": 12.84,
+      "answers": [
+        {
+          "name": "outlook.office365.com",
+          "type": "CNAME",
+          "ttl": 247,
+          "data": "outlook.cloud.microsoft"
+        },
+        {
+          "name": "outlook.cloud.microsoft",
+          "type": "CNAME",
+          "ttl": 248,
+          "data": "acdcatm.outlook.mira.tm.svc.cloud.microsoft"
+        },
+        {
+          "name": "acdcatm.outlook.mira.tm.svc.cloud.microsoft",
+          "type": "CNAME",
+          "ttl": 9,
+          "data": "atm.outlook.mira.tm.svc.cloud.microsoft"
+        },
+        {
+          "name": "atm.outlook.mira.tm.svc.cloud.microsoft",
+          "type": "A",
+          "ttl": 9,
+          "data": "40.99.164.226"
+        },
+        {
+          "name": "atm.outlook.mira.tm.svc.cloud.microsoft",
+          "type": "A",
+          "ttl": 9,
+          "data": "40.99.253.114"
+        },
+        {
+          "name": "atm.outlook.mira.tm.svc.cloud.microsoft",
+          "type": "A",
+          "ttl": 9,
+          "data": "52.96.93.242"
+        },
+        {
+          "name": "atm.outlook.mira.tm.svc.cloud.microsoft",
+          "type": "A",
+          "ttl": 9,
+          "data": "40.99.226.114"
+        },
+        {
+          "name": "atm.outlook.mira.tm.svc.cloud.microsoft",
+          "type": "A",
+          "ttl": 9,
+          "data": "40.99.253.82"
+        },
+        {
+          "name": "atm.outlook.mira.tm.svc.cloud.microsoft",
+          "type": "A",
+          "ttl": 9,
+          "data": "40.99.253.130"
+        },
+        {
+          "name": "atm.outlook.mira.tm.svc.cloud.microsoft",
+          "type": "A",
+          "ttl": 9,
+          "data": "40.99.170.18"
+        },
+        {
+          "name": "atm.outlook.mira.tm.svc.cloud.microsoft",
+          "type": "A",
+          "ttl": 9,
+          "data": "40.99.226.50"
+        }
+      ],
+      "a_count": 8,
+      "cname_count": 3,
+      "ttls": [
+        9,
+        247,
+        248
+      ]
+    },
+    "ocsp.digicert.com": {
+      "rcode": "NOERROR",
+      "rtt_ms": 11.66,
+      "answers": [
+        {
+          "name": "ocsp.digicert.com",
+          "type": "CNAME",
+          "ttl": 7725,
+          "data": "ocsp.edge.digicert.com"
+        },
+        {
+          "name": "ocsp.edge.digicert.com",
+          "type": "CNAME",
+          "ttl": 32,
+          "data": "cdp1.digicert.com.akamaized.net"
+        },
+        {
+          "name": "cdp1.digicert.com.akamaized.net",
+          "type": "CNAME",
+          "ttl": 108,
+          "data": "cdp1.digicert.com.akadns.net"
+        },
+        {
+          "name": "cdp1.digicert.com.akadns.net",
+          "type": "CNAME",
+          "ttl": 56,
+          "data": "eip-terr-na.cdp1.digicert.com.akahost.net"
+        },
+        {
+          "name": "eip-terr-na.cdp1.digicert.com.akahost.net",
+          "type": "A",
+          "ttl": 31,
+          "data": "23.11.32.159"
+        }
+      ],
+      "a_count": 1,
+      "cname_count": 4,
+      "ttls": [
+        31,
+        32,
+        56,
+        108,
+        7725
+      ]
+    },
+    "time.windows.com": {
+      "rcode": "NOERROR",
+      "rtt_ms": 11.23,
+      "answers": [
+        {
+          "name": "time.windows.com",
+          "type": "CNAME",
+          "ttl": 1114,
+          "data": "twc.trafficmanager.net"
+        },
+        {
+          "name": "twc.trafficmanager.net",
+          "type": "A",
+          "ttl": 323,
+          "data": "40.119.6.228"
+        }
+      ],
+      "a_count": 1,
+      "cname_count": 1,
+      "ttls": [
+        323,
+        1114
+      ]
+    }
+  },
+  "nxdomain": {
+    "queried": "rsjjritdblefwnnlptof.com",
+    "rcode": "NXDOMAIN",
+    "answers": [],
+    "rtt_ms": 52.56,
+    "correct": true
+  },
+  "resolver_latency_ms": {
+    "samples": [
+      11.46,
+      12.58,
+      16.96,
+      11.96,
+      12.42,
+      13.75,
+      10.4,
+      12.52
+    ],
+    "min": 10.4,
+    "max": 16.96
+  },
+  "tls": [
+    {
+      "host": "www.microsoft.com",
+      "handshake_ms": 121.76,
+      "version": "TLSv1.3",
+      "cipher": "TLS_AES_256_GCM_SHA384",
+      "alpn": null,
+      "issuer": {
+        "countryName": "US",
+        "organizationName": "Microsoft Corporation",
+        "commonName": "Microsoft TLS G2 RSA CA OCSP 04"
+      },
+      "subject": {
+        "countryName": "US",
+        "stateOrProvinceName": "WA",
+        "localityName": "Redmond",
+        "organizationName": "Microsoft Corporation",
+        "commonName": "www.microsoft.com"
+      },
+      "notBefore": "Jan 22 19:55:21 2026 GMT",
+      "notAfter": "Jan 17 19:55:21 2027 GMT",
+      "san_count": 7,
+      "ocsp": [
+        "http://oneocsp.microsoft.com/ocsp"
+      ],
+      "caIssuers": [
+        "http://www.microsoft.com/pkiops/certs/Microsoft%20TLS%20G2%20RSA%20CA%20OCSP%2004.crt",
+        "http://caissuers.microsoft.com/pkiops/certs/Microsoft%20TLS%20G2%20RSA%20CA%20OCSP%2004.crt"
+      ]
+    },
+    {
+      "host": "www.google.com",
+      "handshake_ms": 77.3,
+      "version": "TLSv1.3",
+      "cipher": "TLS_AES_256_GCM_SHA384",
+      "alpn": null,
+      "issuer": {
+        "countryName": "US",
+        "organizationName": "Google Trust Services",
+        "commonName": "WR2"
+      },
+      "subject": {
+        "commonName": "www.google.com"
+      },
+      "notBefore": "Aug  5 20:44:34 2026 GMT",
+      "notAfter": "Oct 28 20:44:33 2026 GMT",
+      "san_count": 1,
+      "ocsp": null,
+      "caIssuers": [
+        "http://i.pki.goog/wr2.crt"
+      ]
+    }
+  ],
+  "paths": [
+    {
+      "host": "www.microsoft.com",
+      "ip_ttl": 51,
+      "rtt_min_avg_max_mdev": "33.002/34.042/36.380/1.360 ms"
+    },
+    {
+      "host": "www.google.com",
+      "ip_ttl": 114,
+      "rtt_min_avg_max_mdev": "18.732/21.945/23.685/1.983 ms"
+    },
+    {
+      "host": "1.1.1.1",
+      "ip_ttl": 54,
+      "rtt_min_avg_max_mdev": "18.800/21.757/24.809/2.295 ms"
+    }
+  ]
+}
