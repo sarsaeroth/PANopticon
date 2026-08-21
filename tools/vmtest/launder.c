@@ -112,14 +112,27 @@ static u32 launder(u32 v)
 /* jump table -- what a virtualising packer's handler table looks like.*/
 /* ------------------------------------------------------------------ */
 #elif defined(LD_SWITCH)
+/*
+ * The accumulator is VOL because gcc recognises `switch (x) { case i: return i; }`
+ * as the identity and folds the whole thing to `and $0xf` -- no jump table, no
+ * control flow, and a measurement of nothing. Forcing a store per arm makes the
+ * dispatch real. This is the same fold that silently undoes Tigress's
+ * counter_int (docs/anti-taint.md), hit for the third time.
+ */
 static u32 nib(u32 n)
 {
+    VOL u32 r = 0;
     switch (n & 0xfu) {
-    case 0:  return 0u;  case 1:  return 1u;  case 2:  return 2u;  case 3:  return 3u;
-    case 4:  return 4u;  case 5:  return 5u;  case 6:  return 6u;  case 7:  return 7u;
-    case 8:  return 8u;  case 9:  return 9u;  case 10: return 10u; case 11: return 11u;
-    case 12: return 12u; case 13: return 13u; case 14: return 14u; default: return 15u;
+    case 0:  r = 0u;  break;  case 1:  r = 1u;  break;
+    case 2:  r = 2u;  break;  case 3:  r = 3u;  break;
+    case 4:  r = 4u;  break;  case 5:  r = 5u;  break;
+    case 6:  r = 6u;  break;  case 7:  r = 7u;  break;
+    case 8:  r = 8u;  break;  case 9:  r = 9u;  break;
+    case 10: r = 10u; break;  case 11: r = 11u; break;
+    case 12: r = 12u; break;  case 13: r = 13u; break;
+    case 14: r = 14u; break;  default: r = 15u; break;
     }
+    return r;
 }
 static u32 launder(u32 v)
 {
@@ -162,6 +175,31 @@ static u32 launder(u32 v)
     for (b = 0; b < 32; b++) {
         if (work & 1u) out = out | (1u << b);
         work = work >> 1;        /* source is consumed as it is read */
+    }
+    return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* LD_BITKILL: the corrected attack on equality detection.             */
+/*                                                                     */
+/* LD_BITSERIAL was supposed to be this and was not: it consumed a     */
+/* COPY while the original stayed live in the argument register for    */
+/* the whole loop, so every witness matched against %rdi and the       */
+/* detector found it easily. That was a flaw in the adversary, not a   */
+/* win for the detector.                                               */
+/*                                                                     */
+/* Here the argument itself is destroyed as it is read, so at the      */
+/* moment `out` is complete no register holds the full tainted value   */
+/* and there is nothing for a same-state equality test to match.       */
+/* ------------------------------------------------------------------ */
+#elif defined(LD_BITKILL)
+static u32 launder(u32 v)
+{
+    VOL u32 out = 0;
+    int b;
+    for (b = 0; b < 32; b++) {
+        if (v & 1u) out = out | (1u << b);
+        v >>= 1;                     /* the original is consumed, not a copy */
     }
     return out;
 }

@@ -120,7 +120,7 @@ at_%: at_%.c
 # hand-written rather than tool-generated on purpose -- the point is to
 # enumerate the CHANNELS an obfuscator can use, so that detection and repair do
 # not depend on recognising Tigress, VMProtect or anything else in particular.
-LDCHANS = none count bitcopy table switch scaled bitserial file pipe
+LDCHANS = none count bitcopy table switch scaled bitserial bitkill file pipe
 
 launder: $(addprefix ld_,$(LDCHANS))
 	@python3 ../taintlab/symmap.py $(addprefix ld_,$(LDCHANS))

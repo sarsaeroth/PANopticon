@@ -4,6 +4,13 @@ status: decided — moving to PANDA
 supersedes: the substrate choice in docs/substrate-decision.md
 ---
 
+> **SUPERSEDED (2026-08-21).** This document scopes the port in the wrong
+> direction — re-deriving T1/T2 onto PANDA's QEMU 2.9.1. See
+> [panda-forward-port.md](panda-forward-port.md): both directions are a port,
+> and forward-porting PANDA's instrumentation onto our QEMU 10.2 keeps the
+> fifteen existing patches instead of re-creating them on a 2017 codebase. The
+> sizing of PANDA's components below is still accurate and still useful.
+
 # Moving to PANDA: what has to be built
 
 Decision: build on PANDA, and treat T1/T2 as work to redo there. Patches we
