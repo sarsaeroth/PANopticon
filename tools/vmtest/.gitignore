@@ -5,3 +5,4 @@ payload_plain
 payload_virt
 payload_virt_stripped
 payload_virt.c
+vm_hard_sym

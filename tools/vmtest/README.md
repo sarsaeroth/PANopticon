@@ -140,6 +140,63 @@ register-vs-stack designs. If that holds up on real targets, `vmp_dispatcher_det
 may not need dataflow at all — which is a useful thing to know when deciding
 what to spend taint on.
 
+## Result: taint finds the vPC where structure cannot
+
+Run with `tools/taintlab/taint_vpc.py`. Method: label all 37 bytes of `program[]`,
+run under `taint2`, and sample at the dispatch block.
+
+The signal is not "the vPC is tainted" — it is *when* it becomes tainted. The
+counter is an induction variable computed from itself, so mere iteration never
+taints it. But a virtual branch takes its target **from the bytecode**, so after
+the first `OP_JNZ` the counter is derived from labelled data and stays that way.
+Untainted-then-tainted-at-the-first-virtual-branch is a dataflow property with no
+structural analogue.
+
+### `vm_switch` — plain register vPC
+
+`%rbx` untainted for dispatches 1–4, tainted from #5 onward, thereafter cycling
+`0x12 → 0x16 → 0x1a → 0x1c → 0x1e`. Those are exactly the loop-body offsets of
+the bytecode: 18 (`OP_MUL`, the `JNZ` target), 22 (`XOR`), 26 (`OUT`), 28
+(`DEC`), 30 (`JNZ`).
+
+### `vm_hard` — obfuscated vPC, the case structure fails on
+
+The counter lives at `-0x2c(%rsp)`, decoded per fetch by
+`xor $0x5bf03a91` then `lea -0x1234`.
+
+```
+dispatch # 7  RCX,R9 tainted   slot[-0x2c]=0x5bf028c3 decodes->0x1e  tainted=no
+dispatch # 8  RAX,RCX,RDX,R9   slot[-0x2c]=0x5bf028d7 decodes->0x12  tainted=YES
+```
+
+`%rdx` (the decoded counter) and the **stack slot itself** both become tainted at
+dispatch #8 — the first execution of the virtual branch, #7 sitting at offset
+`0x1e`, the `JNZ`, and #8 at its target `0x12`. Decoding the slot by hand
+reproduces the loop trajectory exactly, confirming the interpretation.
+
+**This is the thing the structural rule could not do.** There is no induction
+variable here, only a memory slot being mangled; hub in-degree still finds the
+dispatcher, and nothing structural finds the counter.
+
+### What this does and does not establish
+
+It establishes that **the workflow functions and the signal is real**: labelling
+works, propagation behaves as theory predicts, and the readout is checkable
+against ground truth.
+
+It does **not** establish that taint scales to VMProtect. Two honest gaps:
+
+- **The bytecode was labelled because we knew where it was.** On a real target,
+  locating it is its own problem — though for a packer the encrypted section is a
+  natural label source.
+- **The stack slot was probed, not discovered.** `-0x2c(%rsp)` came from reading
+  disassembly. A blind tool would enumerate tainted memory rather than check a
+  known address. So this confirms the signal exists; it is not yet a demonstration
+  of finding it unaided.
+
+Closing that second gap — scan tainted memory instead of probing — is the natural
+next step, and is what turns this from a confirmation into a tool.
+
 ## What taint has to demonstrate
 
 Given the baseline above, finding the dispatcher proves nothing. To justify the

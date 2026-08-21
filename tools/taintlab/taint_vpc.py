@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""
+Does taint find the virtual PC?
+
+Method: label the bytecode array, run the interpreter, and inspect what carries
+taint at the dispatch site.
+
+The question is subtler than "is the vPC tainted", and worth stating precisely
+because it decides what a positive result means:
+
+  - The *opcode* fetched from prog[pc] is trivially tainted. It was loaded from
+    labelled memory. That proves the plumbing works and nothing else.
+  - The *counter* is NOT tainted by mere iteration -- it is an induction
+    variable, computed from itself, never from the bytecode.
+  - But a virtual branch takes its target FROM the bytecode. After the first
+    OP_JNZ, the counter becomes derived from labelled data and stays that way.
+
+So the signal for "this value is the vPC" is: a value that indexes the labelled
+region AND becomes tainted only after a virtual branch executes. That is a
+dataflow property with no structural analogue, which is exactly the thing being
+tested. Our payload loops via OP_JNZ, so the transition should be observable.
+
+Usage: run.sh taint_vpc.py [target]
+"""
+import sys
+from pandare import Panda
+
+TARGET = sys.argv[1] if len(sys.argv) > 1 else "vm_switch"
+
+# From nm/objdump on the unstripped binary; the guest has ASLR and KASLR off and
+# these are static no-pie binaries, so the addresses are stable.
+SYMS = {
+    # dispatch = start of the basic block that performs the fetch and indirect
+    # jump. pypanda hooks fire at block entry, so a mid-block address is never
+    # reached -- an earlier revision hooked the jmp itself and saw nothing.
+    "vm_switch":   {"run": 0x401864, "prog": 0x486060, "prog_len": 37,
+                    "dispatch": 0x4018bc, "stack_slot": None},
+    # vm_hard keeps the counter obfuscated at -0x2c(%rsp), decoded per fetch by
+    # `xor $0x5bf03a91` then `lea -0x1234`. %rdx holds the decoded value at the
+    # dispatch block. The stack slot is the thing the structural rule cannot
+    # find, so it is checked explicitly.
+    "vm_hard_sym": {"run": 0x401890, "prog": 0x486060, "prog_len": 37,
+                    "dispatch": 0x4018d0, "stack_slot": -0x2c},
+}
+if TARGET not in SYMS:
+    sys.exit(f"no symbol map for {TARGET}; add one from nm/objdump")
+S = SYMS[TARGET]
+
+panda = Panda(generic="x86_64")
+
+state = {"labelled": False, "dispatches": 0, "log": [], "done": False}
+BYTECODE_LABEL = 1
+MAX_DISPATCHES = 24
+
+# Registers worth checking. Checking all of them on every dispatch is too slow:
+# taint2 instruments every instruction, so the hook body runs inside an already
+# ~100x-slowed execution.
+WATCH = ["RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP", "R8", "R9", "R12", "R13"]
+
+
+@panda.hook(S["run"], kernel=False)
+def at_run_entry(cpu, tb, h):
+    """Label the bytecode once, on first entry to run()."""
+    if state["labelled"]:
+        return
+    if not panda.taint_enabled():
+        panda.taint_enable()
+
+    labelled = 0
+    for off in range(S["prog_len"]):
+        va = S["prog"] + off
+        try:
+            pa = panda.virt_to_phys(cpu, va)
+            if pa:
+                # One label for the whole array: we care whether a value derives
+                # from the bytecode at all, not which byte it came from.
+                panda.taint_label_ram(pa, BYTECODE_LABEL)
+                labelled += 1
+        except Exception as e:
+            state["log"].append(f"label {va:#x} failed: {e}")
+    state["labelled"] = True
+    state["log"].append(f"labelled {labelled}/{S['prog_len']} bytecode bytes at {S['prog']:#x}")
+
+
+@panda.hook(S["dispatch"], kernel=False)
+def at_dispatch(cpu, tb, h):
+    """At each dispatch, record which general registers carry bytecode taint."""
+    if not state["labelled"] or state["dispatches"] >= 24:
+        return
+    state["dispatches"] += 1
+
+    tainted = []
+    for name in WATCH:
+        try:
+            idx = panda.arch.registers[name]
+            if panda.taint_check_reg(idx):
+                val = panda.arch.get_reg(cpu, name)
+                tainted.append(f"{name}={val:#x}")
+        except Exception:
+            pass
+    slot = ""
+    off = S.get("stack_slot")
+    if off is not None:
+        try:
+            rsp = panda.arch.get_reg(cpu, "RSP")
+            va = rsp + off
+            pa = panda.virt_to_phys(cpu, va)
+            if pa:
+                hit = any(panda.taint_check_ram(pa + i) for i in range(4))
+                raw = panda.physical_memory_read(pa, 4)
+                enc = int.from_bytes(raw, "little")
+                dec = (enc ^ 0x5bf03a91) - 0x1234 & 0xffffffff
+                slot = (f"  |  slot[{off:#x}]={enc:#010x} decodes->{dec:#x} "
+                        f"tainted={'YES' if hit else 'no'}")
+        except Exception as e:
+            slot = f"  |  slot read failed: {e}"
+
+    state["log"].append(f"dispatch #{state['dispatches']:2d} tainted: "
+                        + (", ".join(tainted) if tainted else "(none)") + slot)
+
+    # Stop as soon as we have enough. Waiting for the process to exit means
+    # waiting for static glibc's printf and exit paths to run under taint, which
+    # is far slower than the part we care about and tells us nothing.
+    if state["dispatches"] >= MAX_DISPATCHES and not state["done"]:
+        state["done"] = True
+        for line in state["log"]:
+            print(" ", line)
+        print(f"--- collected {state['dispatches']} dispatches; ending ---")
+        panda.end_analysis()
+
+
+@panda.queue_blocking
+def driver():
+    panda.revert_sync("root")
+    panda.copy_to_guest("/work/tools/vmtest")
+    panda.run_serial_cmd(f"chmod +x /root/vmtest/{TARGET}", timeout=60)
+    print("--- running target under taint (hook ends the run) ---")
+    try:
+        # Long timeout: the hook is expected to end the analysis first. If this
+        # returns normally the target finished before MAX_DISPATCHES, which is
+        # itself a result worth seeing.
+        out = panda.run_serial_cmd(f"/root/vmtest/{TARGET}", timeout=900)
+        print(f"--- guest output ---\n{out}")
+    except Exception as e:
+        print(f"--- serial wait ended: {type(e).__name__} ---")
+    for line in state["log"]:
+        print(" ", line)
+    panda.end_analysis()
+
+
+panda.run()
