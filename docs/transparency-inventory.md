@@ -24,10 +24,10 @@ hypervisor. A single tell blocked the tier.
 |---|---|---|---|
 | 1 | `CPUID.01H:ECX.31` hypervisor-present, set unconditionally | `target/i386/cpu.c:7745` | **FIXED** — no longer forced; off by default, `+hypervisor` opts back in |
 | 2 | CPUID leaf `0x40000000` returns `TCGTCGTCGTCG` | `target/i386/cpu.c:8321` | **FIXED** — `expose_tcg` now defaults false, so the leaf reads as absent |
-| 3 | ACPI OEM IDs `BOCHS ` / `BXPC    ` | `include/hw/acpi/aml-build.h:7-8` | hardcoded; needs a patch or table override |
-| 4 | ATA/ATAPI model strings `QEMU HARDDISK`, `QEMU DVD-ROM` | `hw/ide/core.c:2649,2655`, `hw/ide/atapi.c:802` | settable per-drive via `model=`, or patch the defaults |
-| 5 | Disk/UEFI boot entries showing `QM00013`-style serials | observed in our own firmware serial log | set `serial=` per drive |
-| 6 | SMBIOS defaults identifying QEMU/SeaBIOS/EDK II | `hw/smbios/smbios.c` `smbios_set_defaults()` | `-smbios type=0/1/2/3` with harvested real values |
+| 3 | ACPI OEM IDs `BOCHS ` / `BXPC    ` | `include/hw/acpi/aml-build.h:7-8` | **FIXED** — default is now `ALASKA`/`A M I`; verified in-guest |
+| 4 | ATA/ATAPI model strings `QEMU HARDDISK`, `QEMU DVD-ROM` | `hw/ide/core.c:2649,2655`, `hw/ide/atapi.c:802` | **FIXED** — defaults are now `SATA SSD` / `DVD-ROM SH-216BB` |
+| 5 | Disk/UEFI boot entries showing `QM00013`-style serials | observed in our own firmware serial log | **FIXED** — serials now look like real drive serials |
+| 6 | SMBIOS defaults identifying QEMU/SeaBIOS/EDK II | `hw/smbios/smbios.c` `smbios_set_defaults()` | **PARTLY FIXED** — types 1/2/3/4/17 defaulted; type 0 still overridden by OVMF (`pan-31w.2`) |
 | 7 | MAC OUI `52:54:00` | `net/net.c:183` | moot today: the harness attaches no NIC |
 
 ## The subtler one: an impossible CPU
@@ -102,10 +102,23 @@ ok 13 hypervisor-present bit clear
 ok 14 hypervisor leaf 0x40000000 reads as absent
 ```
 
+## Platform identity, as verified in the guest
+
+Checked with WMI from inside Windows rather than assumed from the source:
+
+```
+sys=System manufacturer / System Product Name
+disk=SATA SSD   sn=S3Z9NB0K000013
+acpi_oem=ALASKA - 1 ...
+bios=Ubuntu distribution of EDK II v2025.11-3ubuntu7      <- still a tell
+```
+
 ## Still open
 
-- **3, 6** — ACPI OEM IDs (`BOCHS `/`BXPC`) and SMBIOS defaults (`pan-7c7`).
-- **4, 5** — ATA/ATAPI model strings and disk serials (`pan-7c7`).
+- **6 (partly)** — SMBIOS type 0 BIOS vendor still names EDK II and the distro
+  that built it. QEMU is not the source: it emits a Type 0 with generic AMI
+  values, but OVMF installs its own from `PcdFirmwareVendor` and that is what
+  Windows reports. Needs a firmware rebuild (`pan-31w.2`).
 - **7** — MAC OUI: moot, the harness attaches no NIC.
 - Timing: `rdtsc`/`cpuid` cost under icount (`pan-7r1`).
 - `misalignsse` is advertised and TCG never enforces SSE alignment, so the

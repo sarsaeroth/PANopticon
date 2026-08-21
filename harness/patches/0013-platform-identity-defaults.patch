@@ -1,0 +1,131 @@
+diff --git a/hw/i386/fw_cfg.c b/hw/i386/fw_cfg.c
+index 5c0bcd5..47fbc63 100644
+--- a/hw/i386/fw_cfg.c
++++ b/hw/i386/fw_cfg.c
+@@ -75,7 +75,19 @@ void fw_cfg_build_smbios(PCMachineState *pcms, FWCfgState *fw_cfg,
+ 
+     if (pcmc->smbios_defaults) {
+         /* These values are guest ABI, do not change */
+-        smbios_set_defaults("QEMU", mc->desc, mc->name);
++        /*
++         * PANopticon: "QEMU" plus the machine description lands verbatim in
++         * SMBIOS type 1, where Windows surfaces it through WMI
++         * (Win32_ComputerSystem.Manufacturer/Model) and every sandbox-detection
++         * checklist reads it.
++         *
++         * "System manufacturer"/"System Product Name" are the literal strings
++         * unbranded AMI/ASUS builds ship with, so they are real, extremely
++         * common, and impersonate no specific vendor. Override per-run with
++         * -smbios type=1,... when a particular machine identity is wanted.
++         */
++        smbios_set_defaults("System manufacturer", "System Product Name",
++                            "System Version");
+     }
+ 
+     /* tell smbios about cpuid version and features */
+diff --git a/hw/i386/x86.c b/hw/i386/x86.c
+index f80533d..9988bd3 100644
+--- a/hw/i386/x86.c
++++ b/hw/i386/x86.c
+@@ -366,8 +366,18 @@ static void x86_machine_initfn(Object *obj)
+     x86ms->pit = ON_OFF_AUTO_AUTO;
+     x86ms->pic = ON_OFF_AUTO_AUTO;
+     x86ms->pci_irq_mask = ACPI_BUILD_PCI_IRQS;
+-    x86ms->oem_id = g_strndup(ACPI_BUILD_APPNAME6, 6);
+-    x86ms->oem_table_id = g_strndup(ACPI_BUILD_APPNAME8, 8);
++    /*
++     * PANopticon: default the ACPI OEM pair to the generic AMI values rather
++     * than "BOCHS "/"BXPC    ", which name the emulator outright and are a
++     * one-line detection for anything that reads an ACPI table header.
++     *
++     * "ALASKA"/"A M I " is what a large share of real AMI-firmware boards
++     * report, so it is both plausible and generic -- it impersonates no
++     * particular product. Still overridable per-run via the existing
++     * x-oem-id / x-oem-table-id machine properties.
++     */
++    x86ms->oem_id = g_strndup("ALASKA", 6);
++    x86ms->oem_table_id = g_strndup("A M I   ", 8);
+     x86ms->bus_lock_ratelimit = 0;
+     x86ms->above_4g_mem_start = 4 * GiB;
+ }
+diff --git a/hw/ide/atapi.c b/hw/ide/atapi.c
+index a42b748..5bf32ff 100644
+--- a/hw/ide/atapi.c
++++ b/hw/ide/atapi.c
+@@ -799,7 +799,7 @@ static void cmd_inquiry(IDEState *s, uint8_t *buf)
+         buf[6] = 0;    /* reserved */
+         buf[7] = 0;    /* reserved */
+         padstr8(buf + 8, 8, "QEMU");
+-        padstr8(buf + 16, 16, "QEMU DVD-ROM");
++        padstr8(buf + 16, 16, "DVD-ROM SH-216BB");
+         padstr8(buf + 32, 4, s->version);
+         idx = 36;
+     }
+diff --git a/hw/ide/core.c b/hw/ide/core.c
+index 8c380ab..d7d9ab0 100644
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -2638,21 +2638,34 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
+     if (dev->serial) {
+         pstrcpy(s->drive_serial_str, sizeof(s->drive_serial_str), dev->serial);
+     } else {
++        /*
++         * PANopticon: "QM00001" is as much a fingerprint as the model string.
++         * Emit something shaped like a real drive serial instead. Still
++         * deterministic, which record/replay needs. Override with serial=.
++         */
+         snprintf(s->drive_serial_str, sizeof(s->drive_serial_str),
+-                 "QM%05d", s->drive_serial);
++                 "S3Z9NB0K%06d", s->drive_serial);
+     }
+     if (dev->model) {
+         pstrcpy(s->drive_model_str, sizeof(s->drive_model_str), dev->model);
+     } else {
+         switch (kind) {
+         case IDE_CD:
+-            strcpy(s->drive_model_str, "QEMU DVD-ROM");
++            /* PANopticon: see the HARDDISK case below. */
++            strcpy(s->drive_model_str, "DVD-ROM SH-216BB");
+             break;
+         case IDE_CFATA:
+             strcpy(s->drive_model_str, "QEMU MICRODRIVE");
+             break;
+         default:
+-            strcpy(s->drive_model_str, "QEMU HARDDISK");
++            /*
++             * PANopticon: the model string reaches Windows' Device Manager and
++             * WMI verbatim, so "QEMU HARDDISK" identifies the emulator to any
++             * driver that looks. "SATA SSD" is what a great many unbranded real
++             * SSDs report -- plausible, and not a specific product. Override
++             * per-drive with model= when impersonating a particular machine.
++             */
++            strcpy(s->drive_model_str, "SATA SSD");
+             break;
+         }
+     }
+diff --git a/hw/smbios/smbios.c b/hw/smbios/smbios.c
+index 7558b2a..b674087 100644
+--- a/hw/smbios/smbios.c
++++ b/hw/smbios/smbios.c
+@@ -1027,6 +1027,21 @@ void smbios_set_defaults(const char *manufacturer, const char *product,
+ {
+     smbios_have_defaults = true;
+ 
++    /*
++     * PANopticon: give SMBIOS type 0 a default too.
++     *
++     * Without one, OVMF fills the table from its own build identity and
++     * Windows reports Win32_BIOS.Manufacturer as "Ubuntu distribution of
++     * EDK II" -- which names both the firmware and the distro that built it.
++     * Fixing types 1/2/3 while leaving type 0 alone just moves the tell.
++     *
++     * Generic AMI values, matching the ACPI OEM pair defaulted in
++     * hw/i386/x86.c. Override per-run with -smbios type=0,vendor=...
++     */
++    SMBIOS_SET_DEFAULT(smbios_type0.vendor, "American Megatrends Inc.");
++    SMBIOS_SET_DEFAULT(smbios_type0.version, "5.17");
++    SMBIOS_SET_DEFAULT(smbios_type0.date, "04/12/2024");
++
+     SMBIOS_SET_DEFAULT(smbios_type1.manufacturer, manufacturer);
+     SMBIOS_SET_DEFAULT(smbios_type1.product, product);
+     SMBIOS_SET_DEFAULT(smbios_type1.version, version);
