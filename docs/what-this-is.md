@@ -77,6 +77,48 @@ agent. Upstream QEMU announces itself by default: hypervisor bit forced on,
 CPUID four times cheaper than hardware. We inverted every one and put a
 regression test on it (`tools/svmtest`).
 
+## Goals beyond the immediate target
+
+Vanguard is the first subject, not the point. Three auxiliary goals shape what
+gets built and how generally:
+
+**Target-agnostic kernel driver analysis.** Anti-cheat, anti-malware/EDR, and
+bootkit malware are the same problem wearing different hats: privileged code
+that resists observation. Nothing should be Vanguard-shaped if a general form
+costs the same.
+
+Bootkits are worth naming specially, because the T1 work is not merely a
+compatibility requirement for them — it is the analysis surface. Recordable
+measured boot, a parsed TCG event log and replayable PCRs are exactly what you
+need to see what a bootkit measures, when, and what it lies about. We built that
+for Windows' benefit and it turns out to be an instrument.
+
+**Supporting the PANDA user community.** Work that exceeds our own use case gets
+offered upstream rather than kept local. This is also why the substrate choice
+matters beyond us: patches land where other people can use them.
+
+**Network interception and telemetry analysis.** A fakenet-style MITM layer, so
+a driver that phones home can be watched doing it, and so targets that refuse to
+run without a server get one.
+
+This composes with record/replay rather than fighting it. Network input is
+already a journalled nondeterministic input class — `replay/replay-net.c` exists
+in both trees — which is the same category the TPM belongs to and the same
+problem `0001` solved. Captured traffic becomes part of the recording, so a
+replay reproduces the guest's view of the network without fakenet running at all.
+
+It also changes the isolation calculus, and not in the comfortable direction.
+"No NIC" is currently a structural guarantee: the guest cannot phone home
+because there is nothing to phone home through. Fakenet replaces that guarantee
+with a *policy* — traffic is intercepted rather than impossible. That is a
+weaker property and it has to be designed deliberately, not arrived at. The
+concrete consequence: no real machine identity should ever exist inside the
+analysis environment. `machine.cfg`'s `machine_id` is generated per install, and
+the one on the analyst's host must not be copied in — not because it is opaque,
+it is 16 base64 bytes, but so that nothing in the VM is identity-linked to a
+real machine if a rule is ever misconfigured. Under an anti-cheat the
+consequence of that mistake lands on the real account.
+
 ## The two requirements that justify all of it
 
 Everything above is worth doing **only** if both of these hold:
