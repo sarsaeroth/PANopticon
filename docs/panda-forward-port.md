@@ -91,6 +91,60 @@ ever again. That discards taint2's 13.7k lines of tested propagation rules, so
 it is a fallback and not a preference, but it should be named now rather than
 discovered at the point of pain.
 
+## Status
+
+**Scaffolding is up, and T1+T2 run on it.** `vendor/qemu` branch
+`panopticon/panda`, on top of `panopticon/t1-t2` (the fifteen patches committed
+rather than left as a working tree, which is what they were).
+
+| | state |
+|---|---|
+| plugin registry, callback lists, dispatch | done, 42 `panda_*` symbols linked |
+| core hooks (block exec, invalidate_opt, cpu exec enter/exit) | done |
+| `-panda` option, deferred load after machine init, unload at cleanup | done |
+| **T2 regression** | `tools/svmtest` → `RESULT PASS`, both with and without instrumentation live |
+| **T1 TPM journalling** | verified in the recording (see below) |
+| TCG→LLVM lifter (`pan-ty7.7`) | not started |
+
+Proven end to end with `panda/plugins/blockcount` over a SeaBIOS boot:
+
+```
+blocks=23942384 ctx_blocks=23942384 cpu_exec_enters=6886 context_ok=yes
+```
+
+Both dispatch arities fire, counts agree exactly, and the registered context
+pointer round-trips. Re-run during the SVM test, `RESULT PASS` still holds with
+22,592 blocks instrumented — the scaffolding does not perturb T2 semantics.
+
+T1 was verified by reading the recording rather than by a replay round trip.
+`replay_tpm_read_save` writes an event byte, a big-endian dword length, the
+response bytes and a trailing `selftest_done` byte; the journal from an OVMF
+boot contains exactly that:
+
+```
+off=0x1d0f1 event=0x1c len=10 resp=80010000000a00000000 selftest_done=0
+```
+
+`80 01 00 00 00 0a 00 00 00 00` is a TPM2_Startup success response, and `0x1c`
+is `EVENT_TPM_READ`: `EVENT_ASYNC`=3 with `REPLAY_ASYNC_COUNT`=7 puts
+`EVENT_SHUTDOWN` at 10, `EVENT_SHUTDOWN_LAST` at 21 with
+`SHUTDOWN_CAUSE__MAX`=11, `EVENT_CHAR_WRITE` at 22, and `EVENT_TPM_READ` at 28.
+
+### What is not verified, and why
+
+A full record→replay round trip. QEMU writes the replay version header *last*,
+seeking back to offset 0 in `replay_finish()`, so a journal is only valid after
+a clean shutdown. Every workload to hand either never terminates (OVMF with no
+boot device) or cannot run under the T1 harness (`svmtest` is multiboot, the
+harness is UEFI pflash). Forced termination leaves the header zeroed and replay
+rejects the log with "invalid input log file version".
+
+QMP is also unresponsive during record mode, which is the obvious way to end a
+recording cleanly. **This is pre-existing, not a scaffolding regression**: it
+reproduces identically on `harness/panopticon-vmm`, the pre-scaffolding binary,
+and QMP answers normally on the scaffolded binary when record mode is off.
+Tracked separately.
+
 ## Order
 
 1. **Stand up the lifter alone.** `generate_llvm` only, no taint, no execution
