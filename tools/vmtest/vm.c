@@ -60,16 +60,12 @@ static uint32_t imm32(const uint8_t *p)
 /*
  * VM_HARD: the vPC is never held in a register in the clear.
  *
- * The easy variants keep vpc in a register that a purely structural rule finds
+ * The easy variants keep it in a register that a purely structural rule finds
  * immediately -- "the register indexing the load that feeds the dispatch,
  * bounds-checked against the length". Real virtualising protectors do not leave
- * it that exposed: the counter lives in memory, obfuscated, and is decoded on
- * each fetch and re-encoded after. Structure then shows a memory slot being
- * mangled, not an induction variable.
- *
- * This exists so the Phase 0 comparison is fair. If dataflow adds nothing over
- * structural heuristics, that should be demonstrated against a target that
- * defeats the structural heuristic, not one that does not.
+ * it that exposed: the counter lives in memory, obfuscated, decoded on each
+ * fetch and re-encoded after. Structure then shows a memory slot being mangled,
+ * not an induction variable.
  */
 #define VPC_KEY 0x5bf03a91u
 static inline size_t vpc_get(volatile uint32_t *slot)
@@ -80,29 +76,46 @@ static inline void vpc_put(volatile uint32_t *slot, size_t v)
 {
     *slot = ((uint32_t)v + 0x1234u) ^ VPC_KEY;
 }
-#define VPC       vpc_get(&vpc_slot)
-#define VPC_SET(v) vpc_put(&vpc_slot, (v))
+#define VPC_STATE  volatile uint32_t vpc_state
+#define VPC_INIT() vpc_put(&vpc_state, 0)
+#define VPC_GET()  vpc_get(&vpc_state)
+#define VPC_SET(v) vpc_put(&vpc_state, (v))
 #else
-#define VPC       vpc
-#define VPC_SET(v) (vpc = (v))
+#define VPC_STATE  size_t vpc_state
+#define VPC_INIT() (vpc_state = 0)
+#define VPC_GET()  (vpc_state)
+#define VPC_SET(v) (vpc_state = (v))
 #endif
 
+/*
+ * The interpreter. The virtual program counter is what a devirtualiser has to
+ * identify: an ordinary value with no distinguishing name at the machine level,
+ * marked out only by its dataflow relationship to prog[].
+ *
+ * `pc` below is the decoded counter for the current step. It is deliberately
+ * NOT named vpc: an earlier revision called it that while VPC_GET() expanded to
+ * the enclosing `vpc`, producing `size_t vpc = vpc;` -- self-initialisation,
+ * undefined behaviour. It happened to produce the right answer until -static
+ * changed code generation, and was caught only because all targets are required
+ * to agree on 0x59d4c3ff.
+ */
 uint32_t run(const uint8_t *prog, size_t len)
 {
     uint32_t vreg[VREGS];
     uint32_t acc = 0;
-#if defined(VM_HARD)
-    volatile uint32_t vpc_slot;
-    vpc_put(&vpc_slot, 0);
-#else
-    size_t vpc = 0;
-#endif
+    VPC_STATE;
 
+    VPC_INIT();
     memset(vreg, 0, sizeof(vreg));
 
-    while (VPC < len) {
-        size_t vpc = VPC;          /* decoded copy, live only within the step */
-        uint8_t op = prog[vpc];
+    for (;;) {
+        size_t pc = VPC_GET();
+        uint8_t op;
+
+        if (pc >= len) {
+            return acc;
+        }
+        op = prog[pc];
 
 #if defined(VM_DISPATCH_INDIRECT)
         /* Computed-goto dispatch: no switch table for a decompiler to read. */
@@ -111,46 +124,45 @@ uint32_t run(const uint8_t *prog, size_t len)
             &&h_xor,  &&h_jnz, &&h_dec, &&h_out, &&h_nop,
         };
         if (op >= sizeof(tbl) / sizeof(tbl[0])) {
-            break;
+            return acc;
         }
         goto *tbl[op];
 
     h_halt: return acc;
-    h_ldi:  vreg[prog[vpc + 1]] = imm32(&prog[vpc + 2]); vpc += 6; continue;
-    h_mov:  vreg[prog[vpc + 1]] = vreg[prog[vpc + 2]];   vpc += 3; continue;
-    h_add:  vreg[prog[vpc + 1]] = vreg[prog[vpc + 2]] + vreg[prog[vpc + 3]];
-            vpc += 4; continue;
-    h_mul:  vreg[prog[vpc + 1]] = vreg[prog[vpc + 2]] * vreg[prog[vpc + 3]];
-            vpc += 4; continue;
-    h_xor:  vreg[prog[vpc + 1]] = vreg[prog[vpc + 2]] ^ vreg[prog[vpc + 3]];
-            vpc += 4; continue;
-    h_jnz:  if (vreg[prog[vpc + 1]] != 0) { vpc = imm32(&prog[vpc + 2]); }
-            else { vpc += 6; } continue;
-    h_dec:  vreg[prog[vpc + 1]] -= 1; vpc += 2; continue;
-    h_out:  acc = acc * 31u + vreg[prog[vpc + 1]]; vpc += 2; continue;
-    h_nop:  vpc += 1; continue;
+    h_ldi:  vreg[prog[pc + 1]] = imm32(&prog[pc + 2]); VPC_SET(pc + 6); continue;
+    h_mov:  vreg[prog[pc + 1]] = vreg[prog[pc + 2]];   VPC_SET(pc + 3); continue;
+    h_add:  vreg[prog[pc + 1]] = vreg[prog[pc + 2]] + vreg[prog[pc + 3]];
+            VPC_SET(pc + 4); continue;
+    h_mul:  vreg[prog[pc + 1]] = vreg[prog[pc + 2]] * vreg[prog[pc + 3]];
+            VPC_SET(pc + 4); continue;
+    h_xor:  vreg[prog[pc + 1]] = vreg[prog[pc + 2]] ^ vreg[prog[pc + 3]];
+            VPC_SET(pc + 4); continue;
+    h_jnz:  if (vreg[prog[pc + 1]] != 0) { VPC_SET(imm32(&prog[pc + 2])); }
+            else { VPC_SET(pc + 6); } continue;
+    h_dec:  vreg[prog[pc + 1]] -= 1; VPC_SET(pc + 2); continue;
+    h_out:  acc = acc * 31u + vreg[prog[pc + 1]]; VPC_SET(pc + 2); continue;
+    h_nop:  VPC_SET(pc + 1); continue;
 #else
         /* Switch dispatch: the common case, and the easier one to recover. */
         switch (op) {
         case OP_HALT: return acc;
-        case OP_LDI:  vreg[prog[vpc + 1]] = imm32(&prog[vpc + 2]); VPC_SET(vpc + 6); break;
-        case OP_MOV:  vreg[prog[vpc + 1]] = vreg[prog[vpc + 2]];   VPC_SET(vpc + 3); break;
-        case OP_ADD:  vreg[prog[vpc + 1]] = vreg[prog[vpc + 2]] + vreg[prog[vpc + 3]];
-                      VPC_SET(vpc + 4); break;
-        case OP_MUL:  vreg[prog[vpc + 1]] = vreg[prog[vpc + 2]] * vreg[prog[vpc + 3]];
-                      VPC_SET(vpc + 4); break;
-        case OP_XOR:  vreg[prog[vpc + 1]] = vreg[prog[vpc + 2]] ^ vreg[prog[vpc + 3]];
-                      VPC_SET(vpc + 4); break;
-        case OP_JNZ:  if (vreg[prog[vpc + 1]] != 0) { VPC_SET(imm32(&prog[vpc + 2])); }
-                      else { VPC_SET(vpc + 6); } break;
-        case OP_DEC:  vreg[prog[vpc + 1]] -= 1; VPC_SET(vpc + 2); break;
-        case OP_OUT:  acc = acc * 31u + vreg[prog[vpc + 1]]; VPC_SET(vpc + 2); break;
-        case OP_NOP:  VPC_SET(vpc + 1); break;
+        case OP_LDI:  vreg[prog[pc + 1]] = imm32(&prog[pc + 2]); VPC_SET(pc + 6); break;
+        case OP_MOV:  vreg[prog[pc + 1]] = vreg[prog[pc + 2]];   VPC_SET(pc + 3); break;
+        case OP_ADD:  vreg[prog[pc + 1]] = vreg[prog[pc + 2]] + vreg[prog[pc + 3]];
+                      VPC_SET(pc + 4); break;
+        case OP_MUL:  vreg[prog[pc + 1]] = vreg[prog[pc + 2]] * vreg[prog[pc + 3]];
+                      VPC_SET(pc + 4); break;
+        case OP_XOR:  vreg[prog[pc + 1]] = vreg[prog[pc + 2]] ^ vreg[prog[pc + 3]];
+                      VPC_SET(pc + 4); break;
+        case OP_JNZ:  if (vreg[prog[pc + 1]] != 0) { VPC_SET(imm32(&prog[pc + 2])); }
+                      else { VPC_SET(pc + 6); } break;
+        case OP_DEC:  vreg[prog[pc + 1]] -= 1; VPC_SET(pc + 2); break;
+        case OP_OUT:  acc = acc * 31u + vreg[prog[pc + 1]]; VPC_SET(pc + 2); break;
+        case OP_NOP:  VPC_SET(pc + 1); break;
         default: return acc;
         }
 #endif
     }
-    return acc;
 }
 
 /*
