@@ -117,8 +117,24 @@ static void ok(const char *what)
     putc('\n');
 }
 
+/* Set while running a characterisation: its outcome is recorded, not judged. */
+static int noting = 0;
+
+static void note(const char *what)
+{
+    puts("note ");
+    putc('0' + (++step));
+    putc(' ');
+    puts(what);
+    putc('\n');
+}
+
 static void fail(const char *what)
 {
+    if (noting) {
+        note(what);
+        return;
+    }
     puts("FAIL ");
     putc('0' + (++step));
     putc(' ');
@@ -204,24 +220,240 @@ static u64 host_cr0(void) { u64 v; __asm__ volatile("mov %%cr0, %0" : "=r"(v)); 
 static u64 host_cr3(void) { u64 v; __asm__ volatile("mov %%cr3, %0" : "=r"(v)); return v; }
 static u64 host_cr4(void) { u64 v; __asm__ volatile("mov %%cr4, %0" : "=r"(v)); return v; }
 
+static void vmcb_clear(void)
+{
+    int i;
+    for (i = 0; i < PAGE; i++) {
+        vmcb[i] = 0;
+    }
+    vmcb_w32(C_INTERCEPT_MISC2, (1u << 0) | (1u << 1));  /* VMRUN | VMMCALL */
+    vmcb_w32(C_ASID, 1);
+    vmcb_w32(C_TLB_CTL, 1);
+    vmcb_w64(C_NP_ENABLE, 1);
+    vmcb_w64(C_N_CR3, (u64)(unsigned long)n_pml4);
+}
+
+static u64 do_vmrun(void)
+{
+    u64 vmcb_pa = (u64)(unsigned long)vmcb;
+    __asm__ volatile(
+        "mov %0, %%rax\n\t"
+        "vmload %%rax\n\t"
+        "vmrun  %%rax\n\t"
+        "vmsave %%rax\n\t"
+        :: "r"(vmcb_pa) : "rax", "memory");
+    return vmcb_r64(C_EXITCODE);
+}
+
+static void report_exit(u64 code)
+{
+    puts("   exit "); puthex(code);
+    puts(" info1="); puthex(vmcb_r64(C_EXITINFO1));
+    puts(" info2="); puthex(vmcb_r64(C_EXITINFO2));
+    puts("\n");
+}
+
+/* ---- test 1: long-mode guest ---------------------------------------- */
+
+static int test_longmode(void)
+{
+    u64 code;
+
+    puts("\n[test 1] long-mode guest under NPT\n");
+    vmcb_clear();
+
+    set_seg(S_CS, 0x08, 0x029B, 0xFFFFFFFF, 0);
+    set_seg(S_DS, 0x10, 0x0293, 0xFFFFFFFF, 0);
+    set_seg(S_ES, 0x10, 0x0293, 0xFFFFFFFF, 0);
+    set_seg(S_SS, 0x10, 0x0293, 0xFFFFFFFF, 0);
+    set_seg(S_GDTR, 0, 0, 0xFFFF, 0);
+    set_seg(S_IDTR, 0, 0, 0xFFFF, 0);
+
+    vmcb_w64(S_EFER, rdmsr(MSR_EFER));
+    vmcb_w64(S_CR0, host_cr0());
+    vmcb_w64(S_CR3, host_cr3());
+    vmcb_w64(S_CR4, host_cr4());
+    vmcb_w64(S_RFLAGS, 0x2);
+    vmcb_w64(S_RIP, (u64)(unsigned long)guest_entry);
+    vmcb_w64(S_RSP, (u64)(unsigned long)(guest_stack + PAGE - 16));
+
+    guest_scratch = 0;
+    code = do_vmrun();
+    report_exit(code);
+
+    if (code != SVM_EXIT_VMMCALL) {
+        fail("long-mode guest did not reach VMMCALL");
+        return 0;
+    }
+    if (guest_scratch != 0x5AFE5AFE5AFE5AFEULL) {
+        fail("long-mode guest write not visible");
+        return 0;
+    }
+    ok("long-mode guest ran, VMMCALL, NPT write visible");
+    return 1;
+}
+
+/* ---- test 2/3: real-mode guest -------------------------------------- */
+
+/*
+ * This is the case Hyper-V's VP startup trampoline exercises and the one it
+ * dies on: a guest with CR0.PE=0 and paging off, running under NPT, entered at
+ * a low physical address. SVM supports it natively -- there is no unrestricted-
+ * guest bit to negotiate as on Intel.
+ *
+ * The stub at 0x8000 is 16-bit code:
+ *      B8 34 12      mov ax, 0x1234
+ *      A3 00 90      mov [0x9000], ax
+ *      0F 01 D9      vmmcall
+ *      F4            hlt
+ */
+#define RM_CODE 0x8000
+#define RM_DATA 0x9000
+
+static void rm_install(void)
+{
+    volatile u8 *p = (volatile u8 *)RM_CODE;
+    static const u8 stub[] = {
+        0xB8, 0x34, 0x12,
+        0xA3, 0x00, 0x90,
+        0x0F, 0x01, 0xD9,
+        0xF4
+    };
+    unsigned i;
+    for (i = 0; i < sizeof(stub); i++) {
+        p[i] = stub[i];
+    }
+    *(volatile u16 *)RM_DATA = 0;
+}
+
+static int test_realmode(u64 guest_efer, const char *label)
+{
+    u64 code;
+
+    puts("\n[test] real-mode guest under NPT, guest EFER=");
+    puthex(guest_efer);
+    puts(" ("); puts(label); puts(")\n");
+
+    rm_install();
+    vmcb_clear();
+
+    /* Real mode: base 0, 64KiB limit, 16-bit. */
+    set_seg(S_CS, 0x0000, 0x009B, 0xFFFF, 0);
+    set_seg(S_DS, 0x0000, 0x0093, 0xFFFF, 0);
+    set_seg(S_ES, 0x0000, 0x0093, 0xFFFF, 0);
+    set_seg(S_SS, 0x0000, 0x0093, 0xFFFF, 0);
+    set_seg(S_GDTR, 0, 0, 0xFFFF, 0);
+    set_seg(S_IDTR, 0, 0, 0xFFFF, 0);
+
+    vmcb_w64(S_EFER, guest_efer);
+    vmcb_w64(S_CR0, 0x60000010ULL);    /* reset value: PE=0, PG=0 */
+    vmcb_w64(S_CR3, 0);
+    vmcb_w64(S_CR4, 0);
+    vmcb_w64(S_RFLAGS, 0x2);
+    vmcb_w64(S_RIP, RM_CODE);
+    vmcb_w64(S_RSP, 0x7000);
+
+    code = do_vmrun();
+    report_exit(code);
+
+    if (code == SVM_EXIT_ERR) {
+        fail("VMRUN rejected: invalid guest state");
+        return 0;
+    }
+    if (code == SVM_EXIT_NPF) {
+        fail("nested page fault (this is the Hyper-V signature)");
+        return 0;
+    }
+    if (code != SVM_EXIT_VMMCALL) {
+        fail("real-mode guest did not reach VMMCALL");
+        return 0;
+    }
+    if (*(volatile u16 *)RM_DATA != 0x1234) {
+        fail("real-mode guest write not visible");
+        return 0;
+    }
+    ok("real-mode guest ran, VMMCALL, NPT write visible");
+    return 1;
+}
+
+/* ---- test 4: NPT entry permissions ---------------------------------- */
+
+/*
+ * QEMU walks the stage-2 (nested) page tables with a *user* mmu_idx, so an NPT
+ * entry with U/S clear faults. Hyper-V's first nested fault is
+ * info1=0x...15 -- present, user, instruction-fetch -- which is precisely the
+ * shape a supervisor-only NPT entry would produce. If TCG demands U/S=1 in
+ * nested entries and hardware does not, that is a bug of exactly the right
+ * signature. Rebuild the NPT without U/S and see.
+ */
+static int test_npt_nous(void)
+{
+    u64 code, info1;
+    int i, faulted;
+
+    puts("\n[test 4] NPT entries with U/S clear\n");
+
+    for (i = 0; i < 512; i++) {
+        n_pd[i] = ((u64)i << 21) | 0x83;      /* P|RW|PS, no US */
+    }
+
+    vmcb_clear();
+    set_seg(S_CS, 0x08, 0x029B, 0xFFFFFFFF, 0);
+    set_seg(S_DS, 0x10, 0x0293, 0xFFFFFFFF, 0);
+    set_seg(S_ES, 0x10, 0x0293, 0xFFFFFFFF, 0);
+    set_seg(S_SS, 0x10, 0x0293, 0xFFFFFFFF, 0);
+    set_seg(S_GDTR, 0, 0, 0xFFFF, 0);
+    set_seg(S_IDTR, 0, 0, 0xFFFF, 0);
+    vmcb_w64(S_EFER, rdmsr(MSR_EFER));
+    vmcb_w64(S_CR0, host_cr0());
+    vmcb_w64(S_CR3, host_cr3());
+    vmcb_w64(S_CR4, host_cr4());
+    vmcb_w64(S_RFLAGS, 0x2);
+    vmcb_w64(S_RIP, (u64)(unsigned long)guest_entry);
+    vmcb_w64(S_RSP, (u64)(unsigned long)(guest_stack + PAGE - 16));
+
+    guest_scratch = 0;
+    code = do_vmrun();
+    info1 = vmcb_r64(C_EXITINFO1);
+    report_exit(code);
+
+    faulted = (code == SVM_EXIT_NPF);
+    if (faulted) {
+        puts("   -> NPF with U/S clear. info1 present=");
+        putc('0' + (int)(info1 & 1));
+        puts(" user=");
+        putc('0' + (int)((info1 >> 2) & 1));
+        puts(" ifetch=");
+        putc('0' + (int)((info1 >> 4) & 1));
+        puts("\n");
+        puts("   -> matches the Hyper-V first-fault shape (info1=0x...15)\n");
+    } else {
+        puts("   -> no fault; TCG does not require U/S in nested entries\n");
+    }
+
+    /* restore a sane NPT for anything after this */
+    for (i = 0; i < 512; i++) {
+        n_pd[i] = ((u64)i << 21) | 0x87;
+    }
+    return faulted;
+}
+
 void kmain(void)
 {
     u32 a, b, c, d;
     u64 efer, vmcr;
-    int i;
+    int i, pass = 1;
 
     serial_init();
     puts("\nsvmtest: minimal AMD-V hypervisor\n");
 
-    /* 1. Is SVM advertised at all? */
     cpuid(0x80000001, &a, &b, &c, &d);
     if (!(c & (1u << 2))) {
         fail("CPUID 80000001 ECX.SVM not set");
-        return;
+        goto done;
     }
     ok("SVM advertised");
 
-    /* 2. What does the SVM feature leaf say? */
     cpuid(0x8000000A, &a, &b, &c, &d);
     puts("   svm rev="); puthex(a);
     puts(" nasid="); puthex(b);
@@ -229,31 +461,28 @@ void kmain(void)
     puts("\n");
     if (!(d & 1)) {
         fail("nested paging (NP) not advertised");
-        return;
+        goto done;
     }
     ok("nested paging advertised");
 
-    /* 3. SVM must not be locked out. */
     vmcr = rdmsr(MSR_VM_CR);
-    if (vmcr & (1ULL << 4)) {         /* SVMDIS */
+    if (vmcr & (1ULL << 4)) {
         fail("VM_CR.SVMDIS set");
-        return;
+        goto done;
     }
     ok("VM_CR allows SVM");
 
-    /* 4. Enable it. */
     efer = rdmsr(MSR_EFER);
     wrmsr(MSR_EFER, efer | EFER_SVME);
     if (!(rdmsr(MSR_EFER) & EFER_SVME)) {
         fail("EFER.SVME did not stick");
-        return;
+        goto done;
     }
     ok("EFER.SVME set");
 
     wrmsr(MSR_VM_HSAVE_PA, (u64)(unsigned long)hsave);
     ok("host save area registered");
 
-    /* 5. Nested page tables: identity, 1 GiB, 2 MiB pages, all U+RW+P. */
     n_pml4[0] = ((u64)(unsigned long)n_pdpt) | 0x7;
     n_pdpt[0] = ((u64)(unsigned long)n_pd) | 0x7;
     for (i = 0; i < 512; i++) {
@@ -261,76 +490,36 @@ void kmain(void)
     }
     ok("nested page tables built");
 
-    /* 6. VMCB. */
-    for (i = 0; i < PAGE; i++) {
-        vmcb[i] = 0;
-    }
-    vmcb_w32(C_INTERCEPT_MISC2, (1u << 0) | (1u << 1));  /* VMRUN | VMMCALL */
-    vmcb_w32(C_ASID, 1);
-    vmcb_w32(C_TLB_CTL, 1);                              /* flush all */
-    vmcb_w64(C_NP_ENABLE, 1);
-    vmcb_w64(C_N_CR3, (u64)(unsigned long)n_pml4);
+    pass &= test_longmode();
 
-    /* Guest runs in the host's own long-mode environment. */
-    set_seg(S_CS, 0x08, 0x029B, 0xFFFFFFFF, 0);   /* P|S|code|read|A, L=1 */
-    set_seg(S_DS, 0x10, 0x0293, 0xFFFFFFFF, 0);
-    set_seg(S_ES, 0x10, 0x0293, 0xFFFFFFFF, 0);
-    set_seg(S_SS, 0x10, 0x0293, 0xFFFFFFFF, 0);
-    set_seg(S_GDTR, 0, 0, 0xFFFF, 0);
-    set_seg(S_IDTR, 0, 0, 0xFFFF, 0);
+    /*
+     * Two spellings of the same real-mode guest. A guest has no reason to set
+     * EFER.SVME -- the bit means nothing to it -- so EFER=0 is what a real
+     * hypervisor writes, and what Hyper-V writes. If only the SVME spelling is
+     * accepted, that is an emulator artefact, not hardware behaviour.
+     */
+    pass &= test_realmode(EFER_SVME, "with SVME, as KVM forces it");
 
-    vmcb_w64(S_EFER, rdmsr(MSR_EFER));            /* LME|LMA|SVME|NXE */
-    vmcb_w64(S_CR0, host_cr0());
-    vmcb_w64(S_CR3, host_cr3());
-    vmcb_w64(S_CR4, host_cr4());
-    vmcb_w64(S_RFLAGS, 0x2);
-    vmcb_w64(S_RIP, (u64)(unsigned long)guest_entry);
-    vmcb_w64(S_RSP, (u64)(unsigned long)(guest_stack + PAGE - 16));
-    vmcb_w64(S_RAX, 0);
-    ok("VMCB built");
+    /*
+     * The two below characterise TCG's behaviour rather than gate on it; both
+     * are believed to match hardware, and are here so a future change that
+     * alters either is noticed immediately.
+     *
+     * EFER=0: rejected. A guest never sets SVME itself, so a hypervisor has to
+     * put it there -- KVM does exactly this in svm_set_efer(), which is why
+     * do_vmexit() now saves efer|SVME (see 0009).
+     *
+     * NPT without U/S: faults. KVM sets PT_USER_MASK on every NPT SPTE for the
+     * same reason, so requiring it is correct, not an emulator artefact.
+     */
+    noting = 1;
+    test_realmode(0, "EFER=0, as a real guest has it");
+    test_npt_nous();
+    noting = 0;
 
-    /* 7. Run it. */
-    puts("   vmrun...\n");
-    {
-        u64 vmcb_pa = (u64)(unsigned long)vmcb;
-        __asm__ volatile(
-            "mov %0, %%rax\n\t"
-            "vmload %%rax\n\t"
-            "vmrun  %%rax\n\t"
-            "vmsave %%rax\n\t"
-            :: "r"(vmcb_pa) : "rax", "memory");
-    }
-
-    {
-        u64 code = vmcb_r64(C_EXITCODE);
-        puts("exit "); puthex(code);
-        puts(" info1="); puthex(vmcb_r64(C_EXITINFO1));
-        puts(" info2="); puthex(vmcb_r64(C_EXITINFO2));
-        puts("\n");
-
-        if (code == SVM_EXIT_VMMCALL) {
-            ok("guest ran and issued VMMCALL");
-            puts("   guest_scratch="); puthex(guest_scratch); puts("\n");
-            if (guest_scratch == 0x5AFE5AFE5AFE5AFEULL) {
-                ok("guest memory write visible to host (NPT works)");
-                puts("RESULT PASS\n");
-            } else {
-                fail("guest write not visible");
-                puts("RESULT FAIL\n");
-            }
-        } else if (code == SVM_EXIT_NPF) {
-            fail("nested page fault");
-            puts("RESULT FAIL-NPF\n");
-        } else if (code == SVM_EXIT_ERR) {
-            fail("VMRUN rejected (SVM_EXIT_ERR): invalid guest state");
-            puts("RESULT FAIL-ERR\n");
-        } else {
-            fail("unexpected exit code");
-            puts("RESULT FAIL-OTHER\n");
-        }
-    }
-
-    /* Tell the harness we are done: QEMU -device isa-debug-exit. */
+done:
+    puts("\n");
+    puts(pass ? "RESULT PASS\n" : "RESULT FAIL\n");
     outb(0xF4, 0x00);
     for (;;) {
         __asm__ volatile("hlt");

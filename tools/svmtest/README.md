@@ -21,22 +21,33 @@ make -C tools/svmtest
   -device isa-debug-exit,iobase=0xf4,iosize=0x01
 ```
 
-Expected:
+Expected: `RESULT PASS`, with `ok` for the gated tests and `note` for the two
+characterisations.
 
-```
-ok 1 SVM advertised
-   svm rev=0x1 nasid=0x8000 feat=0x9        <- NP | NRIPSAVE
-ok 2 nested paging advertised
-ok 3 VM_CR allows SVM
-ok 4 EFER.SVME set
-ok 5 host save area registered
-ok 6 nested page tables built
-ok 7 VMCB built
-exit 0x81 ...                               <- SVM_EXIT_VMMCALL
-ok 8 guest ran and issued VMMCALL
-ok 9 guest memory write visible to host (NPT works)
-RESULT PASS
-```
+## What it covers
+
+**Gated** — a regression here is a real break:
+
+1. `SVM advertised`, `nested paging advertised`, `VM_CR allows SVM`,
+   `EFER.SVME set`, host save area, NPT built.
+2. **Long-mode guest under NPT** — VMRUN, guest writes memory, exits via
+   VMMCALL, host sees the write.
+3. **Real-mode guest under NPT** — same, entered at a low physical address with
+   `CR0.PE=0` and paging off. This is what a hypervisor's VP startup trampoline
+   does; SVM supports it natively, with no unrestricted-guest bit to negotiate
+   as on Intel.
+
+**Characterised** — recorded so a change is noticed, but believed to match
+hardware, so not gated:
+
+4. **Guest `EFER=0`** → VMRUN rejected (`SVM_EXIT_ERR`). A guest never sets
+   `EFER.SVME` itself, so a hypervisor must put it there. KVM does exactly this
+   in `svm_set_efer()`, which is why `do_vmexit()` saves `efer | SVME`
+   (patch 0009).
+5. **NPT entries with U/S clear** → nested page fault. KVM sets `PT_USER_MASK`
+   on every NPT SPTE for the same reason, so requiring it is correct rather
+   than an emulator artefact. Worth knowing because it produces
+   `info1` = present+user, the same shape as Hyper-V's first nested fault.
 
 ## Notes
 
