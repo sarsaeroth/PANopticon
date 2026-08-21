@@ -143,25 +143,32 @@ varies: Microsoft ~1-year validity with an OCSP URL and 7 SANs, Google ~12-week
 validity with no OCSP and 1 SAN. Matching that per-issuer is a great deal of
 work to get consistently right.
 
-**Story A is the one to tell** — but which flavour depends on the target, and
-this is a weakness in the recommendation worth stating.
+**Story A is the one to tell**, and the flavour matters less than an earlier
+draft of this document claimed.
 
-A corporate TLS proxy is unremarkable on a *corporate* machine. Vanguard is
-consumer software on gaming PCs, which are overwhelmingly unmanaged; a home rig
-with Zscaler's root installed is odder than a corporate laptop with it. The
-story has to fit the population the target expects to see.
+That draft argued a corporate proxy root is unremarkable on a corporate laptop
+but odd on a consumer gaming rig, and suggested wearing an antivirus costume
+instead for consumer targets. That reasoning is out of date. BYOD and zero-trust
+access mean personal machines routinely carry organisational roots — a personal
+laptop with a university or employer CA installed for VPN authentication is
+ordinary, not exotic. The clean split between "managed" and "personal" machines
+has not existed for years.
 
-For consumer targets the better-fitting story is **consumer antivirus HTTPS
-scanning**. Avast, Kaspersky, ESET and Bitdefender all install a root and
-intercept TLS on ordinary home machines, and have for years. That is both
-extremely common in the consumer population and produces exactly the same
-uniform-leaf-from-one-intermediate structure.
+And impersonating a *named product* is actively worse, because it creates
+corroboration requirements. Claim to be Avast's HTTPS scanner and Avast should
+be installed, with its services, drivers and files present; anything checking
+finds an inconsistency we then have to maintain. A certificate belonging to a
+plain organisation needs no supporting evidence anywhere else on the system.
 
-So: enterprise-flavoured identity for EDR work, AV-flavoured for consumer
-anti-cheat. Same mechanism, different costume, chosen to match the population
-the target believes it is running in.
+This is the same principle that chose `System manufacturer` / `System Product
+Name` for SMBIOS in `docs/transparency-inventory.md`: **generic beats specific,
+because generic impersonates nobody and has nothing to contradict.**
 
-### So the CA needs to look like an enterprise CA
+So: one organisational CA, used everywhere, corroborated by nothing because it
+needs nothing. Where a name is required, the lab is **Pellier Systems
+Research**.
+
+### What the CA has to look like
 
 - A plausible organisation name, and specifically **not** a tool name.
 - Era-appropriate crypto: RSA-4096 or ECDSA P-384 for a root, sensible for the
