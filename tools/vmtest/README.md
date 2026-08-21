@@ -140,24 +140,63 @@ register-vs-stack designs. If that holds up on real targets, `vmp_dispatcher_det
 may not need dataflow at all — which is a useful thing to know when deciding
 what to spend taint on.
 
-## The adversarial test that has not been run yet
+## The adversarial test: set up, not yet correctly run
 
-Tigress 3.0 was probed for which transforms it accepts. It has
-**`AntiTaintAnalysis`** — a transform written by the obfuscator's author
-specifically to defeat taint analysis. Also available: `AntiAliasAnalysis`,
-`EncodeArithmetic` (mixed boolean-arithmetic), `EncodeLiterals`, `Flatten`,
-`InitOpaque`, `Split`. (`AddOpaque` requires `InitOpaque` to have run first, per
-the help example — a dependency, not an absence.)
+Tigress 3.3.3 is in place and the hardened target builds:
 
-So the honest test of the premise is available right now and has not been done:
-virtualise **and** apply `AntiTaintAnalysis`, then see whether the vPC signal
-survives. A positive result against a transform designed to defeat the technique
-would mean considerably more than the result below; a negative one would be just
-as informative and much cheaper to learn now than after a substrate port.
+```
+tigress --Transform=InitImplicitFlow --Functions=main \
+        --Transform=AntiTaintAnalysis --Functions=compute \
+          --AntiTaintAnalysisKinds=vars \
+          --LocalVariables='compute:r0,r1,r2,acc' \
+          --AntiTaintAnalysisImplicitFlow='(single counter_int)' \
+        --Transform=Virtualize --Functions=compute
+```
 
-Note also that 3.0's own option reference is unusable — `all_options.txt` ships
-empty and `tigress --options` prints nothing and exits 0 — which is an
-independent reason to move to 3.3.3.
+1885 lines against 1199 for `Virtualize` alone — 686 lines of real implicit-flow
+machinery — and it still computes `0x59d4c3ff`.
+
+**What AntiTaintAnalysis does** is convert data flow into control flow: copy a
+variable by counting up to its value, or bit by bit through if-statements, in a
+loop, unrolled, or via a signal handler. Semantically `y == x`, with no data
+dependency for taint to follow. The available primitives go further than that —
+`file_cache_time`, `mem_cache_time`, `jit_time`, `branchPrediction_time` move a
+value through microarchitectural side channels.
+
+**The measurement run against it was wrong, and is not reported as a result.**
+The transform was applied to the source variables `r0,r1,r2,acc`, and what was
+then measured was whether the *vPC* carries taint. The vPC's dependence on the
+bytecode is created by `Virtualize`, afterwards, so the hardening has no reason
+to touch it. The experiment could not have detected an effect.
+
+The attempt to harden the vPC directly fails: `--LocalVariables='compute:_1_compute_$pc'`
+is rejected with `NO-SUCH-LOCAL-VAR`, because Tigress's internal naming during
+the pipeline differs from the emitted C. Hardening a Tigress-generated variable
+needs a different approach than naming it.
+
+A control run was also attempted and is not comparable: `v333` has 178 bytes of
+bytecode and 13 handlers against the hardened target's 2514 and 29, so sampling
+the first 24 dispatches covers a very different fraction of each execution.
+
+### The experiment that would actually test it
+
+Given the transform targets `r0,r1,r2,acc`, the question it bears on is whether
+taint can still follow the **payload's data** — the values those variables carry
+through the virtual registers — not whether the vPC is findable. Two ways to do
+it properly:
+
+1. **Measure what the transform actually protects.** Label the bytecode, run
+   both `v333` and the hardened build, and compare taint on the *virtual
+   register storage* rather than the counter. If implicit flow works, the
+   computation's values should lose their labels in the hardened build.
+2. **Harden the counter itself**, so the vPC signal is the thing under attack.
+   That needs a way to name a Tigress-generated variable, or a hand-written
+   target where we control the implicit flow directly — `vm.c` could grow a
+   `VM_ANTITAINT` variant applying the counting-copy idiom to `vpc_state`.
+
+Option 2 is the more direct test of the result reported below, and `vm.c` is
+already structured for it: `VPC_GET`/`VPC_SET` are the only paths to the
+counter, so an implicit-flow variant is a localised change.
 
 ## Result: taint finds the vPC where structure cannot
 

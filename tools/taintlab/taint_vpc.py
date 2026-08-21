@@ -41,6 +41,15 @@ SYMS = {
     # find, so it is checked explicitly.
     "vm_hard_sym": {"run": 0x401890, "prog": 0x486060, "prog_len": 37,
                     "dispatch": 0x4018d0, "stack_slot": -0x2c},
+    # Tigress 3.3.3: Virtualize alone. Bytecode is _1_compute_$array.
+    "v333":         {"run": 0x401845, "prog": 0x4b00e0, "prog_len": 178,
+                     "dispatch": 0x401904, "stack_slot": None},
+    # Tigress 3.3.3: AntiTaintAnalysis (counter_int implicit flow on the source
+    # variables) THEN Virtualize. This is the adversarial target -- the
+    # transform exists specifically to break the dataflow taint relies on, by
+    # copying values through control flow instead.
+    "at_pc":        {"run": 0x401845, "prog": 0x4b10e0, "prog_len": 2514,
+                     "dispatch": 0x40187b, "stack_slot": None},
 }
 if TARGET not in SYMS:
     sys.exit(f"no symbol map for {TARGET}; add one from nm/objdump")
