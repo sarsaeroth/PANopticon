@@ -51,3 +51,9 @@ vendor/
 
 # Renamed QEMU binary (avoids cross-session pkill -f qemu-system-* collisions)
 harness/panopticon-vmm
+
+# Experiment overlays and traces (regenerated per run; traces are GB-scale)
+harness/state/win10/run.qcow2
+harness/state/win10/trace-*.log
+harness/state/win10/gdb-run.log
+harness/state/win10/launch*.log

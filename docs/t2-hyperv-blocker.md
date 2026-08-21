@@ -143,3 +143,119 @@ as `pan-mdk` follow-up.
 - `qmp.py type` now honours `PANOPT_TYPE_DELAY`; the default 0.03 s outruns a
   TCG guest and drops characters. Use ~0.12–0.15 s under TCG, or do interactive
   work under KVM and switch to TCG only for the experiment.
+
+---
+
+# Past the VME gate: the hypervisor runs
+
+Advertising VME let `hvax64` launch. Host-side SVM tracing (`PANOPT_TRACE_CPU=1`
+now logs VMRUN/VMEXIT/VMLOAD/VMSAVE/STGI/CLGI/VMMCALL and EFER.SVME changes)
+shows it working: `EFER.SVME SET`, then sustained
+`vmload → vmrun → vmexit → vmsave → stgi/clgi` cycles with real hypercalls
+(`SVM_EXIT_VMMCALL`), NPT enabled, and multiple ASIDs in use. Over 100,000
+VMRUNs in a ten-minute run.
+
+Getting there took four distinct bugs, found in this order. Each was diagnosed
+from the host side, because none of them leave a trace Windows can log.
+
+## 1. NRIPSAVE published a stale nRIP (ours)
+
+`0003-tcg-svm-nrip.patch` set `svm_next_eip` only in `gen_svm_check_intercept()`,
+the translator-emitted intercept path — 15 sites. But most intercepts a
+hypervisor actually takes are raised from *inside* the helper via
+`cpu_svm_check_intercept_param()`: MSR, CPUID, RDTSC, HLT, MONITOR/MWAIT, and
+the SVM instructions — about 20 sites, none of which set it. Those exits
+published whatever `svm_next_eip` an unrelated earlier instruction had left
+behind, and Hyper-V, which trusts nRIP, resumed its guest at a bogus address.
+
+Symptom: `SVM_EXIT_SHUTDOWN` (0x7f) — a guest triple fault — within ~37 bytes
+of guest entry, immediately after the first intercepted MSR access.
+
+Fix: factor out `gen_svm_next_eip()` and emit it for every interceptable
+instruction, not only those whose intercept check the translator emits.
+Exception/interrupt intercepts deliberately skip it: AMD leaves nRIP undefined
+for intercepts not taken on an instruction boundary.
+→ `0007-tcg-svm-nrip-all-intercepts.patch`
+
+Confirmed by the negative test: with `-cpu ...,-nrip-save` the triple fault
+disappeared and the hypervisor ran 20× longer, because Hyper-V then decoded
+instruction lengths itself instead of trusting our value.
+
+## 2. `cpu_interrupt()` without the BQL (upstream QEMU)
+
+`helper_write_crN()` case 8 takes the BQL for the APIC TPR update, drops it,
+and then calls `cpu_interrupt()` — which asserts `bql_locked()`:
+
+```
+ERROR:../system/cpus.c:274:cpu_interrupt: assertion failed: (bql_locked())
+```
+
+It only fires once a guest hypervisor is running, because `ctl_has_irq()` reads
+V_IRQ state that only SVM sets — and then it fires almost at once, since Windows
+writes CR8 on every IRQL change. Not MTTCG-specific; `--smp 1` aborts too.
+
+Fix: use `cpu_set_interrupt()`, exactly as `helper_vmrun()` does for the same
+signal. It is a plain atomic; the target is always the current CPU, and every
+MOV-to-CR ends its TB (`DISAS_EOB_NEXT`), so the interrupt is still re-checked
+at the next TB boundary. Taking the BQL instead would put a global lock on the
+IRQL fast path. → `0008-tcg-cr8-virq-bql.patch`
+
+## 3. Guest EFER.SVME destroyed on #VMEXIT (upstream QEMU)
+
+`is_efer_invalid_state()` rejects a VMRUN whose *guest* EFER has SVME clear.
+But SVME is meaningless to a guest, and a guest that programs EFER itself — as
+a real-mode AP trampoline does when it sets LME on the way to long mode —
+writes it back as zero. `do_vmexit()` saved that verbatim, so the hypervisor's
+next VMRUN for that vCPU failed a check it never had a hand in.
+
+Symptom: exactly one `SVM_EXIT_ERR` (0xffffffff) per boot, immediately after
+the real-mode VP trampoline, then a reboot. Instrumenting all 13 `SVM_EXIT_ERR`
+sites pinned it to `is_efer_invalid_state()`, and dumping the state showed
+`efer=0 cr0=0x50032 (pg=0 pe=0)` — a real-mode guest with EFER zeroed.
+
+Fix: save `env->efer | MSR_EFER_SVME`, the mirror of what KVM does from the
+other side (`svm_set_efer()`: `save.efer = efer | EFER_SVME`). The check keeps
+its meaning for genuinely malformed state.
+→ `0009-tcg-svm-efer-svme-and-trace.patch`
+
+## 4. Where it stands: unresolvable NPF at the VP trampoline
+
+With 1–3 fixed, `SVM_EXIT_SHUTDOWN` and `SVM_EXIT_ERR` are both gone, and the
+TIME_REF_COUNT spin (below) with them. Windows still reboot-loops. The current
+signature is a **nested page fault the hypervisor cannot resolve**:
+
+```
+SVM vmrun  vmcb=1068bd000 nested_ctl=1 (npt=1) asid=14
+SVM vmexit code=00000400 info1=0000000100000004 rip=0000000000008000
+   ... repeats, guest never advances past 0x8000 ...
+EFER.SVME clear      <- Hyper-V gives up, machine reboots
+```
+
+`0x8000` is the real-mode VP startup trampoline. `info1=0x100000004` decodes as
+present=0, write=0, **user=1**, plus bit 32 (guest page-table walk). US=1 is
+suspicious for a real-mode guest at CPL 0 and may mean TCG is composing the
+nested fault error code wrongly — which would explain a handler that maps
+nothing and re-faults forever. Not yet confirmed; tracked as `pan-utu`.
+
+### A resolved red herring
+
+Before fix 1, the guest spun ~30,000 times on `RDMSR 0x40000020`
+(`HV_X64_MSR_TIME_REF_COUNT`) with EAX frozen at `0x00090004`, which read as
+"Hyper-V's reference clock never advances". It was not a clock bug: the guest
+was re-executing the same `rdmsr` forever because the hypervisor could not
+advance past it. Fixing nRIP made the spin disappear. Worth remembering — a
+frozen counter looked like a timekeeping fault and was an instruction-length
+fault.
+
+## Harness additions
+
+- `harness/new-run-disk.sh` — creates a throwaway qcow2 overlay over the base
+  image. Hypervisor experiments crash the guest routinely, and a crashed
+  Windows rewrites its boot-failure counters and pending-servicing state; a bad
+  run should cost seconds, not a KVM heal cycle. **Run experiments on the
+  overlay, never the base.**
+- `bcdedit /set bootstatuspolicy IgnoreAllFailures` + `recoveryenabled No` in
+  the guest, so a failed experiment does not trip the `0xc0000001` Recovery
+  screen and poison every subsequent run.
+- Watch for stale `swtpm` processes holding the socket path — they cause
+  "swtpm socket never appeared" on the next launch.

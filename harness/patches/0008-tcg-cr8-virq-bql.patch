@@ -1,0 +1,165 @@
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index 0c32424..3698fc4 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -89,6 +89,22 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+         cpu_x86_update_cr0(env, t0);
+         break;
+     case 3:
++        /*
++         * With CR4.PCIDE set, CR3 bit 63 is the "do not invalidate" hint and
++         * bits 11:0 are the PCID, not part of the page-table base. Strip the
++         * hint before the reserved-bit check below, which would otherwise see
++         * bit 63 as an address bit above MAXPHYADDR and fault a legitimate
++         * MOV to CR3.
++         *
++         * The hint itself is then ignored and the TLB flushed unconditionally.
++         * Flushing more than architecturally required is always permitted, and
++         * TCG's softmmu has no PCID-tagged entries to retain selectively. This
++         * is correct but not optimal, which is the right trade here: the point
++         * is that guests which enable PCID keep running, not that they run fast.
++         */
++        if (env->cr[4] & CR4_PCIDE_MASK) {
++            t0 &= ~(1ULL << 63);
++        }
+         if ((env->efer & MSR_EFER_LMA) &&
+                 (t0 & ((~0ULL) << env_archcpu(env)->phys_bits))) {
+             cpu_vmexit(env, SVM_EXIT_ERR, 0, GETPC());
+@@ -106,6 +122,17 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+             (env->hflags & HF_CS64_MASK)) {
+             raise_exception_ra(env, EXCP0D_GPF, GETPC());
+         }
++        /*
++         * SDM 4.10.1: CR4.PCIDE may only be set in IA-32e mode, and only when
++         * CR3[11:0] is zero. Enforcing this matters because a guest that
++         * enables PCID incorrectly should see #GP rather than silently running
++         * with a PCID smeared into its page-table base.
++         */
++        if ((t0 & CR4_PCIDE_MASK) && !(env->cr[4] & CR4_PCIDE_MASK)) {
++            if (!(env->efer & MSR_EFER_LMA) || (env->cr[3] & 0xfff)) {
++                raise_exception_ra(env, EXCP0D_GPF, GETPC());
++            }
++        }
+         cpu_x86_update_cr4(env, t0);
+         break;
+     case 8:
+@@ -117,8 +144,29 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+         env->int_ctl = (env->int_ctl & ~V_TPR_MASK) | (t0 & V_TPR_MASK);
+ 
+         CPUState *cs = env_cpu(env);
++        /*
++         * cpu_interrupt() asserts bql_locked(), but the BQL taken above for
++         * the APIC has already been dropped, so this aborts QEMU outright:
++         *
++         *   ERROR:../system/cpus.c:274:cpu_interrupt: assertion failed:
++         *   (bql_locked())
++         *
++         * It only fires once a guest hypervisor is actually running, because
++         * ctl_has_irq() reads the V_IRQ state that only SVM sets -- and then
++         * it fires almost immediately, since Windows writes CR8 on every IRQL
++         * change.
++         *
++         * Use cpu_set_interrupt(), exactly as helper_vmrun() does for the same
++         * CPU_INTERRUPT_VIRQ signal: it is a plain atomic OR with no locking
++         * requirement. Taking the BQL here instead would be correct but wrong-
++         * headed -- a global lock on the IRQL fast path. No wakeup is needed
++         * either: the target is always the current CPU, and every MOV-to-CR
++         * ends its TB (DISAS_EOB_NEXT in emit.c.inc), so the interrupt is
++         * re-checked at the next TB boundary. cpu_reset_interrupt() is
++         * likewise a bare atomic.
++         */
+         if (ctl_has_irq(env)) {
+-            cpu_interrupt(cs, CPU_INTERRUPT_VIRQ);
++            cpu_set_interrupt(cs, CPU_INTERRUPT_VIRQ);
+         } else {
+             cpu_reset_interrupt(cs, CPU_INTERRUPT_VIRQ);
+         }
+@@ -163,6 +211,13 @@ void helper_wrmsr(CPUX86State *env)
+         break;
+     }
+     case MSR_EFER:
++        if (panopt_cpu_trace() &&
++            ((env->efer ^ val) & MSR_EFER_SVME)) {
++            fprintf(stderr, "EFER.SVME %s rip=%016" PRIx64 " efer=%016"
++                    PRIx64 " -> %016" PRIx64 "\n",
++                    (val & MSR_EFER_SVME) ? "SET" : "clear",
++                    (uint64_t)env->eip, (uint64_t)env->efer, (uint64_t)val);
++        }
+         {
+             uint64_t update_mask;
+ 
+@@ -285,6 +340,36 @@ void helper_wrmsr(CPUX86State *env)
+     case MSR_TSC_AUX:
+         env->tsc_aux = val;
+         break;
++    case MSR_AMD_OSVW_ID_LENGTH:
++    case MSR_AMD_OSVW_STATUS:
++        /*
++         * OS Visible Workaround. Writes are accepted and discarded: an
++         * emulated CPU has no errata for an OS to work around, so the status
++         * bits have nothing to convey.
++         */
++        break;
++    case MSR_IA32_TSCDEADLINE:
++        /*
++         * TSC-deadline mode arms the local APIC timer to fire once when the
++         * guest TSC reaches this value. Writing zero disarms it.
++         */
++        bql_lock();
++        cpu_set_apic_tsc_deadline(env_archcpu(env)->apic_state, val);
++        bql_unlock();
++        break;
++    case MSR_IA32_SPEC_CTRL:
++        /*
++         * Speculation control. TCG does not speculate, so the mitigations this
++         * register requests are trivially already in effect; storing the value
++         * is the whole of the architectural contract. Guests -- Hyper-V and the
++         * Windows kernel among them -- probe this MSR, and faulting on it is
++         * both a functional break and a fingerprint.
++         */
++        env->spec_ctrl = val;
++        break;
++    case MSR_IA32_PRED_CMD:
++        /* IBPB: a speculation barrier, and therefore a no-op under TCG. */
++        break;
+     case MSR_IA32_MISC_ENABLE:
+         env->msr_ia32_misc_enable = val;
+         break;
+@@ -459,6 +544,25 @@ void helper_rdmsr(CPUX86State *env)
+     case MSR_MCG_STATUS:
+         val = env->mcg_status;
+         break;
++    case MSR_IA32_SPEC_CTRL:
++        val = env->spec_ctrl;
++        break;
++    case MSR_AMD_OSVW_ID_LENGTH:
++        /*
++         * Length zero means "no erratum bits defined", which is the truthful
++         * answer for an emulated CPU and the one real parts give when they
++         * carry no OS-visible workarounds.
++         */
++        val = 0;
++        break;
++    case MSR_AMD_OSVW_STATUS:
++        val = 0;
++        break;
++    case MSR_IA32_TSCDEADLINE:
++        bql_lock();
++        val = cpu_get_apic_tsc_deadline(env_archcpu(env)->apic_state);
++        bql_unlock();
++        break;
+     case MSR_IA32_MISC_ENABLE:
+         val = env->msr_ia32_misc_enable;
+         break;
+@@ -497,6 +601,11 @@ void helper_rdmsr(CPUX86State *env)
+         val = 0;
+         break;
+     }
++    if (panopt_cpu_trace()) {
++        fprintf(stderr, "RDMSR rip=%016" PRIx64 " msr=%08x -> %016" PRIx64 "\n",
++                (uint64_t)env->eip, (uint32_t)env->regs[R_ECX],
++                (uint64_t)val);
++    }
+     env->regs[R_EAX] = (uint32_t)(val);
+     env->regs[R_EDX] = (uint32_t)(val >> 32);
+ }
