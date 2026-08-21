@@ -140,7 +140,7 @@ register-vs-stack designs. If that holds up on real targets, `vmp_dispatcher_det
 may not need dataflow at all — which is a useful thing to know when deciding
 what to spend taint on.
 
-## The adversarial test: set up, not yet correctly run
+## The adversarial test: an opponent who knows about taint
 
 Tigress 3.3.3 is in place and the hardened target builds:
 
@@ -153,8 +153,28 @@ tigress --Transform=InitImplicitFlow --Functions=main \
         --Transform=Virtualize --Functions=compute
 ```
 
-1885 lines against 1199 for `Virtualize` alone — 686 lines of real implicit-flow
-machinery — and it still computes `0x59d4c3ff`.
+1885 lines against 1199 for `Virtualize` alone, and it still computes
+`0x59d4c3ff`.
+
+**Those extra lines are not what they look like.** 682 of the 686 are the
+bytecode array (298 lines to 980; 178 bytes to 2514). Both files contain exactly
+one loop — the VM dispatch loop — and `AntiTaintAnalysis`/`InitImplicitFlow`
+appear in the emitted C only inside a JSON metadata header. `Virtualize` ran
+after `AntiTaintAnalysis` and swallowed the implicit-flow machinery into
+bytecode, so it is present as *data interpreted by the VM*, not as C.
+
+It is still locatable, because the payload's constants survive as 4-byte
+immediates that occur exactly once each:
+
+| | `v333` (Virtualize only) | `at_pc` (hardened) |
+|---|---|---|
+| `r0=7` at offset | 1 | 6 |
+| `r1=5` at offset | 13 | 310 |
+| `r2=10` at offset | 25 | 614 |
+
+Twelve bytes between protected assignments in the control against ~304 in the
+hardened build. That gap is the machinery, and it confirms the transform landed
+on the variables it was pointed at.
 
 **What AntiTaintAnalysis does** is convert data flow into control flow: copy a
 variable by counting up to its value, or bit by bit through if-statements, in a
@@ -163,7 +183,7 @@ dependency for taint to follow. The available primitives go further than that �
 `file_cache_time`, `mem_cache_time`, `jit_time`, `branchPrediction_time` move a
 value through microarchitectural side channels.
 
-**The measurement run against it was wrong, and is not reported as a result.**
+**An earlier measurement against it was wrong, and is not reported as a result.**
 The transform was applied to the source variables `r0,r1,r2,acc`, and what was
 then measured was whether the *vPC* carries taint. The vPC's dependence on the
 bytecode is created by `Virtualize`, afterwards, so the hardening has no reason
@@ -178,25 +198,73 @@ A control run was also attempted and is not comparable: `v333` has 178 bytes of
 bytecode and 13 handlers against the hardened target's 2514 and 29, so sampling
 the first 24 dispatches covers a very different fraction of each execution.
 
-### The experiment that would actually test it
+### The two experiments that do test it
 
 Given the transform targets `r0,r1,r2,acc`, the question it bears on is whether
 taint can still follow the **payload's data** — the values those variables carry
-through the virtual registers — not whether the vPC is findable. Two ways to do
-it properly:
+through the virtual registers — not whether the vPC is findable. Both were run.
 
-1. **Measure what the transform actually protects.** Label the bytecode, run
-   both `v333` and the hardened build, and compare taint on the *virtual
-   register storage* rather than the counter. If implicit flow works, the
-   computation's values should lose their labels in the hardened build.
-2. **Harden the counter itself**, so the vPC signal is the thing under attack.
-   That needs a way to name a Tigress-generated variable, or a hand-written
-   target where we control the implicit flow directly — `vm.c` could grow a
-   `VM_ANTITAINT` variant applying the counting-copy idiom to `vpc_state`.
+**E1 — measure what the transform actually protects.** Label the payload's
+constants (7, 5, 10) where they sit in the bytecode, and ask a binary question:
+does `compute`'s **return value** still carry the label? In a plain virtualised
+build it must — the result is computed from those constants by ordinary
+arithmetic. If the counting-copy implicit flow works, the hardened build computes
+the same number with no data dependency on them, and the label is gone.
 
-Option 2 is the more direct test of the result reported below, and `vm.c` is
-already structured for it: `VPC_GET`/`VPC_SET` are the only paths to the
-counter, so an implicit-flow variant is a localised change.
+Label *only those twelve bytes*, not the whole array. The first pass labelled
+everything and had to be discarded; the reasoning is under the E1 result below,
+and it is the more useful half of the experiment. `taint_result.py` keeps both
+modes so the difference stays visible.
+
+Asking it as a yes/no about the returned value is deliberate. It sidesteps the
+confound that voided the earlier comparison: `v333` and `at_pc` have different
+bytecode sizes and handler counts, which changes *how many* dispatches a fixed
+sample covers, but cannot change *whether* a data dependency exists.
+
+**The internal control matters more than the result.** An untainted result has
+two explanations — the transform worked, or the label never took. So each run
+also samples taint at its own dispatch block. The fetched opcode is loaded
+straight out of labelled memory, so it is tainted by construction anywhere
+labelling succeeded. Untainted result *plus* tainted dispatch site is a real
+finding; untainted everywhere is a broken run reported as inconclusive.
+
+Script: `tools/taintlab/taint_result.py`.
+
+**E2 — harden the counter itself**, so the vPC result below is the thing under
+attack. Naming a Tigress-generated variable is what failed, so this is done in
+`vm.c`, where `VPC_GET`/`VPC_SET` are the only paths to the counter. The
+`VM_ANTITAINT` variant routes every store through `implicit_copy()`:
+
+```c
+static inline uint32_t implicit_copy(uint32_t v)
+{
+    volatile uint32_t out = 0, i = 0;
+    while (i < v) { out = out + 1; i = i + 1; }
+    return out;
+}
+```
+
+`out == v`, reached by counting. `volatile` on both locals because `while (i<v)
+{out++;i++;}` is exactly what a compiler folds back to `out = v`, which would
+quietly restore the data dependency and make the experiment a no-op. The
+generated code was checked rather than assumed, and the JNZ-taken handler — the
+one that gives the vPC its bytecode dependence in the first place — comes out as:
+
+```
+401be9:  movl $0x0,-0x40(%rsp)        ; out = 0
+401bf1:  mov  0x2(%rdi,%rdx,1),%edx   ; target = *(u32*)&prog[pc+2]   <- labelled load
+401c20:  add  $0x1,%eax               ; out++                         <- no data from target
+401c3a:  cmp  %edx,%eax               ; loop bound only
+401c3c:  jb   401c20
+```
+
+The one load from labelled memory reaches the counter only as a loop bound. That
+is the whole attack, and it is the same idiom Tigress calls `counter_int`.
+
+Run as `taint_vpc.py vm_antitaint`, against `vm_hard_sym` as the paired control —
+identical source, identical flags, the counting copy the only difference. (Both
+are now Makefile targets, so the addresses the script hardcodes come from a
+reproducible build rather than an ad-hoc one.)
 
 ## Result: taint finds the vPC where structure cannot
 
@@ -255,16 +323,113 @@ It does **not** establish that taint scales to VMProtect. Two honest gaps:
 Closing that second gap — scan tainted memory instead of probing — is the natural
 next step, and is what turns this from a confirmation into a tool.
 
+## Result: Tigress's AntiTaintAnalysis works, and the first measurement of it was wrong
+
+**E1, with only the payload's constants labelled:**
+
+| | `v333` (Virtualize only) | `at_pc` (AntiTaintAnalysis + Virtualize) |
+|---|---|---|
+| bytes labelled | 12 | 12 |
+| returned value | `0x59d4c3ff` | `0x59d4c3ff` |
+| **result tainted** | **YES** | **NO** |
+| dispatches tainted (of 40) | 19 | 4 |
+
+Both compute the right answer. The control carries the label from the constants
+all the way to the return value; the hardened build does not. The transform does
+what it claims.
+
+**The run before it said the opposite, and reporting it would have been wrong.**
+Labelling all 2514 bytes gave `at_pc` a tainted result and a 40/40 tainted
+dispatch count — which reads as "the transform failed." It isn't a finding.
+Labelling the whole array labels every opcode, immediate and jump target, so
+essentially any value the VM produces inherits a label, and a tainted result
+cannot distinguish "the payload's data flowed here" from "the interpreter's own
+machinery did." That measurement can confirm a transform worked; it can never
+show one failed.
+
+Labelling only the 12 constant bytes fixes it, and the dispatch counts show the
+fix working: 39/40 down to 19/40 in the control, so the label now tracks the
+payload's data rather than the VM. In that mode the dispatch site is no longer a
+validity check — the opcodes are unlabelled, so an untainted dispatch is expected
+— and `v333` becomes the control instead. `taint_result.py` takes the mode as an
+argument and its verdict logic is mode-aware, so the weaker measurement cannot
+silently be reported as the stronger one.
+
+This is the second time on this target that a measurement which happened to
+confirm the expected story turned out to be an artifact. The pattern worth
+keeping: an experiment that can only produce evidence in one direction is not an
+experiment.
+
+## Result: implicit flow defeats the vPC signal
+
+**E2 is a clean negative for the result above.** `vm_antitaint` is `vm_hard` with
+`implicit_copy()` on the counter store — about six lines — and the signal is gone.
+
+| dispatch | `vm_hard` slot | `vm_antitaint` slot |
+|---|---|---|
+| #1–#7 | untainted | untainted |
+| #8 — first virtual branch target | **tainted** | untainted |
+| #9–#24 | tainted | untainted |
+
+Same program, same slot trajectory (`0x6, 0xc, 0x12, 0x16, 0x1a, 0x1c, 0x1e,
+0x12…`), so the two runs execute identically; `%rdx` simply never becomes
+tainted. The internal control holds — `RCX` and `R9` stay tainted across all 24
+dispatches, so all 37 labels took and propagation was live.
+
+This is not a missing flag. `taint2` exposes `no_tp`, `detaint_cb0`, `max_tcn`
+and nothing for implicit flow; its "control bits" warnings concern bitwise
+controllability, not control flow. It is a data-flow tracker by construction, and
+counting-copy is built to be invisible to exactly that.
+
+So the earlier result should be read narrowly. Taint finds an obfuscated vPC that
+structural analysis misses — that holds, and it is the useful workflow result.
+It is **not** evidence that taint is robust against an opponent who has read the
+taint literature. Tigress ships this idiom as `counter_int` because it is cheap.
+
+### But the information does not leave — it changes form
+
+The counting loop's trip count is still decided by labelled data. Watching the
+loop body of the JNZ-taken handler (`0x401c20`), where `%rdx` holds the branch
+target loaded from bytecode at `0x401bf1`:
+
+```
+branch-watch @0x401c20 hit #1: RDX=0x12 tainted=YES
+branch-watch @0x401c20 hit #2: RDX=0x12 tainted=YES
+```
+
+`%rdx` is tainted, and its value is `0x12` — the JNZ target, which is exactly the
+vPC value the transform was hiding. The label never reaches the destination, but
+the source stays labelled and still controls the branch, and the tainted value
+*is* the answer.
+
+That is the counter-move, and PANDA already ships it: `tainted_branch` records
+branches decided by tainted data. Implicit flow moves the signal from dataflow
+into control flow; it does not destroy it. Whether that holds when the copy is
+done through a cache-timing or JIT primitive rather than a counter is a separate
+question and is not tested here.
+
 ## What taint has to demonstrate
 
 Given the baseline above, finding the dispatcher proves nothing. To justify the
 substrate move, taint should:
 
-1. **Identify the vPC in `vm_hard`**, where the structural rule fails.
-2. **Cluster handlers by the virtual registers they read and write** — a
+1. ~~**Identify the vPC in `vm_hard`**, where the structural rule fails.~~ Done,
+   and then defeated by six lines of counting-copy. Data-flow taint alone is not
+   enough for this.
+2. **Recover the vPC through `tainted_branch`**, not through propagation. The
+   branch-watch above shows the tainted value controlling the loop *is* the
+   answer, so the signal is there; turning that into a rule that finds it unaided
+   is the open work.
+3. **Cluster handlers by the virtual registers they read and write** — a
    dataflow question with no structural analogue, and the one that scales to
-   real targets.
-3. Do both without being told the answer.
+   real targets. Untouched by implicit flow on the counter, so this is now the
+   more promising line.
+4. Do all of it without being told the answer.
+
+The adversarial results move the target. An opponent who hardens the counter
+costs us the vPC signal cheaply, but they have to harden *every* value we might
+label; the branch-side signal survives a counter copy, and handler clustering
+never depended on the counter at all.
 
 ## Caveat on the baseline
 

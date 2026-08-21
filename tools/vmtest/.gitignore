@@ -6,6 +6,7 @@ payload_virt
 payload_virt_stripped
 payload_virt.c
 vm_hard_sym
+vm_antitaint
 v333*
 at_*
 probe.c

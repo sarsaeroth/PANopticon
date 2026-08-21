@@ -76,10 +76,41 @@ static inline void vpc_put(volatile uint32_t *slot, size_t v)
 {
     *slot = ((uint32_t)v + 0x1234u) ^ VPC_KEY;
 }
+/*
+ * VM_ANTITAINT adds an implicit-flow copy on the store path, mirroring
+ * Tigress's counter_int primitive: the value is moved by counting, so the
+ * destination has a *control* dependency on the source and no data dependency.
+ * Semantically out == v; for taint, nothing flows.
+ *
+ * This exists to attack the result reported in README.md. The vPC there became
+ * tainted because a virtual branch takes its target from the bytecode. If that
+ * assignment is routed through a counting copy, standard taint should lose it,
+ * and the untainted->tainted transition should not happen.
+ *
+ * volatile on both locals, because `while (i < v) { out++; i++; }` is exactly
+ * the kind of loop a compiler folds to `out = v` -- which would silently
+ * reintroduce the data dependency and make the experiment a no-op. The
+ * generated code is checked for a real loop.
+ */
+static inline uint32_t implicit_copy(uint32_t v)
+{
+    volatile uint32_t out = 0;
+    volatile uint32_t i = 0;
+    while (i < v) {
+        out = out + 1;
+        i = i + 1;
+    }
+    return out;
+}
+
 #define VPC_STATE  volatile uint32_t vpc_state
 #define VPC_INIT() vpc_put(&vpc_state, 0)
 #define VPC_GET()  vpc_get(&vpc_state)
+#if defined(VM_ANTITAINT)
+#define VPC_SET(v) vpc_put(&vpc_state, implicit_copy((uint32_t)(v)))
+#else
 #define VPC_SET(v) vpc_put(&vpc_state, (v))
+#endif
 #else
 #define VPC_STATE  size_t vpc_state
 #define VPC_INIT() (vpc_state = 0)

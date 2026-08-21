@@ -41,6 +41,23 @@ SYMS = {
     # find, so it is checked explicitly.
     "vm_hard_sym": {"run": 0x401890, "prog": 0x486060, "prog_len": 37,
                     "dispatch": 0x4018d0, "stack_slot": -0x2c},
+    # vm_antitaint: vm_hard, but every store to the counter is routed through
+    # a counting copy (implicit_copy in vm.c), so the counter has a control
+    # dependency on its new value and no data dependency. This directly attacks
+    # the vm_hard result below: if standard taint follows only dataflow, the
+    # untainted->tainted-at-first-virtual-branch transition should not happen.
+    # Same shape as vm_hard at the fetch block -- %rdx holds the decoded value,
+    # same codec -- but rsp is adjusted by 0x10 on entry, hence the offset.
+    # branch_watch is the follow-up question: implicit flow removes the
+    # dataflow label, but the counting loop's trip count is still DECIDED by
+    # labelled data. 0x401c20 is the loop body of the JNZ-taken handler and
+    # %rdx holds the branch target loaded from the bytecode at 0x401bf1. If
+    # %rdx is tainted there, the dependence is still observable -- just as
+    # control flow rather than as a propagated label, which is what
+    # PANDA's tainted_branch plugin is built to see.
+    "vm_antitaint": {"run": 0x4018a0, "prog": 0x487060, "prog_len": 37,
+                     "dispatch": 0x4018f0, "stack_slot": -0x6c,
+                     "branch_watch": {"addr": 0x401c20, "regs": ["RDX"]}},
     # Tigress 3.3.3: Virtualize alone. Bytecode is _1_compute_$array.
     "v333":         {"run": 0x401845, "prog": 0x4b00e0, "prog_len": 178,
                      "dispatch": 0x401904, "stack_slot": None},
@@ -57,7 +74,8 @@ S = SYMS[TARGET]
 
 panda = Panda(generic="x86_64")
 
-state = {"labelled": False, "dispatches": 0, "log": [], "done": False}
+state = {"labelled": False, "dispatches": 0, "log": [], "done": False,
+         "branch_hits": 0}
 BYTECODE_LABEL = 1
 MAX_DISPATCHES = 24
 
@@ -136,6 +154,26 @@ def at_dispatch(cpu, tb, h):
             print(" ", line)
         print(f"--- collected {state['dispatches']} dispatches; ending ---")
         panda.end_analysis()
+
+
+BW = S.get("branch_watch")
+if BW:
+    @panda.hook(BW["addr"], kernel=False)
+    def at_branch_watch(cpu, tb, h):
+        """Is the loop bound itself tainted, even though the result is not?"""
+        if not state["labelled"] or state["branch_hits"] >= 4:
+            return
+        state["branch_hits"] += 1
+        marks = []
+        for name in BW["regs"]:
+            try:
+                t = panda.taint_check_reg(panda.arch.registers[name])
+                v = panda.arch.get_reg(cpu, name)
+                marks.append(f"{name}={v:#x} tainted={'YES' if t else 'no'}")
+            except Exception as e:
+                marks.append(f"{name}: {e}")
+        state["log"].append(f"branch-watch @{BW['addr']:#x} hit "
+                            f"#{state['branch_hits']}: " + ", ".join(marks))
 
 
 @panda.queue_blocking

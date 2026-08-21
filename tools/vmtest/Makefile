@@ -6,7 +6,7 @@ HARDCFLAGS = -O2 -g0 -fno-stack-protector -no-pie -static
 
 TIGRESS_ENV = x86_64:Linux:Gcc:4.6
 
-all: vm_switch vm_indirect vm_hard payload_plain
+all: vm_switch vm_indirect vm_hard vm_hard_sym vm_antitaint payload_plain
 
 vm_switch: vm.c
 	$(CC) $(CFLAGS) -o $@ $<
@@ -19,6 +19,17 @@ vm_indirect: vm.c
 vm_hard: vm.c
 	$(CC) $(HARDCFLAGS) -DVM_HARD -o $@ $<
 	strip $@
+
+# Identical codegen to vm_hard, symbols kept. vm_hard is the honest target;
+# this is the one we derive label/sample addresses from, so the measurement is
+# reproducible instead of depending on an ad-hoc build.
+vm_hard_sym: vm.c
+	$(CC) $(HARDCFLAGS) -DVM_HARD -o $@ $<
+
+# vm_hard plus an implicit-flow copy on the vPC store path. Unstripped: taint
+# needs no symbols, but we need them to know where to label and sample.
+vm_antitaint: vm.c
+	$(CC) $(HARDCFLAGS) -DVM_HARD -DVM_ANTITAINT -o $@ $<
 
 payload_plain: payload.c
 	$(CC) $(CFLAGS) -o $@ $<
@@ -38,8 +49,42 @@ payload_virt_stripped: payload_virt.c
 	$(CC) $(HARDCFLAGS) -o $@ $<
 	strip $@
 
+# The two taint-experiment targets. Both are gitignored (generated), so these
+# rules are the record of how they were produced -- without them the results in
+# README.md cannot be reproduced from a clean checkout.
+#
+# NOTE: regenerating may shift addresses. tools/taintlab/taint_result.py
+# hardcodes compute/dispatch/post_call and the constant offsets, so re-derive
+# them with nm/objdump after any change to Tigress version or flags.
+tigress-taint: v333 at_pc
+
+# Control: Virtualize alone.
+v333.c: payload.c
+	tigress --Environment=$(TIGRESS_ENV) --Transform=Virtualize \
+	        --Functions=compute --out=$@ $<
+
+# Hardened: implicit-flow anti-taint on the payload's variables, THEN
+# virtualisation. Order matters -- Virtualize runs last and swallows the
+# anti-taint machinery into the bytecode, which is why the emitted C contains
+# no counting loops and the bytecode array grows from 178 to 2514 bytes.
+at_pc.c: payload.c
+	tigress --Environment=$(TIGRESS_ENV) \
+	        --Transform=InitImplicitFlow --Functions=main \
+	        --Transform=AntiTaintAnalysis --Functions=compute \
+	          --AntiTaintAnalysisKinds=vars \
+	          --LocalVariables='compute:r0,r1,r2,acc' \
+	          --AntiTaintAnalysisImplicitFlow='(single counter_int)' \
+	        --Transform=Virtualize --Functions=compute \
+	        --out=$@ $<
+
+v333: v333.c
+	$(CC) $(CFLAGS) -o $@ $<
+
+at_pc: at_pc.c
+	$(CC) $(CFLAGS) -o $@ $<
+
 clean:
-	rm -f vm_switch vm_indirect vm_hard payload_plain \
+	rm -f vm_switch vm_indirect vm_hard vm_hard_sym vm_antitaint payload_plain \
 	      payload_virt payload_virt_stripped
 
-.PHONY: all clean tigress
+.PHONY: all clean tigress tigress-taint
