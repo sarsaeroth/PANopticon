@@ -22,6 +22,14 @@
 #     --record F  record a deterministic session into F
 #     --replay F  replay F. The external swtpm is not consulted: TPM responses
 #                 come out of the journal, so a fresh empty TPM is fine.
+#     --identity stable|fresh (default stable)
+#               stable: SMBIOS UUID, disk serial, MAC and TPM state persist in
+#                 $STATE/identity.env and are reused every run.
+#               fresh: regenerate all of them and wipe the TPM.
+#               Default is stable because wiping is the destructive act: a
+#               target that derives identity from the TPM sees a brand new
+#               machine every boot, which is anomalous in itself and destroys
+#               continuity across an analysis.
 #     --debug   halt at reset and expose the gdbstub on :1234 (breakpoint loop)
 #     anything after -- is passed through to QEMU verbatim
 
@@ -30,6 +38,7 @@ set -euo pipefail
 STATE="${PWD}/harness/state/default"
 DISK=""; CDROM=""; DEBUG=0; MEM=4096; ACCEL=tcg; SMP=2; UNATTEND=""
 RR_MODE=""; RR_FILE=""; ICOUNT_SHIFT=7; CPU=qemu64; IOMMU=""; SMM=on
+IDENTITY=stable
 
 # Prefer the patched tree: upstream QEMU does not journal TPM traffic, so
 # record/replay of a measured boot only works with harness/patches applied.
@@ -75,6 +84,9 @@ while [[ $# -gt 0 ]]; do
     --record) RR_MODE=record; RR_FILE="$2"; shift 2 ;;
     --replay) RR_MODE=replay; RR_FILE="$2"; shift 2 ;;
     --icount-shift) ICOUNT_SHIFT="$2"; shift 2 ;;
+    # stable  keep the machine's identity across runs (default)
+    # fresh   regenerate it, and wipe the TPM with it
+    --identity) IDENTITY="$2"; shift 2 ;;
     --debug) DEBUG=1;    shift ;;
     --)      shift; PASSTHRU=("$@"); break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -89,6 +101,44 @@ done
 
 mkdir -p "$STATE/tpm"
 [[ -f "$STATE/OVMF_VARS.fd" ]] || cp "$OVMF_VARS_SRC" "$STATE/OVMF_VARS.fd"
+
+# ---------------------------------------------------------------------------
+# Machine identity
+#
+# Without this QEMU invents a fresh SMBIOS UUID on every boot and leaves the
+# disk serial at its default, so "the same machine" is a different machine each
+# run. That is wrong for anything that derives identity from the platform, and
+# it silently invalidates differential experiments -- you cannot bisect one
+# attribute if the others move underneath you.
+#
+# Values are synthetic and generated locally. Nothing here is copied from a real
+# machine: under an anti-cheat, a rule that lands on the analyst's own hardware
+# identity is a real cost. See docs/network-posture.md.
+# ---------------------------------------------------------------------------
+IDENT_FILE="$STATE/identity.env"
+case "$IDENTITY" in
+  fresh)
+    rm -f "$IDENT_FILE"
+    rm -rf "${STATE:?}/tpm" && mkdir -p "$STATE/tpm"
+    ;;
+  stable) ;;
+  *) echo "--identity must be stable or fresh (got '$IDENTITY')" >&2; exit 2 ;;
+esac
+
+if [[ ! -f "$IDENT_FILE" ]]; then
+  # A locally-administered MAC (bit 1 of the first octet) in QEMU's own OUI is
+  # honest about being virtual; masquerading as a specific vendor's OUI is a
+  # separate decision and belongs with the rest of the transparency work, not
+  # buried in identity generation.
+  {
+    echo "SMBIOS_UUID=$(cat /proc/sys/kernel/random/uuid)"
+    echo "DISK_SERIAL=$(head -c 10 /dev/urandom | od -An -tx1 | tr -d ' \n' | tr 'a-f' 'A-F')"
+    printf 'MAC_ADDR=52:54:00:%02x:%02x:%02x\n' $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256))
+    echo "SYSTEM_SERIAL=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n' | tr 'a-f' 'A-F')"
+  } > "$IDENT_FILE"
+fi
+# shellcheck disable=SC1090
+source "$IDENT_FILE"
 
 # swtpm runs as a separate process reachable over a unix socket. Under KVM that
 # is unremarkable; under record/replay every response it sends is a
@@ -131,6 +181,11 @@ ARGS=(
   # on the command line -- a user blob -- takes precedence over the firmware's.
   # Verified in-guest; see docs/transparency-inventory.md.
   -smbios "type=0,vendor=American Megatrends Inc.,version=5.17,date=04/12/2024,uefi=on"
+  # Type 1 carries the UUID Windows surfaces as Win32_ComputerSystemProduct.UUID
+  # and the serial it surfaces as Win32_BIOS.SerialNumber. -uuid alone sets the
+  # former but leaves the latter empty, which is itself unusual on real hardware.
+  -uuid "$SMBIOS_UUID"
+  -smbios "type=1,manufacturer=System manufacturer,product=System Product Name,version=System Version,serial=$SYSTEM_SERIAL,uuid=$SMBIOS_UUID,sku=SKU,family=To be filled by O.E.M."
   -accel "$ACCEL"
   -L "$QEMU_DATA"
   -cpu "$CPU"
@@ -156,7 +211,7 @@ if [[ -n "$DISK" || -n "$CDROM" || -n "$UNATTEND" ]]; then
 fi
 [[ -n "$DISK" ]] && ARGS+=(
   -drive file="$DISK",if=none,id=hd0,format=qcow2,cache=writeback
-  -device ide-hd,drive=hd0,bus=ahci.0,bootindex=0)
+  -device ide-hd,drive=hd0,bus=ahci.0,bootindex=0,serial="$DISK_SERIAL")
 [[ -n "$CDROM" ]] && ARGS+=(
   -drive file="$CDROM",if=none,id=cd0,media=cdrom,readonly=on
   -device ide-cd,drive=cd0,bus=ahci.1,bootindex=1)
