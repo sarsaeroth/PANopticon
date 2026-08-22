@@ -29,6 +29,13 @@ The `2026-08-04/` snapshot was copied on 2026-08-17 from
 instance — a live, actively-running install (logs written through 2026-08-17
 16:02). All 8 binaries verified sha256-identical to source after copy.
 
+**Verification (2026-08-21).** All 226 entries verify. The manifest originally
+listed the 218 log files by bare filename while they live in `Logs/`, so a plain
+`sha256sum -c` reported 218 failures against an intact corpus — alarming and
+wrong. Paths are now relative to the snapshot root and `sha256sum -c
+MANIFEST.sha256` passes clean from that directory; the original is kept beside
+it as `MANIFEST.sha256.orig`.
+
 **The live install is an upstream, not a working copy.** It self-updates, so
 analyze the dated snapshot; re-snapshot into a new dated directory when a newer
 build appears rather than overwriting.
