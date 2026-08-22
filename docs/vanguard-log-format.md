@@ -36,19 +36,47 @@ position does not happen under encryption with a per-record nonce.
 So: **the same plaintext produces the same ciphertext.** Whatever the transform
 is, it is deterministic across records and across runs.
 
-## Why that matters before anyone breaks it
+## The determinism is within a file, not across files
 
-Equality leaks. Two logs can be compared for *which records they share* without
-decrypting either. That is enough to do differential analysis:
+**Correction.** This document previously claimed the equality leak allowed
+comparing records *between* logs, and that a cross-log differential could
+localise the `vgk` failure without decryption. That is wrong, and testing it
+showed why.
 
-- take a log from a working install (the corpus has 218)
-- take a log from our staged guest, where `vgk` refuses with 647
-- records present in one and absent in the other localise the divergence
+Two logs written by our own guest, from the same failure, on the same machine,
+minutes apart, share **8 bytes** — the header and nothing else. Everything from
+offset 8 diverges immediately. So there is per-file keying: a nonce, an IV or a
+seed that changes per log.
 
-The failure record does not have to be readable to be **found**. Reading it is
-a separate and much larger job — it means reversing the logging path in 68 MB
-of MBA-obfuscated native code — and it is not a prerequisite for the
-differential.
+The determinism measured earlier is real but local. *Within* one file the same
+plaintext yields the same ciphertext, which is why records repeat verbatim at
+the 296-byte stride. *Across* files nothing lines up, so ciphertext from our
+guest cannot be compared against ciphertext from the corpus.
+
+What survives of the idea is weaker and still useful: structure can be compared
+even when content cannot. Our failing `vgk` logs are 722-796 bytes; the smallest
+working log in the corpus is 4,460 and the median is 61,102. The driver writes
+its first few records and stops, so whatever it objects to, it reaches early.
+
+## The header carries a build identifier
+
+Bytes 4..8 are not random. Across the 218 corpus logs there are 41 distinct
+values, and they cluster by date:
+
+| value | count | date range |
+|---|---|---|
+| `bcda1c60` | 86 | 2026-05-04 .. 2026-06-27 |
+| `00000000` | 59 | spans the whole range |
+| `ffffffff` | 18 | 2026-07-21 .. 2026-08-04 |
+| `07a8046f` | 10 | 2026-08-05 .. 2026-08-17 |
+
+Our guest, running the 2026-08-04 binaries, writes `07a8046f` — the same value
+the reference machine wrote over 2026-08-05..17. That is a useful confirmation
+in its own right: **the staged install produces headers matching the real one
+for the same build**, so the staging is faithful at least this far.
+
+`00000000` and `ffffffff` spanning everything look like sentinels rather than
+build ids, so the field is not purely a version.
 
 ## Not yet established
 
