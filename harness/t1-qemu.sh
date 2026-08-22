@@ -30,6 +30,13 @@
 #               target that derives identity from the TPM sees a brand new
 #               machine every boot, which is anomalous in itself and destroys
 #               continuity across an analysis.
+#     --net none|lab (default none)
+#               none: no NIC, the structural no-egress posture.
+#               lab:  a NIC on the contained lab network. Requires the harness
+#                     to be run inside it:
+#                       tools/netlab/netlab.sh exec -- ./harness/t1-qemu.sh --net lab ...
+#                     The namespace has only loopback, so there is no route out
+#                     regardless of what the guest or the responders do.
 #     --debug   halt at reset and expose the gdbstub on :1234 (breakpoint loop)
 #     anything after -- is passed through to QEMU verbatim
 
@@ -38,7 +45,7 @@ set -euo pipefail
 STATE="${PWD}/harness/state/default"
 DISK=""; CDROM=""; DEBUG=0; MEM=4096; ACCEL=tcg; SMP=2; UNATTEND=""
 RR_MODE=""; RR_FILE=""; ICOUNT_SHIFT=7; CPU=qemu64; IOMMU=""; SMM=on
-IDENTITY=stable
+IDENTITY=stable; NETMODE=none
 
 # Prefer the patched tree: upstream QEMU does not journal TPM traffic, so
 # record/replay of a measured boot only works with harness/patches applied.
@@ -87,6 +94,9 @@ while [[ $# -gt 0 ]]; do
     # stable  keep the machine's identity across runs (default)
     # fresh   regenerate it, and wipe the TPM with it
     --identity) IDENTITY="$2"; shift 2 ;;
+    # none: no NIC at all (the old posture). lab: the contained lab network,
+    # which must be entered via tools/netlab/netlab.sh exec.
+    --net) NETMODE="$2"; shift 2 ;;
     --debug) DEBUG=1;    shift ;;
     --)      shift; PASSTHRU=("$@"); break ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -201,6 +211,22 @@ ARGS=(
   -serial file:"$STATE/serial.log"
   -qmp unix:"$STATE/qmp.sock",server=on,wait=off
 )
+case "$NETMODE" in
+  none) ARGS+=(-nic none) ;;
+  lab)
+    if [[ "${NETLAB_INSIDE:-0}" != 1 ]]; then
+      echo "--net lab must be run inside the lab network:" >&2
+      echo "  tools/netlab/netlab.sh exec -- $0 --net lab ..." >&2
+      exit 2
+    fi
+    # MAC comes from identity.env so it is stable across runs like the rest of
+    # the machine's identity.
+    mapfile -t _netargs < <(MAC_ADDR="$MAC_ADDR" "$PWD/tools/netlab/netlab.sh" args)
+    ARGS+=("${_netargs[@]}")
+    ;;
+  *) echo "--net must be none or lab (got '$NETMODE')" >&2; exit 2 ;;
+esac
+
 # Windows Setup reboots several times; -no-reboot would end the run at the
 # first one. Opt-in, for smoke tests that should stop at firmware.
 [[ "${NO_REBOOT:-0}" == 1 ]] && ARGS+=(-no-reboot)

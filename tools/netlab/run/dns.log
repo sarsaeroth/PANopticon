@@ -1,0 +1,7 @@
+18:16:48 dns  listening on 127.0.0.1:15353, 5 names
+18:20:59 dns  listening on 127.0.0.1:53, 5 names
+18:20:59 dns  example.com type=28 -> NXDOMAIN (0 answers)
+18:20:59 dns  example.com type=1 -> NXDOMAIN (0 answers)
+18:20:59 dns  dns.msftncsi.com type=1 -> NOERROR (1 answers)
+18:21:23 dns  listening on 127.0.0.1:53, 5 names
+18:22:10 dns  listening on 127.0.0.1:53, 5 names

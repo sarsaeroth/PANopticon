@@ -1,0 +1,7 @@
+{
+  "dns.msftncsi.com": { "a": ["131.107.255.255"], "ttl": 21 },
+  "www.msftconnecttest.com": { "a": ["10.0.2.90"], "ttl": 30 },
+  "msftconnecttest.com": { "a": ["10.0.2.90"], "ttl": 30 },
+  "ipv6.msftconnecttest.com": { "a": ["10.0.2.90"], "ttl": 30 },
+  "www.msftncsi.com": { "a": ["10.0.2.90"], "ttl": 30 }
+}
