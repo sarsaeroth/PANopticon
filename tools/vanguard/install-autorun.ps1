@@ -15,16 +15,24 @@ New-Item -ItemType Directory -Force -Path $dst | Out-Null
 Copy-Item (Join-Path $PSScriptRoot 'precheck.ps1') $dst -Force
 Copy-Item (Join-Path $PSScriptRoot 'diag-vgk.ps1')  $dst -Force -ErrorAction SilentlyContinue
 
-$ps = 'powershell.exe'
-$args = '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File C:\panopticon\precheck.ps1'
-$action  = New-ScheduledTaskAction -Execute $ps -Argument $args
-$trigger = New-ScheduledTaskTrigger -AtLogOn
 # SYSTEM, because the checks read DeviceGuard WMI and the TPM, and because a
 # logon task running as the user would prompt.
 $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
 $settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable
+$trigger   = New-ScheduledTaskTrigger -AtLogOn
 
-Register-ScheduledTask -TaskName 'PANopticonPrecheck' -Action $action -Trigger $trigger `
-    -Principal $principal -Settings $settings -Force | Out-Null
-Write-Host "registered PANopticonPrecheck (at logon, SYSTEM, reports to COM1)"
-Get-ScheduledTask -TaskName 'PANopticonPrecheck' | Select-Object TaskName,State
+# Both reports run at logon. Under TCG a boot costs the better part of an hour,
+# so a boot that reports only half of what we need is an expensive mistake.
+foreach ($t in @(
+    @{ Name='PANopticonPrecheck'; Script='precheck.ps1' },
+    @{ Name='PANopticonDiagVgk';  Script='diag-vgk.ps1' }
+)) {
+    $target = "C:\panopticon\" + $t.Script
+    if (-not (Test-Path $target)) { Write-Host ("skip {0}: {1} not present" -f $t.Name, $target); continue }
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
+        -Argument ("-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File " + $target)
+    Register-ScheduledTask -TaskName $t.Name -Action $action -Trigger $trigger `
+        -Principal $principal -Settings $settings -Force | Out-Null
+    Write-Host ("registered {0} -> {1}" -f $t.Name, $target)
+}
+Get-ScheduledTask -TaskName 'PANopticon*' | Select-Object TaskName,State
