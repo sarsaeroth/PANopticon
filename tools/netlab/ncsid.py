@@ -17,7 +17,7 @@ byte-for-byte, so it is asserted here rather than trusted.
 
 Usage: ncsid.py [--bind ADDR] [--port 80] [--log FILE]
 """
-import argparse, socket, sys, threading, time
+import argparse, os, re, socket, sys, threading, time
 from datetime import datetime, timezone
 
 BODY = b"Microsoft Connect Test"
@@ -31,17 +31,71 @@ ROUTES = {
     "/redirect": (b"", "text/html"),
 }
 
+# Where PUT /upload/<name> lands. This is the guest's way to hand files back:
+# there is no guest-additions channel, no shared folder, and the serial port is
+# too slow for anything but text. The lab network already exists and already
+# goes nowhere, so it is the natural path.
+UPLOAD_DIR = os.environ.get("NETLAB_UPLOAD_DIR",
+                            os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads"))
+
 
 def http_date():
     return datetime.now(timezone.utc).strftime("%a, %d %b %Y %H:%M:%S GMT")
 
 
+def read_headers(conn, first):
+    """Read until the end of headers, returning (text, leftover_body_bytes)."""
+    buf = first
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(8192)
+        if not chunk:
+            break
+        buf += chunk
+    head, _, rest = buf.partition(b"\r\n\r\n")
+    return head.decode("latin-1", "replace"), rest
+
+
+def handle_upload(conn, addr, path, head, body, log):
+    """PUT /upload/<name> -- store the body under UPLOAD_DIR."""
+    raw = path[len("/upload/"):]
+    # Reject rather than sanitise. basename() alone contains traversal -- it
+    # did, in testing -- but it does so by silently writing to a different name
+    # than the one requested, and answering 200 to a request that was not
+    # honoured is worse than refusing it. This writes to the host filesystem,
+    # so the failure mode should be loud.
+    name = raw
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", name) or name in (".", ".."):
+        conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        log(f"{addr[0]} upload rejected bad name {name!r}")
+        return
+    length = 0
+    for h in head.split("\r\n")[1:]:
+        if h.lower().startswith("content-length:"):
+            try:
+                length = int(h.split(":", 1)[1].strip())
+            except ValueError:
+                length = 0
+    while len(body) < length:
+        chunk = conn.recv(65536)
+        if not chunk:
+            break
+        body += chunk
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    dest = os.path.join(UPLOAD_DIR, name)
+    with open(dest, "wb") as fh:
+        fh.write(body[:length] if length else body)
+    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+    log(f"{addr[0]} upload {name} {len(body[:length] if length else body)}b -> {dest}")
+
+
 def handle(conn, addr, log):
-    conn.settimeout(5)
+    conn.settimeout(15)
     try:
-        req = conn.recv(8192).decode("latin-1", "replace")
-        if not req:
+        first = conn.recv(8192)
+        if not first:
             return
+        head, body = read_headers(conn, first)
+        req = head
         line = req.split("\r\n", 1)[0]
         parts = line.split()
         path = parts[1] if len(parts) > 1 else "/"
@@ -49,6 +103,10 @@ def handle(conn, addr, log):
         for h in req.split("\r\n")[1:]:
             if h.lower().startswith("host:"):
                 host = h.split(":", 1)[1].strip()
+
+        if path.startswith("/upload/"):
+            handle_upload(conn, addr, path, head, body, log)
+            return
 
         body, ctype = ROUTES.get(path, (None, None))
         if body is None:
