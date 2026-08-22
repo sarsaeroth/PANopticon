@@ -30,11 +30,20 @@ mkdir -p "$RUN"
 
 netdev_args() {
   local mac="${MAC_ADDR:-52:54:00:12:34:56}"
-  # restrict=on is belt and braces: the namespace already has no route out.
-  # It costs nothing and means a mistake in the namespace setup does not
-  # silently become egress.
+  # NO restrict=on.
+  #
+  # It was here as belt-and-braces and it broke the guest: with restrict=on
+  # SLIRP stops handing out a default gateway and an IPv4 resolver, so Windows
+  # came up with 10.0.2.15, an empty IPv4DefaultGateway and only SLIRP's IPv6
+  # DNS (fec0:0:0:ffff::1-3). NCSI then failed and the tray read "No internet
+  # access" -- exactly the tell this whole exercise exists to remove.
+  #
+  # Containment does not depend on it. The namespace has loopback and nothing
+  # else, so there is no route out whatever SLIRP does; netlab.sh selftest
+  # proves that directly. Belt-and-braces is only worth having when the braces
+  # do not cut off circulation.
   echo "-netdev"
-  echo "user,id=labnet,restrict=on,net=10.0.2.0/24,host=10.0.2.2,guestfwd=tcp:10.0.2.90:80-cmd:nc 127.0.0.1 80"
+  echo "user,id=labnet,net=10.0.2.0/24,host=10.0.2.2,guestfwd=tcp:10.0.2.90:80-cmd:nc 127.0.0.1 80"
   echo "-device"
   echo "e1000,netdev=labnet,mac=$mac"
 }
