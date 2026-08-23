@@ -75,3 +75,38 @@ the loaded-module list.
 That is the difference between bisecting platform attributes one boot at a time —
 which has already cost this session three falsified hypotheses — and asking the
 driver directly what it decided.
+
+## Measured: what vgk actually returns
+
+Read at runtime with `panda/plugins/vgkwatch`, TCG, Windows 10 guest, `vgk`
+staged from the 2026-08-04 corpus and registered boot-start:
+
+```
+DriverEntry will return to 0xfffff8067996fff0
+entry stub at 0xfffff8078332a13c
+init call returned 0x00000001  -> real entry
+*** DriverEntry returned 0xc0000365 ***
+```
+
+Three things follow.
+
+**The protection layer succeeds.** The call at the stub returns `1` — neither
+`0` nor the sentinel `0xd4494e49` — so the stub falls through to `jmp rax` and
+into the real entry. Nothing in the packer's own path refuses. The intuitive
+story, that an anti-cheat noticed the VM and bailed early, is wrong here.
+
+**The refusal is the driver's own, and deliberate.** `0xC0000365` is
+`STATUS_FAILED_DRIVER_ENTRY`, which is what the SCM maps to Win32 647. The
+driver runs, decides, and answers.
+
+**It declines to say why.** `STATUS_FAILED_DRIVER_ENTRY` is the generic "init
+failed" code. A driver that could not find a device, or objected to the
+platform, or failed a signature check has more specific statuses available and
+did not use one. The absence of information is the design.
+
+So the reason cannot be read off the status; it has to be traced. What makes
+that tractable now is that the same instrument gives the load base each run
+(`0xfffff8078332a13c` minus the static RVA `0x3dea13c`), so blocks executed
+inside the image can be mapped back to file offsets for static analysis, even
+though KASLR moves the base every boot -- it did, across three runs:
+`0xfffff80225750000`, `0xfffff8065f082000`, `0xfffff8078311e000`.
