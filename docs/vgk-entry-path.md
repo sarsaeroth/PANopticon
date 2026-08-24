@@ -110,3 +110,49 @@ that tractable now is that the same instrument gives the load base each run
 inside the image can be mapped back to file offsets for static analysis, even
 though KASLR moves the base every boot -- it did, across three runs:
 `0xfffff80225750000`, `0xfffff8065f082000`, `0xfffff8078311e000`.
+
+## What runs before it refuses
+
+Traced with `vgkwatch`'s in-image ring buffer (last 192 RVAs before the
+return), load base `0xfffff807479d0000`:
+
+**95,172 blocks execute inside the image** before `DriverEntry` answers. This is
+not an early bail — the driver does substantial work and then declines.
+
+**All of it is in `.grfn1`**, the 62 MB protected body. Nothing in the trace
+falls in `.text`, `.riot0` or `.riot1`.
+
+**The shape is a sequential page sweep.** Runs such as
+
+```
+029f9000 029f9808 029f9ffe 029fa002 029fa7ec 029fafb1 029faffe 029fb001
+```
+
+walk forward across consecutive page boundaries — blocks ending at `0xffe`/`0xffd`
+and resuming at `0x001`/`0x002` — and the pattern repeats in roughly six
+separate regions (`0x012c0…`, `0x029f7…`, `0x02b74…`, `0x037d2…`, `0x03a96…`,
+`0x00cd7…`). Something is walking linearly through the image: an integrity
+check over itself, or lazy decryption of those regions. Distinguishing the two
+is the next question worth asking.
+
+**The tail is an ordinary epilogue**, not the decision:
+
+```
+0x4261ac   restore r8/r10/r15/r13/r9/rbp/rdi/r11 from a 0x230-byte frame
+0x426219   push [rsp+0x1f0] ; popfq        restore flags
+0x426221   lea rsp,[rsp+0x230] ; jmp 0x277243
+0x277243   add rsp,0x20 ; pop rbp ; ret    <- returns 0xC0000365
+```
+
+with opaque-predicate padding around it (`test rbp, r8` / `jno` to the next
+instruction, a dead `pcmpestri`).
+
+## The status is synthesized, not stored
+
+`0xC0000365` appears **zero times** in the 68 MB file as a little-endian dword.
+The value the driver returns is computed at runtime rather than embedded.
+
+That is worth stating plainly because it forecloses the cheap approach: there is
+no constant to search for, so the decision site cannot be found statically by
+grep, and MBA is doing what it is designed to do. Locating it requires narrowing
+the trace, not searching the file.
