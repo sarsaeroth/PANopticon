@@ -79,7 +79,7 @@ def build(secs, ib, leaders, max_insn=96, window=2048):
         raw, nm = read_at(secs, rva, window)
         if not raw:
             continue
-        insns, term, targets = [], None, []
+        insns, term, targets, callee = [], None, [], None
         for i in md.disasm(raw, ib + rva):
             cur = i.address - ib
             # Stop before another leader only when it is adjacent-ish; a distant
@@ -108,8 +108,13 @@ def build(secs, ib, leaders, max_insn=96, window=2048):
                 break
             if m == 'call':
                 nxt = cur + i.size
-                term = 'call' if ops.startswith('0x') else 'call_indirect'
-                targets = [nxt]
+                if ops.startswith('0x'):
+                    term = 'call'
+                    callee = int(ops, 16) - ib
+                else:
+                    term = 'call_indirect'
+                    callee = None
+                targets = [nxt]           # control returns here
                 break
             if len(insns) >= max_insn:
                 term = 'no_terminator'      # suspect: probably decoding filler
@@ -117,7 +122,7 @@ def build(secs, ib, leaders, max_insn=96, window=2048):
                 break
         if insns:
             blocks[rva] = {'insns': insns, 'term': term or 'undecoded',
-                           'targets': targets, 'sec': nm}
+                           'targets': targets, 'sec': nm, 'callee': callee}
     return blocks
 
 
@@ -145,6 +150,7 @@ def collapse(blocks):
             blk['insns'] = blk['insns'] + nxt['insns']
             blk['term'] = nxt['term']
             blk['targets'] = nxt['targets']
+            blk['callee'] = nxt.get('callee')
             gone.add(tgt)
             changed = True
         if rounds > 64:

@@ -118,3 +118,53 @@ what can be fed to it.
 
 Only after those does the existing simplification and verification machinery
 become the bottleneck again.
+
+---
+
+## Negative result: function recovery does not apply here
+
+Grouping the 7,536 collapsed blocks into functions, using direct `call` targets
+as entries and walking to `ret`:
+
+| | |
+|---|---:|
+| function entries (direct call targets) | 948 |
+| blocks assigned to a function | **1,525 (20.2%)** |
+| blocks unassigned | 6,011 (79.8%) |
+| median function size | **1 block** (p99 = 1) |
+| functions with 2 or more blocks | 118 |
+
+This is not a tuning problem. **The obfuscator has dismantled the call/ret
+abstraction**, so the entities the method looks for are not present. Observed
+directly at `0x42617b`:
+
+```
+lea rax, [rip + 8]
+push qword ptr [rsp + 0x228]
+ret
+```
+
+That `ret` is a computed jump — it returns to an address the code just pushed.
+Any traversal that treats `ret` as a function boundary stops there, which is why
+the median recovered "function" is a single block. Add 409 indirect jumps and 83
+indirect calls with no static target and four fifths of the graph is
+unreachable by this route.
+
+### What this changes
+
+Not much, once stated plainly: **slicing never needed functions.** `slice.py`
+enumerates paths from an address to a terminal and reads off `(guard, value)`
+pairs. It needs a *region*, and the region we care about is "the code that
+computes this value", not "the function this belongs to".
+
+The trace supplies exactly that. Execution order bounds a region far better than
+a call graph does on code where `call` and `ret` are not calls and returns.
+
+So the next step is **execution-order slicing**: take the sequence of executed
+blocks, window backwards from the point of interest, and slice that window. It
+needs block execution order, which the coverage bitmap deliberately discards.
+The patched plugin now writes `vgkwatch-blocks.txt` — start and size, appended
+in execution order — which supplies both the ordering this needs and the block
+extents that resolve the 2,806 ambiguous `no_terminator` blocks.
+
+One run produces both. Function recovery is abandoned, not deferred.
