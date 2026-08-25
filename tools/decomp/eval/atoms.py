@@ -65,6 +65,23 @@ def _span(toks, k):
 def abstract(expr, unsupported=('>>',)):
     """Return (rewritten_expr, {atom_name: original_text})."""
     mapping, n = {}, 0
+
+    # `&v0` is the ADDRESS of a stack local -- an opaque runtime value, not an
+    # operator and not an unresolved temporary. It appears throughout real
+    # decompiled code (vgk's prologue computes __security_cookie ^ rsp, which
+    # renders as `47936899621426 ^ &v0`). Abstracting it lets the surrounding
+    # arithmetic simplify normally.
+    def _addr_atom(m):
+        nonlocal n
+        text = m.group(0)
+        name = next((k for k, v in mapping.items() if v == text), None)
+        if name is None:
+            name = f'p{n}'
+            n += 1
+            mapping[name] = text
+        return name
+
+    expr = re.sub(r'&\s*[A-Za-z_]\w*', _addr_atom, expr)
     changed = True
     while changed:
         changed = False

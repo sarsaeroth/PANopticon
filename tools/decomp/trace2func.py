@@ -46,10 +46,36 @@ def fetch(proj, ib, rva, n):
         return b''
 
 
+def materialise_rip(proj, ib, insn):
+    """`mov r64, [rip+disp]` -> `movabs r64, <bytes at that address>`.
+
+    Returns encoded bytes, or None when the shape is not handled.
+    """
+    import re as _re
+    m = _re.match(r'^(r[a-z0-9]+), qword ptr \[rip ([+-]) (0x[0-9a-f]+)\]$',
+                  insn.op_str)
+    if not m or insn.mnemonic != 'mov':
+        return None
+    reg, sign, disp = m.group(1), m.group(2), int(m.group(3), 16)
+    tgt = insn.address + insn.size + (disp if sign == '+' else -disp)
+    try:
+        val = int.from_bytes(proj.loader.memory.load(tgt, 8), 'little')
+    except Exception:
+        return None
+    # REX.W + B8+rd  imm64   (movabs)
+    order = ['rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi',
+             'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15']
+    if reg not in order:
+        return None
+    n = order.index(reg)
+    rex = 0x48 | (1 if n >= 8 else 0)
+    return bytes([rex, 0xB8 + (n & 7)]) + val.to_bytes(8, 'little')
+
+
 def linearise(proj, ib, window, keep_calls=False):
     """Concatenate block bodies with their terminating branches removed."""
     md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
-    out, dropped, kept = bytearray(), 0, 0
+    out, dropped, kept, matted = bytearray(), 0, 0, 0
     for rva, size in window:
         raw = fetch(proj, ib, rva, size if size else 64)
         if not raw:
@@ -62,15 +88,27 @@ def linearise(proj, ib, window, keep_calls=False):
                 else:
                     dropped += 1
                 continue
-            # RIP-relative operands would resolve against the new layout, not
-            # the original image, so they are dropped rather than silently
-            # rewritten to point at garbage.
+            # RIP-relative operands resolve against the ORIGINAL image, not the
+            # new layout, so they cannot be copied verbatim. Dropping them loses
+            # real data -- the vgk prologue's `mov rax,[rip-0x290538]` is the
+            # __security_cookie load, and without it the decompiler emitted
+            # `return v2 ^ &v0` with v2 never assigned.
+            #
+            # Where the target is readable in the image, materialise it as an
+            # immediate instead. Note this freezes the value AT REST: for
+            # runtime-initialised data such as the cookie, that is a placeholder
+            # and the recovered expression is structurally right but not
+            # value-accurate.
             if 'rip' in i.op_str:
-                dropped += 1
+                mat = materialise_rip(proj, ib, i)
+                if mat:
+                    out += mat; kept += 1; matted += 1
+                else:
+                    dropped += 1
                 continue
             out += i.bytes
             kept += 1
-    return bytes(out), kept, dropped
+    return bytes(out), kept, dropped, matted
 
 
 def main():
@@ -99,10 +137,10 @@ def main():
     win = seq[max(0, end - a.window):end]
 
     ib, proj = load(a.image, a.base)
-    code, kept, dropped = linearise(proj, ib, win)
+    code, kept, dropped, matted = linearise(proj, ib, win)
     print(f'{a.blocks}: {len(seq):,} blocks; window {len(win)}')
-    print(f'  linearised: {kept:,} instructions kept, {dropped:,} dropped '
-          f'(branches and rip-relative), {len(code):,} bytes')
+    print(f'  linearised: {kept:,} kept ({matted:,} rip-relative materialised),'
+          f' {dropped:,} dropped, {len(code):,} bytes')
     if not code:
         raise SystemExit('nothing left after linearising')
 

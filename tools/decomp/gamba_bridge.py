@@ -23,6 +23,7 @@ for n in ('angr', 'cle', 'pyvex', 'claripy'):
 import angr
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'eval'))
 from casts import rewrite as rewrite_casts, UnsupportedCast
+from atoms import abstract as abstract_atoms, concretize as concretize_atoms
 
 GAMBA = os.environ.get(
     'GAMBA_SRC', '/home/pgclark/PANopticon/vendor/gamba/src/simplify_general.py')
@@ -73,7 +74,10 @@ def inline(c_text):
         raise SystemExit('no return statement found -- not a straight-line body')
     for name, val in reversed(assigns):
         ret = re.sub(rf'\b{name}\b', f'({val})', ret)
-    if re.search(r'\bv\d+\b', ret):
+    # `&v0` is a stack address, not an unresolved temporary -- exclude it
+    # before deciding the inlining failed.
+    probe = re.sub(r'&\s*[A-Za-z_]\w*', '', ret)
+    if re.search(r'\bv\d+\b', probe):
         raise SystemExit(f'unresolved temporaries remain: {ret[:120]}')
     return ret
 
@@ -150,7 +154,12 @@ def main():
     print(f'{a.binary}:{a.func}')
     print(f'  decompiled+inlined : {len(expr)} chars')
 
-    out, dt = gamba(expr, a.bits)
+    # Abstract what GAMBA's grammar cannot express (>>, &stack_local) into
+    # fresh variables, simplify around them, then substitute back.
+    absexpr, amap = abstract_atoms(expr)
+    out, dt = gamba(absexpr, a.bits)
+    if out is not None:
+        out = concretize_atoms(out, amap)
     if out is None:
         print(f'  GAMBA: no result in {dt:.0f}s')
         return 1
