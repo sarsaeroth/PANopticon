@@ -34,6 +34,18 @@ def main():
     ap.add_argument('--min-size', type=int, default=16)
     ap.add_argument('--timeout', type=float, default=25.0)
     ap.add_argument('--limit', type=int, default=0)
+    ap.add_argument('--chunk', type=int, default=0,
+                    help='split the section into N-byte windows and build a CFG '
+                         'per window. A 77 MB section defeats CFGFast even '
+                         'without complete-scan -- vgc .grfn1 reached 6.5 GB in '
+                         '32 minutes with nothing emitted -- while an 8 MB '
+                         'window behaves like the 6.7 MB .riot1 that worked.')
+    ap.add_argument('--no-complete-scan', action='store_true',
+                    help='skip force_complete_scan. It brute-forces every byte '
+                         'as a potential instruction, which is affordable on a '
+                         '6.7 MB section and not on a 77 MB one -- vgc .grfn1 '
+                         'reached 6.6 GB in 36 minutes without emitting a '
+                         'single function.')
     a = ap.parse_args()
 
     os.makedirs(a.out, exist_ok=True)
@@ -55,17 +67,28 @@ def main():
     va = ib + sec.VirtualAddress
     print(f'{a.image} {a.section}: {len(data):,} bytes at {va:#x}')
 
-    with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as tf:
-        tf.write(data)
+    chunk = a.chunk if a.chunk else len(data)
+    nchunks = (len(data) + chunk - 1) // chunk
+    if nchunks > 1:
+        print(f'  splitting into {nchunks} window(s) of {chunk:,} bytes')
+    grand_ok = grand_fail = 0
+    for ci in range(nchunks):
+      off = ci * chunk
+      part = data[off:off + chunk]
+      part_va = va + off
+      with tempfile.NamedTemporaryFile(suffix='.bin', delete=False) as tf:
+        tf.write(part)
         blob = tf.name
-    try:
+      try:
         t = time.time()
         proj = angr.Project(blob, main_opts={
             'backend': 'blob', 'arch': 'AMD64',
-            'base_addr': va, 'entry_point': va,
+            'base_addr': part_va, 'entry_point': part_va,
         }, auto_load_libs=False)
-        cfg = proj.analyses.CFGFast(normalize=True, force_complete_scan=True)
-        print(f'  CFG in {time.time()-t:.1f}s -> {len(proj.kb.functions):,} functions')
+        cfg = proj.analyses.CFGFast(normalize=True,
+                                    force_complete_scan=not a.no_complete_scan)
+        print(f'  [{ci+1}/{nchunks}] {part_va:#x} CFG in {time.time()-t:.1f}s '
+              f'-> {len(proj.kb.functions):,} functions', flush=True)
 
         funcs = [f for f in proj.kb.functions.values() if f.size >= a.min_size]
         funcs.sort(key=lambda f: f.size)          # smallest first: coverage
@@ -107,9 +130,10 @@ def main():
                 print(f'    {i+1:,}/{len(funcs):,} ok={ok:,} fail={fail:,} '
                       f'{(i+1)/max(time.time()-t0,0.01):.1f} fn/s', flush=True)
         json.dump(done, open(state_path, 'w'))
-        print(f'\n  decompiled {ok:,}, {fail:,} failed')
-    finally:
+        grand_ok += ok; grand_fail += fail
+      finally:
         os.unlink(blob)
+    print(f'\n  decompiled {grand_ok:,}, {grand_fail:,} failed')
     return 0
 
 

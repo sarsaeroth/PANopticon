@@ -15,5 +15,12 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/vanguard"
 cp "$SRC"/*.exe "$SRC"/*.sys "$SRC"/*.dll "$SRC"/*.ico "$WORK/vanguard/" 2>/dev/null || true
 cp "$HERE/stage-vanguard.ps1" "$WORK/"
+# The autorun scripts must ride along, or install-autorun.ps1 has nothing to
+# copy. try-vgc.ps1 in particular is what starts the user-mode client -- the
+# only path that makes vgc/vgm decrypt themselves, and its absence is why the
+# first runtime capture found no unpacked user-mode code.
+for f in install-autorun.ps1 precheck.ps1 diag-vgk.ps1 try-vgc.ps1 collect-logs.ps1; do
+  cp "$HERE/$f" "$WORK/" 2>/dev/null || true
+done
 genisoimage -quiet -J -r -V VGSTAGE -o "$OUT" "$WORK"
 echo "$OUT ($(du -h "$OUT" | cut -f1), $(ls "$WORK/vanguard" | wc -l) binaries)"
