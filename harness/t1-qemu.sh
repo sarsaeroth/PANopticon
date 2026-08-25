@@ -207,6 +207,11 @@ ARGS=(
   -chardev socket,id=chrtpm,path="$STATE/swtpm.sock"
   -tpmdev emulator,id=tpm0,chardev=chrtpm
   -device tpm-crb,tpmdev=tpm0
+  # Backs QMP dump-guest-memory format=win-dmp (a WinDbg-native crash dump).
+  # Necessary but not sufficient: the guest must also publish the vmcoreinfo
+  # ELF note, which on Windows comes from the virtio-win fwcfg driver. Without
+  # that driver the device is inert and win-dmp still fails; elf/kdump-raw work.
+  -device vmcoreinfo
   -display none
   -serial file:"$STATE/serial.log"
   -qmp unix:"$STATE/qmp.sock",server=on,wait=off

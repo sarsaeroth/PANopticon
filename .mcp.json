@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "windbg": {
+      "command": "/mnt/c/tools/venv/Scripts/mcp-windbg.exe",
+      "args": [
+        "--symbols-path",
+        "srv*C:\\symbols*https://msdl.microsoft.com/download/symbols",
+        "--timeout",
+        "180"
+      ]
+    }
+  }
+}
