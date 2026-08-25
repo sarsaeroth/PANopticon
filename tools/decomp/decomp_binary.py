@@ -11,7 +11,7 @@ interrupted run should not start over.
 
     decomp_binary.py uninstall.exe --out out/uninstall
 """
-import argparse, json, logging, os, time, traceback
+import argparse, json, logging, os, signal, time, traceback
 
 for n in ('angr', 'cle', 'pyvex', 'claripy'):
     logging.getLogger(n).setLevel(logging.CRITICAL)
@@ -62,7 +62,11 @@ def main():
 
     funcs = [f for f in proj.kb.functions.values()
              if f.size >= a.min_size and not f.is_plt and not f.is_simprocedure]
-    funcs.sort(key=lambda f: -f.size)
+    # Smallest first. Largest-first front-loads the slowest functions and
+    # starves coverage: vgtray's median function takes 1.69s against
+    # vgk-plain's 0.04s, so ordering decides whether a run yields thousands of
+    # functions or hundreds. Giants still get processed, just last.
+    funcs.sort(key=lambda f: f.size)
     if a.limit:
         funcs = funcs[:a.limit]
     print(f'decompiling {len(funcs):,} functions '
@@ -77,6 +81,13 @@ def main():
             continue
         path = os.path.join(a.out, f'{f.addr:#x}.c')
         started = time.time()
+        # The --timeout argument existed but was never enforced, so a single
+        # pathological function could burn 25s+ with nothing to show. 12% of
+        # vgtray's functions exceed 5s and dominated the run.
+        def _bail(signum, frame):
+            raise TimeoutError('decompiler timeout')
+        old = signal.signal(signal.SIGALRM, _bail)
+        signal.setitimer(signal.ITIMER_REAL, a.timeout)
         try:
             d = proj.analyses.Decompiler(f, cfg=cfg.model)
             if d.codegen and d.codegen.text:
@@ -93,6 +104,9 @@ def main():
         except Exception as e:
             done[key] = {'size': f.size, 'error': f'{type(e).__name__}'}
             fail += 1
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, old)
         if (i + 1) % 20 == 0:
             json.dump(done, open(state_path, 'w'))
             rate = (i + 1 - skipped) / max(time.time() - t0, 0.01)
