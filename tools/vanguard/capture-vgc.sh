@@ -21,7 +21,10 @@
 # and NCSI responders, no route out), but the decision to run it is deliberate
 # and is not made by this script's default.
 set -u
-cd "$(dirname "$0")/.."
+# tools/vanguard/ -> repo root is two levels up, not one. Getting this
+# wrong made netlab.sh resolve to tools/tools/netlab/netlab.sh and the
+# guest never booted, while the script slept 2400s waiting to dump it.
+cd "$(dirname "$0")/../.."
 
 CONFIRM=0
 DUMP_AFTER=180
