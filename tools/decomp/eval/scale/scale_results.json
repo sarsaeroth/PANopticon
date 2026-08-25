@@ -1,0 +1,9 @@
+{
+ "g_8": {
+  "decomp": "0.1s",
+  "expr": "731",
+  "gamba": "63.6s",
+  "out": "618",
+  "verdict": "RECOVERED"
+ }
+}

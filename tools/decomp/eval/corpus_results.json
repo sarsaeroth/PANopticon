@@ -1,0 +1,470 @@
+{
+ "antialias/t_arith": [
+  "recovered",
+  "52->38 ch"
+ ],
+ "antialias/t_mul": [
+  "recovered",
+  "22->15 ch"
+ ],
+ "antialias/t_shift": [
+  "recovered",
+  "30->28 ch, 2 atom(s)"
+ ],
+ "antialias/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "antialias/t_nested": [
+  "recovered",
+  "sliced: 3 paths, 3 verified"
+ ],
+ "antialias/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "antialias/t_bitops": [
+  "recovered",
+  "7->5 ch"
+ ],
+ "antialias/t_width": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "antialias/t_const": [
+  "recovered",
+  "15->13 ch"
+ ],
+ "antibranch/t_arith": [
+  "recovered",
+  "52->38 ch"
+ ],
+ "antibranch/t_mul": [
+  "recovered",
+  "22->15 ch"
+ ],
+ "antibranch/t_shift": [
+  "recovered",
+  "30->28 ch, 2 atom(s)"
+ ],
+ "antibranch/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "antibranch/t_nested": [
+  "recovered",
+  "sliced: 3 paths, 3 verified"
+ ],
+ "antibranch/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "antibranch/t_bitops": [
+  "recovered",
+  "7->5 ch"
+ ],
+ "antibranch/t_width": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "antibranch/t_const": [
+  "recovered",
+  "15->13 ch"
+ ],
+ "arith_lit/t_arith": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "arith_lit/t_mul": [
+  "recovered",
+  "524->65 ch"
+ ],
+ "arith_lit/t_shift": [
+  "recovered",
+  "43->28 ch, 2 atom(s)"
+ ],
+ "arith_lit/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "arith_lit/t_nested": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "arith_lit/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "arith_lit/t_bitops": [
+  "recovered",
+  "7->5 ch"
+ ],
+ "arith_lit/t_width": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "arith_lit/t_const": [
+  "recovered",
+  "41->13 ch"
+ ],
+ "encodearith/t_arith": [
+  "recovered",
+  "1075->144 ch"
+ ],
+ "encodearith/t_mul": [
+  "recovered",
+  "872->65 ch"
+ ],
+ "encodearith/t_shift": [
+  "recovered",
+  "76->28 ch, 2 atom(s)"
+ ],
+ "encodearith/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "encodearith/t_nested": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "encodearith/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "encodearith/t_bitops": [
+  "recovered",
+  "7->5 ch"
+ ],
+ "encodearith/t_width": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "encodearith/t_const": [
+  "recovered",
+  "15->13 ch"
+ ],
+ "encodedata/t_arith": [
+  "recovered",
+  "52->38 ch"
+ ],
+ "encodedata/t_mul": [
+  "recovered",
+  "22->15 ch"
+ ],
+ "encodedata/t_shift": [
+  "recovered",
+  "30->28 ch, 2 atom(s)"
+ ],
+ "encodedata/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "encodedata/t_nested": [
+  "recovered",
+  "sliced: 3 paths, 3 verified"
+ ],
+ "encodedata/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "encodedata/t_bitops": [
+  "recovered",
+  "7->5 ch"
+ ],
+ "encodedata/t_width": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "encodedata/t_const": [
+  "recovered",
+  "15->13 ch"
+ ],
+ "encodeliterals/t_arith": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "encodeliterals/t_mul": [
+  "recovered",
+  "22->15 ch"
+ ],
+ "encodeliterals/t_shift": [
+  "recovered",
+  "30->28 ch, 2 atom(s)"
+ ],
+ "encodeliterals/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "encodeliterals/t_nested": [
+  "recovered",
+  "sliced: 3 paths, 3 verified"
+ ],
+ "encodeliterals/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "encodeliterals/t_bitops": [
+  "recovered",
+  "7->5 ch"
+ ],
+ "encodeliterals/t_width": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "encodeliterals/t_const": [
+  "recovered",
+  "15->13 ch"
+ ],
+ "flatten/t_arith": [
+  "recovered",
+  "52->38 ch"
+ ],
+ "flatten/t_mul": [
+  "recovered",
+  "22->15 ch"
+ ],
+ "flatten/t_shift": [
+  "recovered",
+  "30->28 ch, 2 atom(s)"
+ ],
+ "flatten/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "flatten/t_nested": [
+  "recovered",
+  "sliced: 3 paths, 3 verified"
+ ],
+ "flatten/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "flatten/t_bitops": [
+  "recovered",
+  "7->5 ch"
+ ],
+ "flatten/t_width": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "flatten/t_const": [
+  "recovered",
+  "15->13 ch"
+ ],
+ "flatten_arith/t_arith": [
+  "recovered",
+  "395->99 ch"
+ ],
+ "flatten_arith/t_mul": [
+  "recovered",
+  "253->65 ch"
+ ],
+ "flatten_arith/t_shift": [
+  "recovered",
+  "30->28 ch, 2 atom(s)"
+ ],
+ "flatten_arith/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "flatten_arith/t_nested": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "flatten_arith/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "flatten_arith/t_bitops": [
+  "recovered",
+  "7->5 ch"
+ ],
+ "flatten_arith/t_width": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "flatten_arith/t_const": [
+  "recovered",
+  "15->13 ch"
+ ],
+ "opaque/t_arith": [
+  "recovered",
+  "52->38 ch"
+ ],
+ "opaque/t_mul": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "opaque/t_shift": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "opaque/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "opaque/t_nested": [
+  "recovered",
+  "sliced: 4 paths, 4 verified"
+ ],
+ "opaque/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "opaque/t_bitops": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "opaque/t_width": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "opaque/t_const": [
+  "recovered",
+  "15->13 ch"
+ ],
+ "opaque_arith/t_arith": [
+  "recovered",
+  "827->103 ch"
+ ],
+ "opaque_arith/t_mul": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "opaque_arith/t_shift": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "opaque_arith/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "opaque_arith/t_nested": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "opaque_arith/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "opaque_arith/t_bitops": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "opaque_arith/t_width": [
+  "refused",
+  "control flow; no returning path"
+ ],
+ "opaque_arith/t_const": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "split/t_arith": [
+  "recovered",
+  "52->38 ch"
+ ],
+ "split/t_mul": [
+  "recovered",
+  "22->15 ch"
+ ],
+ "split/t_shift": [
+  "recovered",
+  "30->28 ch, 2 atom(s)"
+ ],
+ "split/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "split/t_nested": [
+  "recovered",
+  "sliced: 3 paths, 3 verified"
+ ],
+ "split/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "split/t_bitops": [
+  "recovered",
+  "7->5 ch"
+ ],
+ "split/t_width": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "split/t_const": [
+  "recovered",
+  "15->13 ch"
+ ],
+ "virt_arith/t_arith": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virt_arith/t_mul": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virt_arith/t_shift": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virt_arith/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "virt_arith/t_nested": [
+  "recovered",
+  "sliced: 4 paths, 4 verified"
+ ],
+ "virt_arith/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virt_arith/t_bitops": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virt_arith/t_width": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virt_arith/t_const": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virtualize/t_arith": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virtualize/t_mul": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virtualize/t_shift": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virtualize/t_pred": [
+  "recovered",
+  "sliced: 2 paths, 2 verified"
+ ],
+ "virtualize/t_nested": [
+  "recovered",
+  "sliced: 4 paths, 4 verified"
+ ],
+ "virtualize/t_loop": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virtualize/t_bitops": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virtualize/t_width": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ],
+ "virtualize/t_const": [
+  "recovered",
+  "sliced: 1 paths, 1 verified"
+ ]
+}
