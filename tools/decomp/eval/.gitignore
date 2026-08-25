@@ -1,0 +1,8 @@
+# Build outputs. The generated obf_*.c ARE committed on purpose: Tigress
+# randomises, so regenerating produces a different corpus and the measured
+# rates would no longer refer to anything.
+*.o
+a.out
+antidis/check
+packed/packed
+packed/payload.bin
