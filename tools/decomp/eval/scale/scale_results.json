@@ -1,9 +1,52 @@
 {
  "g_8": {
   "decomp": "0.1s",
-  "expr": "731",
-  "gamba": "63.6s",
-  "out": "618",
+  "expr": "331",
+  "gamba": "4.4s",
+  "out": "65",
+  "peak_child_mb": 118,
+  "stmts": 4,
+  "unsimplified": 0,
+  "verdict": "RECOVERED"
+ },
+ "g_32": {
+  "decomp": "0.1s",
+  "expr": "361",
+  "gamba": "6.4s",
+  "out": "129",
+  "peak_child_mb": 124,
+  "stmts": 18,
+  "unsimplified": 0,
+  "verdict": "RECOVERED"
+ },
+ "g_128": {
+  "decomp": "0.5s",
+  "expr": "360",
+  "gamba": "25.4s",
+  "out": "241",
+  "peak_child_mb": 145,
+  "stmts": 59,
+  "unsimplified": 0,
+  "verdict": "RECOVERED"
+ },
+ "g_512": {
+  "decomp": "1.5s",
+  "expr": "432",
+  "gamba": "65.6s",
+  "out": "275",
+  "peak_child_mb": 170,
+  "stmts": 154,
+  "unsimplified": 0,
+  "verdict": "RECOVERED"
+ },
+ "g_2048": {
+  "decomp": "9.9s",
+  "expr": "503",
+  "gamba": "386.3s",
+  "out": "284",
+  "peak_child_mb": 340,
+  "stmts": 895,
+  "unsimplified": 0,
   "verdict": "RECOVERED"
  }
 }
