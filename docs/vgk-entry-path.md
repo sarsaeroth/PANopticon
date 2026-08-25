@@ -156,3 +156,56 @@ That is worth stating plainly because it forecloses the cheap approach: there is
 no constant to search for, so the decision site cannot be found statically by
 grep, and MBA is doing what it is designed to do. Locating it requires narrowing
 the trace, not searching the file.
+
+## The full section map, recovered from guest memory
+
+Taken from a physical-memory dump of the guest after `DriverEntry` returned
+`0xC0000365` (see `docs/windbg-setup.md` for how). Volatility lists `vgk.sys` in
+**unloaded** modules at base `0xfffff807479d0000`, and two copies of its PE
+header survive in freed-but-not-yet-reused pages:
+
+- one with `ImageBase 0x140000000` — unrelocated, the file-cache copy
+- one with `ImageBase 0xfffff807479d0000` — **relocated to the load address**,
+  i.e. the header of the image that actually ran
+
+Both agree on `SizeOfImage 0x4419000` and `TimeDateStamp 0x6a72aebb`, matching
+the Aug-2026 build (`vanguard/binaries/2026-08-04/vgk.sys`).
+
+| Section | VSize | RVA | RawSize | Chars |
+|---|---|---|---|---|
+| `.text` | `f3065` | `1000` | `f3200` | `68000060` |
+| *(unnamed)* | `1000` | `f5000` | `1000` | `68000060` |
+| `_ENTROPY` | `40` | `f6000` | `200` | `68000060` |
+| `.rdata` | `dcf0` | `f7000` | `de00` | `48000040` |
+| `.data` | `37598` | `105000` | `4400` | `c8000040` |
+| `.pdata` | `2fa0` | `13d000` | `3000` | `48000040` |
+| `.NT` | `6000` | `140000` | `6000` | `c8000040` |
+| `.edata` | `4d` | `146000` | `200` | `40000040` |
+| `INIT` | `ff8` | `147000` | `1000` | `c8000040` |
+| `.stub0` | `3f2f4` | `148000` | `3f400` | `68000060` |
+| `.riot2` | `4f0` | `188000` | `600` | `42000040` |
+| `.rsrc` | `5dac` | `189000` | `5e00` | `42000040` |
+| `.grfn1` | `3bad818` | `18f000` | `3bada00` | `60000060` |
+| `.riot0` | `7a000` | `3d3d000` | `79600` | `c0000040` |
+| `.riot1` | `661000` | `3db7000` | `660600` | `60000060` |
+| `.reloc` | `1000` | `4418000` | `600` | `42000040` |
+
+Two things this settles:
+
+1. **The entry lands in `.riot1`.** `.riot1` spans RVA `0x3db7000`–`0x4418000`,
+   which contains the entry `0x3dea13c` the vgkwatch plugin keys on. The
+   unobfuscated stub lives in the last executable section, not the first.
+2. **`.riot0` is the only large RW section** (`c0000040`, 0x7a000) and sits
+   directly below `.riot1`. It is the natural candidate for unpack scratch or
+   decrypted-state storage, and worth watching during the page-sweep.
+
+An unnamed executable section at RVA `f5000` and a 64-byte `_ENTROPY` section
+both sit immediately after `.text`; neither has been examined yet.
+
+### What the dump does *not* settle
+
+The first 64 bytes of `.grfn1` as they appear on disk occur **zero** times in the
+4 GiB dump. That is consistent with in-place decryption during the sequential
+page-sweep — but equally consistent with those pages having been freed on unload
+and reused. A post-failure dump cannot tell the two apart. Deciding it requires
+dumping while the driver is still loaded (`pan-e2s`).
