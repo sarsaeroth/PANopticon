@@ -96,15 +96,25 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('image')
     ap.add_argument('--section', default='.grfn1')
-    ap.add_argument('--seed', action='append', required=True,
+    ap.add_argument('--seed', action='append', default=[],
                     help='RVA to seed from (hex ok); repeatable')
+    ap.add_argument('--seeds-file',
+                    help='file of RVAs, one per line -- 6k seeds do not fit in argv')
     ap.add_argument('--budget', type=int, default=5000)
     a = ap.parse_args()
 
     pe, data, base, ib = load(a.image, a.section)
-    seeds = [ib + int(s, 0) for s in a.seed]
+    raw = list(a.seed)
+    if a.seeds_file:
+        raw += [ln.strip() for ln in open(a.seeds_file) if ln.strip()]
+    if not raw:
+        raise SystemExit('need --seed or --seeds-file')
+    seeds = [ib + int(x, 0) for x in raw]
     print(f'{a.section}: {len(data):,} bytes at {base - ib:#x}')
-    print(f'seeds: {", ".join(hex(s - ib) for s in seeds)}')
+    if len(seeds) <= 6:
+        print(f'seeds: {", ".join(hex(s - ib) for s in seeds)}')
+    else:
+        print(f'seeds: {len(seeds):,} (from {a.seeds_file})')
 
     found, stats = descend(data, base, seeds, a.budget)
     if not found:

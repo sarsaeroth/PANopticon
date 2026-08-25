@@ -72,3 +72,57 @@ executed inside the vgk image.
 The practical consequence: **static disassembly of `.grfn1` cannot be trusted**,
 and any decompilation that starts from a linear or naive recursive sweep starts
 from fiction. Whatever else the pipeline does there has to be trace-anchored.
+
+---
+
+## Correction: the technique is real but localised, not pervasive
+
+An earlier version of this document concluded that "static disassembly of
+`.grfn1` cannot be trusted" and that a linear sweep misses about one
+instruction in five. **That was measured on a 34-instruction sample chosen at a
+known-obfuscated epilogue, and it does not generalise.**
+
+With a real execution trace in hand, the measurement is very different.
+`vgkwatch` recorded 6,138 executed block starts in `.grfn1`. Seeding recursive
+descent from all of them and following control flow to a 400,000-instruction
+budget:
+
+| | |
+|---|---:|
+| instructions reachable from executed seeds | 400,000 (budget-capped) |
+| also found by a linear sweep | 399,952 |
+| missed by the sweep | **48** |
+| sweep recall | **100.0%** |
+
+So the carrier-in-an-immediate construct is genuine — it is verified byte for
+byte at `0x42618d`, and the hidden `jmp` reaches the epilogue reached by tracing
+— but it is **rare**. It appears at specific sites rather than throughout the
+section, and the bulk of executed `.grfn1` code disassembles linearly without
+incident.
+
+Two caveats on the new number as well. Descent follows both arms of every
+conditional, so "reachable from executed seeds" is a superset of "executed" —
+it includes paths never taken. And the run hit its budget rather than
+terminating, so this is not complete coverage of even the reachable set.
+
+### What actually matters instead
+
+The trace produced a far more consequential number than the disassembly-accuracy
+one:
+
+| section | executed blocks | size | covered |
+|---|---:|---:|---:|
+| `.grfn1` | 6,138 | 62,577,152 | **0.0098%** |
+| `.riot1` | 5,427 | 6,688,768 | 0.0811% |
+| `.text` | 631 | 995,840 | 0.0634% |
+| `.stub0` | 198 | 259,072 | 0.0764% |
+
+Clustered tightly (gaps under 256 bytes), the executed code in `.grfn1` occupies
+**78,847 bytes across 2,359 fragments** — 0.126% of the section, averaging ~33
+bytes per fragment, dispersed across the full 59.7 MB span.
+
+That is the finding. The decompilation target for the refusal path is not 62 MB;
+it is roughly **77 KB of scattered code**, an 800x reduction. Block dispersion
+across the whole section is itself an obfuscation choice, and the trace defeats
+it directly: the code that runs is the code that matters, and now we know where
+it is.
