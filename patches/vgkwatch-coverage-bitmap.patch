@@ -1,8 +1,8 @@
 diff --git a/panda/plugins/vgkwatch/vgkwatch.c b/panda/plugins/vgkwatch/vgkwatch.c
-index 4022a01..303e462 100644
+index 4022a01..5b3fe19 100644
 --- a/panda/plugins/vgkwatch/vgkwatch.c
 +++ b/panda/plugins/vgkwatch/vgkwatch.c
-@@ -112,6 +112,51 @@ static uint64_t     n_ret;
+@@ -112,6 +112,81 @@ static uint64_t     n_ret;
  static target_ulong image_base;
  static uint32_t     trace_rva[TRACE_N];
  static uint32_t     trace_pos;
@@ -25,6 +25,36 @@ index 4022a01..303e462 100644
 +static uint64_t     cov_bytes;
 +static uint64_t     n_cov_set;
 +static const char  *cov_path = "vgkwatch-coverage.bin";
++
++/*
++ * Block SIZE, not just its start.
++ *
++ * With only starts, reconstructing a block statically means decoding until the
++ * first control-flow instruction and hoping. That is ambiguous here: branch
++ * density in the MBA sections is 0.3-0.9%, so a 96-instruction run with no
++ * branch is entirely plausible -- and so is having run off the end into filler.
++ * 2,806 of 12,394 blocks landed in that ambiguity.
++ *
++ * The translation block already knows its own size. Recording it removes the
++ * guess: a block is exactly [start, start+size).
++ */
++static FILE        *blk_log;
++static const char  *blk_path = "vgkwatch-blocks.txt";
++static uint64_t     n_blk_logged;
++
++static void blk_record(uint32_t rva, uint32_t size)
++{
++    if (!blk_log) {
++        blk_log = fopen(blk_path, "w");
++        if (!blk_log) {
++            return;
++        }
++    }
++    fprintf(blk_log, "%08x %u\n", rva, size);
++    if ((++n_blk_logged & 0xFFF) == 0) {
++        fflush(blk_log);
++    }
++}
 +
 +static void cov_mark(uint32_t rva)
 +{
@@ -54,7 +84,7 @@ index 4022a01..303e462 100644
  static uint64_t     n_in_image;
  static int          filter_kernel = 1;
  
-@@ -176,12 +221,14 @@ static void bbe(CPUState *cpu, TranslationBlock *tb)
+@@ -176,12 +251,15 @@ static void bbe(CPUState *cpu, TranslationBlock *tb)
       */
      if ((n_blocks % 50000000) == 0) {
          report("progress");
@@ -66,10 +96,11 @@ index 4022a01..303e462 100644
      if (image_base && pc >= image_base && pc < image_base + VGK_IMAGE_SIZE) {
          trace_rva[trace_pos % TRACE_N] = (uint32_t)(pc - image_base);
 +        cov_mark((uint32_t)(pc - image_base));
++        blk_record((uint32_t)(pc - image_base), (uint32_t)tb->size);
          trace_pos++;
          n_in_image++;
      }
-@@ -305,6 +352,22 @@ bool init_plugin(void *self)
+@@ -305,6 +383,26 @@ bool init_plugin(void *self)
       * primitive can be exercised against a fast target instead of an hour-long
       * Windows boot. */
      filter_kernel = (getenv("PANDA_VGKWATCH_ALL") == NULL);
@@ -85,6 +116,10 @@ index 4022a01..303e462 100644
 +               " continuing without it\n", cov_bytes);
 +        cov_bytes = 0;
 +    }
++    const char *b_env = getenv("PANDA_VGKWATCH_BLOCKS");
++    if (b_env && *b_env) {
++        blk_path = b_env;
++    }
 +    const char *p_env = getenv("PANDA_VGKWATCH_COV");
 +    if (p_env && *p_env) {
 +        cov_path = p_env;
@@ -92,11 +127,16 @@ index 4022a01..303e462 100644
      pcb.before_block_exec = bbe;
      panda_register_callback(self, PANDA_CB_BEFORE_BLOCK_EXEC, pcb);
      printf("vgkwatch: watching for vgk's entry stub%s\n",
-@@ -315,4 +378,7 @@ bool init_plugin(void *self)
+@@ -315,4 +413,12 @@ bool init_plugin(void *self)
  void uninit_plugin(void *self)
  {
      report("final");
 +    cov_flush();
++    if (blk_log) {
++        fflush(blk_log);
++        fclose(blk_log);
++        blk_log = NULL;
++    }
 +    printf("vgkwatch: coverage %" PRIu64 " distinct block starts -> %s\n",
 +           n_cov_set, cov_path);
  }
