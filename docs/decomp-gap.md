@@ -19,30 +19,57 @@ the target.
 
 ## What the target actually looks like
 
-Measured over the 12,394 executed blocks:
+> **Corrected 2026-08-31.** Everything in this section was measured from the
+> coverage *bitmap*, which gives block starts and no extents, so the decoder
+> guessed where each block ended and gave up after 96 instructions. Re-measured
+> against the execution-order trace, which carries the extents the CPU actually
+> used, **the bitmap was seeing 28.6% of the instructions that ran**: 822,664 of
+> them sat past the cap in 2,763 blocks whose true mean length is 393.7. The
+> block-count picture below survives; the conclusion drawn from it does not.
+> Both readings, and the reconciliation, are in `findings/2026-08-31.md`.
 
-- **8.27 instructions per block on average**, but **26.9% are a single
-  instruction** and 41% are one or two.
-- **29.8% end in `jmp`**, 10.5% in `ret`, 6.8% in `call`.
-- The return path is a chain: `... ; jmp 0x277243` → `add rsp,0x20 ; jmp` →
-  `pop rbp ; jmp` → `ret`.
+Measured over the 12,257 executed blocks, with traced extents:
 
-So a large share of what executes is *dispatch*, not computation. The real
-control flow is buried under trampolines, and the blocks are scattered across
-59.7 MB rather than laid out contiguously.
+- **94.0 instructions per block on average**, median **2**. The distribution is
+  bimodal, not skewed: 35.9% of blocks are a single instruction, and 9.7% are
+  exactly 512 — QEMU's translation-block cap, which they hit without meeting a
+  single branch.
+- **Dispatch is numerous and nearly empty.** Blocks of ≥100 instructions are
+  22.3% of the count and hold **94.2% of the executed instructions**;
+  one-instruction blocks are 35.9% of the count and hold **0.4%**.
+- 25.8% end in `jmp`, 10.4% in `ret`, 11.4% in `call`, and 31.6% end on ordinary
+  computation with no branch at all.
+- The return path is still a chain: `... ; jmp 0x277243` → `add rsp,0x20 ; jmp`
+  → `pop rbp ; jmp` → `ret`.
+
+So counting blocks, most of what executes is dispatch. Counting *code*, almost
+none of it is: the executed program is long straight-line runs of MBA-expanded
+arithmetic, threaded together by trampolines that contribute an instruction
+each. That is consistent with the measured branch density of 0.3–0.9% in
+`.grfn1`, and it inverts the priority below — what needs slicing is mostly
+straight-line already, which is the form the verified simplifier handles best.
 
 ## The gap, in order of how much it blocks us
 
 ### 1. Control-flow reconstruction (the blocking one)
 
 There is no CFG. `CFGFast` is not viable on a 68 MB obfuscated image, and even
-if it were, 41% single- and two-instruction blocks chained by `jmp` would
-produce a graph that is technically correct and unreadable. Before anything
-else, trampoline chains have to collapse into real basic blocks, and dispersed
-blocks have to be re-linked into functions.
+if it were, a graph of single- and two-instruction blocks chained by `jmp` is
+technically correct and unreadable. Before anything else, trampoline chains have
+to collapse into real basic blocks, and dispersed blocks have to be re-linked
+into functions.
 
 Our slicing works *within* straight-line code. It has nothing to slice until
 this exists.
+
+> **Done 2026-08-31, and smaller than it looked.** `cfg.py --blocks` builds the
+> graph over traced extents and collapses it: **12,257 → 5,919 blocks, 51.7%
+> fewer**, entirely by two semantics-preserving merges (3,031 direct `jmp`,
+> 3,307 fallthrough). Adding the trace-justified merge of single-target indirect
+> transfers buys only 282 more, because indirect targets are *shared* — the
+> in-degree is above one, which is what a dispatcher looks like.
+>
+> The blocking part of this item is closed. The residual is item 2.
 
 ### 2. Indirect control flow
 

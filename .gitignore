@@ -57,3 +57,9 @@ harness/state/win10/run.qcow2
 harness/state/win10/trace-*.log
 harness/state/win10/gdb-run.log
 harness/state/win10/launch*.log
+
+# Decompiled corpora — generated, and very large. docs/decomp-output holds
+# 600,000+ .c files across the vgc/vgm/vgk sweeps plus multi-megabyte CFG dumps;
+# they are reproducible from the binaries with tools/decomp/*.sh and do not
+# belong in history. The findings that cite them record the numbers instead.
+docs/decomp-output/

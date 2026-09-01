@@ -19,6 +19,11 @@ results it keeps.
 | [2026-08-22](2026-08-22.md) | Lab network indistinguishable from real; Vanguard log format leaks equality between records |
 | [2026-08-23](2026-08-23.md) | `vgk` traced to `DriverEntry` returning `0xC0000365`, a value stored nowhere in the file |
 | [2026-08-24](2026-08-24.md) | Decomp pipeline stood up, then calibrated against Tigress — and found aimed wrong |
+| [2026-08-25](2026-08-25.md) | `.riot1` is one shared 6.16 MB runtime across all three binaries; tier-3 `vgc` plaintext carved from a frozen guest |
+| [2026-08-28](2026-08-28.md) | Vanguard's logs broken — a many-time XOR pad, cracked from a memory dump after cryptanalysis was *proved* impossible |
+| [2026-08-29](2026-08-29.md) | Real-install logs decrypted: `vgk` logs handle operations and process events with EPROCESS pointers and image names |
+| [2026-08-30](2026-08-30.md) | HVCI and machine.cfg eliminated; nine candidates down, the `vgk` refusal still unexplained |
+| [2026-08-31](2026-08-31.md) | CFG collapses 51.7% — and the measurement that set the project's priorities was seeing 28.6% of the executed code |
 
 ## Wins
 
@@ -42,6 +47,26 @@ results it keeps.
   table-dispatch jumps anywhere in the corpus — overturning the standing
   "VMProtected" assumption.
 - **`vgk` traced end to end** to the instruction that decides its fate.
+- **Vanguard's log encryption broken**, and the mechanism fully described: a
+  `pvpv` header, a 32-byte `rdtsc % 255` nonce in the clear, then every record
+  XORed with **one per-file pad** — a many-time pad. AES was disproved by
+  experiment (219 key/mode attempts, every one raised entropy), and the pad was
+  shown *not* to derive from the nonce by a differential test that needs no
+  plaintext at all.
+- **The impossibility proof was the clue.** Records share a 22-character prefix,
+  and where every record agrees a many-time pad degenerates to a **one-time
+  pad**. No offline attack could ever recover it — which is what said the answer
+  had to come from the runtime, where it duly was.
+- **`vgk`'s capability surface observed live**, not inferred: 492 handle
+  operations in one session carrying source `EPROCESS`, image name and target
+  object — Steam, Discord, OneDrive, Explorer, Task Manager — plus process
+  create/exit records. `vgk` imports neither `PsSetCreateProcessNotifyRoutine`
+  nor `ObRegisterCallbacks`, so both are resolved dynamically: the static
+  absence was concealment, not absence of capability.
+- **Nine candidate explanations eliminated** for the `vgk` refusal, each by
+  experiment rather than argument — OS generation, Vanguard version,
+  accelerator, driver load path, Secure Boot, TPM 2.0, VBS, HVCI, and the CPUID
+  hypervisor bit.
 
 ## Recurring lessons
 
@@ -67,3 +92,22 @@ could justify.
 
 **`pkill -f` matches your own shell.** At least six times, exit 144 each. Kill
 by PID.
+
+**A control that passes for the wrong reason is worse than no control.**
+Crib-dragging the logs "succeeded" on `Program Files` — and equally on
+`QQQQQQQQQQQQQ` and `THIS IS A FAKE CRIB!`, all scoring 100%. Printability
+cannot discriminate when records are 81% self-similar. Two rules fix it: score
+only positions where records **differ**, and break ties on real **tokens**. The
+same failure recurred twice more (anchor selection, and a permissive-alphabet
+score that actively degraded a decode from `explorer.exe` to `explorer.sxu`).
+
+**Locality is the identification test, not plausibility.** A clean,
+unobfuscated function emitting `0xE0000004` looked exactly like decrypted `vgk`.
+No other `vgk` message id appeared anywhere near it — it was another driver
+using the same constant as a flag. One coincidence plus a plausible
+disassembly is not identification.
+
+**A retraction can be right even when the guess was.** The file-path hypothesis
+was retracted as a false positive, then turned out to be the actual log
+contents. The retraction still stands: the evidence at the time could not
+distinguish it from `THIS IS FAKE!`. Only the reasoning is worth keeping score of.
