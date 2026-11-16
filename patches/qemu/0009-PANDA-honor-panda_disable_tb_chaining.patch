@@ -1,0 +1,114 @@
+From ab6843ed3ef0f710a337e986accee46a9a45ab45 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Mon, 16 Nov 2026 10:35:16 -0700
+Subject: [PATCH] PANDA: honor panda_disable_tb_chaining()
+
+before_block_exec is dispatched from cpu_tb_exec, so a TB entered by a
+direct jump (goto_tb) or through lookup_tb_ptr ran without it, and the
+port never consulted panda_tb_chaining. Measured on a SeaBIOS boot, a
+before_block_exec plugin saw 6,460 of 2,129,948 executed TBs.
+
+With chaining off, curr_cflags() now adds CF_NO_GOTO_TB|CF_NO_GOTO_PTR,
+lookup_tb_ptr sends TBs translated earlier back to the main loop, and
+cpu_exec does not patch direct jumps. blockcount gains
+PANDA_BLOCKCOUNT_NOCHAIN=1 to check it: 2,129,479 callbacks against
+libbb's exact 2,129,472.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XXt1GyneWB3qWBMeSQ1Us8
+---
+ accel/tcg/cpu-exec-common.c           | 13 +++++++++++++
+ accel/tcg/cpu-exec.c                  | 11 ++++++++++-
+ panda/plugins/blockcount/blockcount.c |  9 +++++++++
+ 3 files changed, 32 insertions(+), 1 deletion(-)
+
+diff --git a/accel/tcg/cpu-exec-common.c b/accel/tcg/cpu-exec-common.c
+index c5c513f..5807daa 100644
+--- a/accel/tcg/cpu-exec-common.c
++++ b/accel/tcg/cpu-exec-common.c
+@@ -22,6 +22,7 @@
+ #include "system/tcg.h"
+ #include "qemu/plugin.h"
+ #include "internal-common.h"
++#include "panda/callbacks/cb-support-common.h"
+ 
+ bool tcg_allowed;
+ 
+@@ -54,6 +55,18 @@ uint32_t curr_cflags(CPUState *cpu)
+         cflags |= CF_NO_GOTO_TB;
+     }
+ 
++#ifndef CONFIG_USER_ONLY
++    /*
++     * PANDA: before_block_exec is dispatched from cpu_tb_exec, so a TB that
++     * is entered by a direct jump (goto_tb) or through lookup_tb_ptr runs
++     * without it. panda_disable_tb_chaining() turns both off, so every TB
++     * comes back through the main loop and every block is seen.
++     */
++    if (!qatomic_read(&panda_tb_chaining)) {
++        cflags |= CF_NO_GOTO_TB | CF_NO_GOTO_PTR;
++    }
++#endif
++
+     return cflags;
+ }
+ 
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index e75c799..c8d8a9d 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -394,6 +394,15 @@ const void *HELPER(lookup_tb_ptr)(CPUArchState *env)
+         cpu_loop_exit(cpu);
+     }
+ 
++    /*
++     * PANDA: with chaining off, a TB translated before it was turned off can
++     * still end in goto_ptr; send it back to the main loop so the next block
++     * passes through before_block_exec.
++     */
++    if (!qatomic_read(&panda_tb_chaining)) {
++        return tcg_code_gen_epilogue;
++    }
++
+     tb = tb_lookup(cpu, s);
+     if (tb == NULL) {
+         return tcg_code_gen_epilogue;
+@@ -1076,7 +1085,7 @@ cpu_exec_loop(CPUState *cpu, SyncClocks *sc)
+             }
+ #endif
+             /* See if we can patch the calling TB. */
+-            if (last_tb) {
++            if (last_tb && qatomic_read(&panda_tb_chaining)) {
+                 tb_add_jump(last_tb, tb_exit, tb);
+             }
+ 
+diff --git a/panda/plugins/blockcount/blockcount.c b/panda/plugins/blockcount/blockcount.c
+index 03ffcba..edb67d7 100644
+--- a/panda/plugins/blockcount/blockcount.c
++++ b/panda/plugins/blockcount/blockcount.c
+@@ -11,6 +11,7 @@
+ #include "panda/plugin.h"
+ 
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <inttypes.h>
+ 
+ bool init_plugin(void *self);
+@@ -57,6 +58,14 @@ bool init_plugin(void *self)
+     panda_register_callback_with_context(self, PANDA_CB_BEFORE_BLOCK_EXEC,
+                                          pcbc, &ctx_token);
+ 
++    /* PANDA_BLOCKCOUNT_NOCHAIN=1: chaining off, so every executed TB is
++     * counted (compare with a TCG plugin's exact count, e.g. libbb). */
++    const char *nochain = getenv("PANDA_BLOCKCOUNT_NOCHAIN");
++    if (nochain != NULL && nochain[0] == '1') {
++        panda_disable_tb_chaining();
++        printf("blockcount: TB chaining off\n");
++    }
++
+     printf("blockcount: registered\n");
+     return true;
+ }
+-- 
+2.53.0
+
