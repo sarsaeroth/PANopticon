@@ -1,4 +1,4 @@
-/* Prelude for angr-decompiled Vanguard functions.
+/* Prelude for angr-decompiled functions (written against Vanguard, applies to any angr output).
  *
  * The decompiler emits pseudo-C: correct in structure, but leaning on VEX
  * helpers and MSVC intrinsics that have no declaration, plus a few type names

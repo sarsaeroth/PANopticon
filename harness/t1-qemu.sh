@@ -19,6 +19,8 @@
 #               emulates both, so this needs no new device model.
 #     --accel   tcg (default) or kvm. Install under kvm for speed, then run the
 #               same disk under tcg for analysis — -cpu is pinned either way.
+#               On WSL2, kvm needs --smm off (see the firmware selection below).
+#     --smm     on (default) | off. off also switches to the non-SMM firmware.
 #     --record F  record a deterministic session into F
 #     --replay F  replay F. The external swtpm is not consulted: TPM responses
 #                 come out of the journal, so a fresh empty TPM is fine.
@@ -37,6 +39,13 @@
 #                       tools/netlab/netlab.sh exec -- ./harness/t1-qemu.sh --net lab ...
 #                     The namespace has only loopback, so there is no route out
 #                     regardless of what the guest or the responders do.
+#     --rtc-base DATE  start the guest RTC at DATE (e.g. 2026-09-28T12:00:00)
+#               instead of the host clock. The analyst password expires 42 days
+#               after it was set (2026-08-20 -> 2026-10-01); past that, autologon
+#               fails (Winlogon result 1327), the logon-triggered capture task
+#               never runs, and vgk is never started. Pinning the date keeps the
+#               guest inside the validity window and makes the guest date
+#               reproducible. netlab has no time source, so it does not resync.
 #     --debug   halt at reset and expose the gdbstub on :1234 (breakpoint loop)
 #     anything after -- is passed through to QEMU verbatim
 
@@ -44,7 +53,7 @@ set -euo pipefail
 
 STATE="${PWD}/harness/state/default"
 DISK=""; CDROM=""; DEBUG=0; MEM=4096; ACCEL=tcg; SMP=2; UNATTEND=""
-RR_MODE=""; RR_FILE=""; ICOUNT_SHIFT=7; CPU=qemu64; IOMMU=""; SMM=on
+RR_MODE=""; RR_FILE=""; ICOUNT_SHIFT=7; CPU=qemu64; IOMMU=""; SMM=on; DEBUG_SERIAL=""; RTC_BASE=""
 IDENTITY=stable; NETMODE=none
 
 # Prefer the patched tree: upstream QEMU does not journal TPM traffic, so
@@ -82,6 +91,13 @@ while [[ $# -gt 0 ]]; do
     --accel) ACCEL="$2"; shift 2 ;;
     --cpu)   CPU="$2";   shift 2 ;;
     --iommu) IOMMU="$2"; shift 2 ;;
+    # COM2 as a TCP server, for Windows kernel debugging. kd.exe lives on the
+    # Windows side and speaks named pipes, not TCP, so a relay bridges the two;
+    # WSL listening ports are reachable from Windows over localhost, which is
+    # the property that makes this work at all. Serial only -- the guest gets
+    # no network path out, so containment is unchanged.
+    --debug-serial) DEBUG_SERIAL="$2"; shift 2 ;;
+    --rtc-base) RTC_BASE="$2"; shift 2 ;;
     --unattend) UNATTEND="$2"; shift 2 ;;
     --smm)
       # SMM interacts badly with a guest hypervisor: QEMU enters SMM while
@@ -103,7 +119,21 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd
+# The secboot build is compiled with SMM_REQUIRE and hangs before the display
+# comes up on a machine without SMM, so --smm off needs the plain build. That
+# build still enforces Secure Boot from the same pre-enrolled variable store;
+# it just does not protect the store with SMM. It is also a different firmware
+# image, so PCR0 differs from an SMM boot.
+#
+# --smm off is what makes --accel kvm usable on WSL2: the SMI Windows raises
+# for a runtime variable write makes KVM enter SMM, and the nested VMRUN for
+# that state is rejected (KVM: entry failed, hardware error 0xffffffff,
+# SMM=1 EIP=8000). Captures stay on TCG with SMM on.
+if [[ "$SMM" == off ]]; then
+  OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
+else
+  OVMF_CODE=/usr/share/OVMF/OVMF_CODE_4M.secboot.fd
+fi
 OVMF_VARS_SRC=/usr/share/OVMF/OVMF_VARS_4M.ms.fd   # MS keys pre-enrolled
 for f in "$OVMF_CODE" "$OVMF_VARS_SRC"; do
   [[ -r "$f" ]] || { echo "missing firmware: $f" >&2; exit 1; }
@@ -251,6 +281,8 @@ fi
   -drive file="$UNATTEND",if=none,id=cd1,media=cdrom,readonly=on
   -device ide-cd,drive=cd1,bus=ahci.2)
 [[ -n "$IOMMU" ]] && ARGS+=(-device "$IOMMU")
+[[ -n "$DEBUG_SERIAL" ]] && ARGS+=(-serial "tcp:127.0.0.1:$DEBUG_SERIAL,server,nowait")
+[[ -n "$RTC_BASE" ]] && ARGS+=(-rtc "base=$RTC_BASE")
 [[ -n "$RR_MODE" ]] && ARGS+=(
   -icount "shift=$ICOUNT_SHIFT,rr=$RR_MODE,rrfile=$RR_FILE")
 [[ "$DEBUG" == 1 ]] && ARGS+=(-s -S)

@@ -16,7 +16,13 @@ arithmetic body is. Anything with control flow is reported, not mangled.
 
     gamba_bridge.py obf.o mix
 """
-import argparse, logging, os, re, subprocess, sys, time
+import argparse
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
 
 for n in ('angr', 'cle', 'pyvex', 'claripy'):
     logging.getLogger(n).setLevel(logging.CRITICAL)
@@ -26,7 +32,7 @@ from casts import rewrite as rewrite_casts, UnsupportedCast
 from atoms import abstract as abstract_atoms, concretize as concretize_atoms
 
 GAMBA = os.environ.get(
-    'GAMBA_SRC', '/home/pgclark/PANopticon/vendor/gamba/src/simplify_general.py')
+    'GAMBA_SRC', os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'vendor/gamba/src/simplify_general.py'))
 
 # Casts the decompiler emits. Each is a width truncation; stripping is only safe
 # when the value is subsequently masked inside that width, which is the case for
@@ -58,7 +64,8 @@ def inline(c_text):
         raise SystemExit(
             'function has control flow -- this bridge handles straight-line '
             'bodies only. Slice to a branch-free region first.')
-    assigns, ret = [], None
+    assigns = []
+    ret = None
     for stmt in body.split(';'):
         s = ' '.join(stmt.split())
         if not s or s.startswith(('unsigned', 'long', 'int', 'char', 'short')) and '=' not in s:
@@ -114,7 +121,8 @@ def against_binary(path, func, expr, nargs, samples=40):
     not change what we handed it -- it says nothing about whether the inlining
     and cast-stripping were faithful. Running the real function closes that.
     """
-    import random, claripy
+    import random
+    import claripy
     M = (1 << 64) - 1
     proj = angr.Project(path, auto_load_libs=False)
     sym = proj.loader.find_symbol(func)
@@ -169,7 +177,9 @@ def main():
     ok = against_binary(a.binary, a.func, out, nargs)
     print(f'  vs actual binary   : '
           f'{"MATCHES" if ok is True else ok}')
-    return 0 if ok is True else 1
+    if ok is True:
+        return 0
+    return 1
 
 
 if __name__ == '__main__':

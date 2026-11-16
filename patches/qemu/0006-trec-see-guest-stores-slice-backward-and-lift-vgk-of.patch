@@ -1,0 +1,945 @@
+From d42d4091f839227500e52abc96774625b00dd756 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Wed, 7 Oct 2026 20:42:52 -0600
+Subject: [PATCH 6/7] trec: see guest stores, slice backward, and lift vgk
+ offline
+
+trec replays a vgk block trace against the vgkmem memlog to find which
+inputs DriverEntry's refusal status derives from. Three things kept it
+from answering.
+
+Guest stores were invisible. The lifter emits stores as
+qst_<helper>(env, addr, val, oi, ra) calls and extract() only knew the
+older store shape, so every load looked like a read of memory nothing had
+written and the memlog fell out of step. Recognising the five-argument
+qst_ form drops resyncs on the first 8000 blocks from 41,474 to 12.
+
+Forward label-set taint ran out of memory on vgk's MBA code: the sets
+grow to thousands of labels and the full trace hit 6 GB even with
+taint_gc(). The default in memlog mode is now a backward slice: map_mem()
+pins each load and store to its memlog record, then a reverse walk from
+the status register keeps only the live memory bytes and temps. The full
+639,267-record trace takes 13 s and 245 MB, and on the 8000-block prefix
+names the same origin as the forward pass. TREC_FORWARD=1 keeps the
+forward pass, which now memoizes origin labels and collects garbage past
+TREC_GC_SETS live sets.
+
+Alignment: with VGK_IR_BASE the IR is keyed by RVA, so it can come from a
+different source than the memlog. In marker mode trec splits records at
+vgkmem's TB-entry markers instead of guessing by address range, which
+catches the chained TBs the vgktaint trace never saw.
+
+vgklift lifts every block of a trace from a decrypted image dump with no
+guest boot (12,389 blocks in 36 s), capping each TB at the size the
+capture executed. vgkreplay builds a synthetic memlog from a dump to
+rehearse the pipeline without a capture boot.
+
+(Platform half of fork commit 9021ff2; vgklift/vgkreplay moved to the vanguard layer.)
+---
+ panda/llvm/build-trec.sh     |  14 +
+ panda/llvm/taint_recipe.cpp  | 582 +++++++++++++++++++++++++++++++++++
+ panda/llvm/taint_runtime.cpp | 213 +++++++++++++
+ panda/llvm/taint_runtime.h   |  64 ++++
+ 4 files changed, 873 insertions(+)
+ create mode 100755 panda/llvm/build-trec.sh
+ create mode 100644 panda/llvm/taint_recipe.cpp
+ create mode 100644 panda/llvm/taint_runtime.cpp
+ create mode 100644 panda/llvm/taint_runtime.h
+
+diff --git a/panda/llvm/build-trec.sh b/panda/llvm/build-trec.sh
+new file mode 100755
+index 0000000..31c14e2
+--- /dev/null
++++ b/panda/llvm/build-trec.sh
+@@ -0,0 +1,14 @@
++#!/usr/bin/env bash
++# Build trec, the offline recipe-based taint slicer (taint_recipe.cpp +
++# taint_runtime.cpp). Reconstructed 2026-10-05; no build was recorded before.
++# Output: harness/state/artifacts/trec (the default TREC in analyze-vgkcapture.sh).
++set -euo pipefail
++cd "$(dirname "$0")/../../../.."          # repo root
++LC=vendor/llvm-root/usr/lib/llvm-21/bin/llvm-config
++OUT="${1:-harness/state/artifacts/trec}"
++g++ -O2 -std=c++17 -I vendor/qemu \
++  -I"$($LC --includedir)" \
++  vendor/qemu/panda/llvm/taint_recipe.cpp vendor/qemu/panda/llvm/taint_runtime.cpp \
++  $($LC --ldflags) -lLLVM-21 $($LC --system-libs) \
++  -o "$OUT"
++echo "built $OUT"
+diff --git a/panda/llvm/taint_recipe.cpp b/panda/llvm/taint_recipe.cpp
+new file mode 100644
+index 0000000..341b20d
+--- /dev/null
++++ b/panda/llvm/taint_recipe.cpp
+@@ -0,0 +1,582 @@
++/* Recipe-based offline taint: parse each block once in its own (freed) context,
++ * extract a compact op list, cache to disk; replay applies recipes to the
++ * shadow. Avoids holding 32k LLVM modules (the O(n^2) context bloat). */
++#include "panda/llvm/taint_runtime.h"
++#include <llvm/IR/Module.h>
++#include <llvm/IR/Function.h>
++#include <llvm/IR/Instructions.h>
++#include <llvm/IR/Constants.h>
++#include <llvm/IR/Operator.h>
++#include <llvm/IRReader/IRReader.h>
++#include <llvm/IR/LLVMContext.h>
++#include <llvm/Support/SourceMgr.h>
++#include <filesystem>
++#include <fstream>
++#include <unordered_map>
++#include <unordered_set>
++#include <map>
++#include <vector>
++#include <functional>
++#include <cstdio>
++#include <cstdint>
++#include <cstdlib>
++using namespace llvm;
++namespace fs = std::filesystem;
++static const uint64_t REGBASE = 0x1000000000ULL;
++
++struct TOp { uint8_t kind; uint64_t d, s1, s2; uint32_t size; };
++/* 1=parallel 2=mix 3=mul 4=copy 5=sext 6=select 7=load 8=store */
++
++/* Sensing-helper names (hlp_<runtime_addr>) for this capture, from env. When the
++ * lifted IR calls one, the instruction read hardware/environment state into the
++ * result registers -- so those registers are taint SOURCES, not propagated. */
++static std::string g_sense_cpuid, g_sense_rdtsc;
++
++static void extract(Function &F, std::vector<TOp> &r) {
++    std::map<const Value*,uint64_t> slot; uint64_t next=0;
++    const Value *env = F.arg_size()?F.getArg(0):nullptr;
++    const DataLayout &DL = F.getParent()->getDataLayout();
++    auto S=[&](const Value*v)->uint64_t{ if(isa<Constant>(v))return ~0ULL;
++        auto it=slot.find(v); if(it!=slot.end())return it->second; uint64_t s=next++; slot[v]=s; return s; };
++    auto BY=[&](Type*t){ return (uint32_t)(t->isIntegerTy()?(t->getIntegerBitWidth()+7)/8:8); };
++    /* Is v an address relative to the env pointer? Handles GEP(env,C), env
++     * itself, and the ld-family shape inttoptr(add(ptrtoint(env), C)) -- the
++     * last is how env-relative TCG ld/st lower, and missing it made [env-20]
++     * look like a fresh guest read instead of CPU state. Signed C so env-20
++     * maps to REGBASE-20. */
++    std::function<bool(const Value*,int64_t&,int)> ENVI = [&](const Value*v,int64_t&o,int d)->bool{
++        if(d>16||!v)return false;
++        if(v==env){o=0;return true;}
++        if(auto*g=dyn_cast<GEPOperator>(v)){ if(g->getPointerOperand()==env&&g->hasAllConstantIndices()){
++            APInt off(64,0); if(g->accumulateConstantOffset(DL,off)){o=off.getSExtValue();return true;}}}
++        if(auto*i2p=dyn_cast<IntToPtrInst>(v)) return ENVI(i2p->getOperand(0),o,d+1);
++        if(auto*p2i=dyn_cast<PtrToIntInst>(v)) return ENVI(p2i->getOperand(0),o,d+1);
++        if(auto*bo=dyn_cast<BinaryOperator>(v)){ if(bo->getOpcode()==Instruction::Add){
++            if(auto*c=dyn_cast<ConstantInt>(bo->getOperand(1))){ int64_t b;
++                if(ENVI(bo->getOperand(0),b,d+1)){o=b+c->getSExtValue();return true;}}
++            if(auto*c=dyn_cast<ConstantInt>(bo->getOperand(0))){ int64_t b;
++                if(ENVI(bo->getOperand(1),b,d+1)){o=b+c->getSExtValue();return true;}}}}
++        return false; };
++    auto EO=[&](const Value*v,uint64_t&o)->bool{ int64_t off;
++        if(ENVI(v,off,0)){ o=REGBASE+(uint64_t)off; return true; } return false; };
++    for(Argument&A:F.args())S(&A);
++    for(BasicBlock&BB:F)for(Instruction&I:BB){
++        if(auto*bo=dyn_cast<BinaryOperator>(&I)){ uint8_t k=1;
++            if(bo->getOpcode()==Instruction::Mul)k=3;
++            else if(bo->getOpcode()==Instruction::Shl||bo->getOpcode()==Instruction::LShr||bo->getOpcode()==Instruction::AShr)k=2;
++            r.push_back({k,S(bo),S(bo->getOperand(0)),S(bo->getOperand(1)),BY(bo->getType())}); }
++        else if(auto*ld=dyn_cast<LoadInst>(&I)){ Value*p=ld->getPointerOperand(); uint64_t a;
++            if(isa<AllocaInst>(p)) r.push_back({4,S(ld),S(p),~0ULL,BY(ld->getType())});   /* temp spill reload */
++            else if(EO(p,a))       r.push_back({7,S(ld),a,1,BY(ld->getType())});          /* env register load */
++            else                   r.push_back({9,S(ld),0,0,BY(ld->getType())}); }        /* non-env deref = SOURCE */
++        else if(auto*st=dyn_cast<StoreInst>(&I)){ Value*p=st->getPointerOperand(),*v=st->getValueOperand(); uint64_t a;
++            if(isa<AllocaInst>(p)) r.push_back({4,S(p),S(v),~0ULL,BY(v->getType())});      /* temp spill store */
++            else if(EO(p,a))       r.push_back({8,a,S(v),1,BY(v->getType())});             /* env register store */
++            else                   r.push_back({8,0,S(v),0,BY(v->getType())}); }           /* guest-mem store */
++        else if(auto*se=dyn_cast<SelectInst>(&I)) r.push_back({6,S(se),S(se->getTrueValue()),S(se->getFalseValue()),BY(se->getType())});
++        else if(auto*ci=dyn_cast<CastInst>(&I)) r.push_back({(uint8_t)(ci->getOpcode()==Instruction::SExt?5:4),S(ci),S(ci->getOperand(0)),~0ULL,BY(ci->getType())});
++        else if(auto*cl=dyn_cast<CallInst>(&I)){
++            Function*cf=cl->getCalledFunction();
++            bool isHlp = cf && cf->getName().starts_with("hlp");
++            /* environment-sensing instructions: their results are SOURCES */
++            if(cf && !g_sense_cpuid.empty() && cf->getName()==g_sense_cpuid){
++                r.push_back({11,0,0,0,0}); continue; }        /* cpuid: EAX/EBX/ECX/EDX */
++            if(cf && !g_sense_rdtsc.empty() && cf->getName()==g_sense_rdtsc){
++                r.push_back({11,1,0,0,0}); continue; }        /* rdtsc: EAX/EDX */
++            if(cl->getType()->isVoidTy() && cf && cf->getName().starts_with("qst_")
++               && cl->arg_size()==5){
++                /* Guest store as tcg-llvm lowers PANDA_OPK_QEMU_ST:
++                   void qst_<hp>(ptr env, i64 addr, iN val, i32 oi, i64 ra). The
++                   address comes from the memlog; arg 2 is the stored value. The
++                   older hlp_ shape below never matches this, which left every
++                   guest store invisible to the slice. */
++                Value*v=cl->getArgOperand(2);
++                r.push_back({8,0,S(v),0,BY(v->getType())});       /* guest-mem store */
++            } else if(cl->getType()->isVoidTy()){
++                /* MMU store helper: void hlp_(i32, i32 oi, iN val, ptr addr). The
++                   trailing ptr is the address (we take it from the memlog); the
++                   integer just before it is the value being stored. Without this,
++                   guest stores are invisible and every loaded slot looks "never
++                   written". taint_* instrumentation calls are void too but have no
++                   ptr arg, so they don't match. */
++                if(isHlp && cl->arg_size()>=2 &&
++                   cl->getArgOperand(cl->arg_size()-1)->getType()->isPointerTy()){
++                    Value*v=cl->getArgOperand(cl->arg_size()-2);
++                    r.push_back({8,0,S(v),0,BY(v->getType())});   /* guest-mem store */
++                }
++            } else {
++                /* MMU load helper: (env, i64 addr, i32 memopidx, i64 ra) -> guest read. */
++                bool mmu = cl->arg_size()==4 && cl->getArgOperand(0)->getType()->isPointerTy()
++                         && cl->getArgOperand(1)->getType()->isIntegerTy(64)
++                         && cl->getArgOperand(2)->getType()->isIntegerTy(32)
++                         && cl->getArgOperand(3)->getType()->isIntegerTy(64);
++                if(mmu){ r.push_back({9,S(cl),0,0,BY(cl->getType())}); }
++                else {
++                    /* Other helper (cc_compute_all, muldiv, bswap, ...): propagate
++                       taint conservatively -- result = union of its non-constant
++                       integer operands. Only a helper with NO tainted value input
++                       (e.g. reads env state: hlp_(ptr) only) is a true SOURCE. This
++                       is what lets the slice flow THROUGH flag/arith helpers to the
++                       compared values instead of dead-ending at them. */
++                    std::vector<uint64_t> ins;
++                    for(unsigned k=0;k<cl->arg_size();k++){ Value*a=cl->getArgOperand(k);
++                        if((a->getType()->isIntegerTy()||a->getType()->isPointerTy())
++                           && !isa<Constant>(a)) ins.push_back(S(a)); }
++                    uint32_t bw=BY(cl->getType());
++                    /* No non-constant operand => result is a compile-time constant
++                       (e.g. cc_compute(-2,-3,0,40)), NOT an environmental source.
++                       Genuine hardware-read sensing (cpuid/rdmsr/rdtsc) takes env
++                       and so propagates from it (untainted) rather than sourcing --
++                       a known limitation vs full per-helper typemasks. */
++                    if(!ins.empty()){ r.push_back({4,S(cl),ins[0],~0ULL,bw});  /* result = op0 */
++                        for(size_t k=1;k<ins.size();k++)
++                            r.push_back({1,S(cl),S(cl),ins[k],bw}); }          /* result |= opk */
++                }
++            } } }
++}
++
++/* ---- Memory-by-address channel ------------------------------------------
++ * A recorded log of every in-image guest access (from the vgkmem TCG plugin),
++ * in execution order. Guest loads/stores consume it to get concrete addresses,
++ * so taint threads THROUGH memory (a load[rsp+off] inherits the matching store).
++ * The remaining sources are helper results and reads of never-written memory --
++ * the actual environmental inputs. */
++#pragma pack(push,1)
++struct MemRec{ uint32_t rva; uint8_t flags; uint8_t sizelog; uint64_t vaddr; };
++#pragma pack(pop)
++static std::vector<MemRec> g_ml; static size_t g_mc=0; static uint64_t g_ml_mis=0;
++static bool g_marker_mode=false;
++static std::unordered_map<uint64_t,char> g_written;         /* byte-addr -> written in-trace */
++struct Origin{ int kind; uint64_t pc; uint64_t addr; };      /* kind 0=env-read 1=helper */
++static std::unordered_map<uint32_t,Origin> g_orig;          /* label -> origin */
++static bool load_memlog(const char*p){ std::ifstream f(p,std::ios::binary);
++    if(!f) return false; f.seekg(0,std::ios::end); auto n=f.tellg(); f.seekg(0);
++    g_ml.resize(n/sizeof(MemRec)); if(n) f.read((char*)g_ml.data(),n);
++    for(auto&r:g_ml) if(r.flags&2){ g_marker_mode=true; break; }
++    fprintf(stderr,"memlog: %zu access records\n",g_ml.size()); return true; }
++/* pop the next access record matching is_store; tolerate small misalignment. */
++static const MemRec* next_access(int is_store){
++    for(size_t k=g_mc;k<g_ml.size() && k<g_mc+8;k++)
++        if((g_ml[k].flags&1)==is_store){ if(k!=g_mc) g_ml_mis++; g_mc=k+1; return &g_ml[k]; }
++    if(g_mc<g_ml.size()){ g_ml_mis++; return &g_ml[g_mc++]; } return nullptr; }
++
++/* RVA-bounded consumption: the memlog records carry the accessing instruction's
++ * rva, so we resync at every block boundary. At block entry drop any stragglers
++ * left by a prior block (records whose rva is outside this block); then consume
++ * only records whose rva falls in this block's [blo,bhi). This removes the
++ * cross-block drift that pure order-matching accumulates. */
++/* Per-block record run: [g_mc, g_run_end) are this block's own memlog records,
++ * delimited by rva range at block entry. pop_in_run matches an IR op to the next
++ * record of the right kind within the run; leftovers (helper-internal accesses
++ * with no IR op -- rep-string ops etc.) are discarded when the block ends. This
++ * never consumes a future block's records, so a no-access block is a clean no-op. */
++static size_t g_run_end=0;
++/* Marker mode: vgkmem (VGKMEM_MARKERS=1) writes one record per executed TB
++ * (flags bit1) ahead of that TB's accesses, so a run is exactly the records up
++ * to the next marker -- exact even for self-loops, split or faulted TBs, which
++ * the rva-range rule below cannot separate. */
++static uint64_t g_marker_mis=0, g_markers_used=0;
++static void ml_begin_block(uint64_t blo, uint64_t bhi){
++    g_run_end=g_mc;
++    if(g_marker_mode){
++        while(g_run_end<g_ml.size() && !(g_ml[g_run_end].flags&2)) g_run_end++;
++        return;
++    }
++    while(g_run_end<g_ml.size() && g_ml[g_run_end].rva>=blo && g_ml[g_run_end].rva<bhi)
++        g_run_end++;
++}
++static void ml_take_marker(uint64_t rva){
++    if(!g_marker_mode) return;
++    if(g_mc<g_ml.size() && (g_ml[g_mc].flags&2)){
++        if(g_ml[g_mc].rva!=(uint32_t)rva) g_marker_mis++;
++        g_mc++; g_markers_used++;
++    } else g_marker_mis++;
++}
++static void ml_skip_to_marker(){
++    if(!g_marker_mode) return;
++    while(g_mc<g_ml.size() && !(g_ml[g_mc].flags&2)) g_mc++;
++}
++static const MemRec* pop_in_run(int is_store){
++    for(size_t k=g_mc;k<g_run_end;k++)
++        if((g_ml[k].flags&1)==is_store){ if(k!=g_mc) g_ml_mis++; g_mc=k+1; return &g_ml[k]; }
++    return nullptr;   /* block did fewer accesses of this kind than IR ops */
++}
++
++/* Source-labeling replay. When src_mode, each guest-mem read (9) and helper
++ * result (10) gets a fresh distinct label, recorded label->(pc,kind), so the
++ * status\'s label set names the exact reads it derives from. */
++static uint32_t g_next_label = 100;
++static std::vector<std::pair<uint64_t,int>> g_src;   /* label-100 -> (pc,kind) */
++static void apply(const std::vector<TOp>&r, uint64_t pc, int src_mode){
++    for(const TOp&o:r) switch(o.kind){
++        case 1: taint_parallel_compute(o.d,o.s1,o.s2,o.size); break;
++        case 2: taint_mix_compute(o.d,o.s1,o.s2,o.size); break;
++        case 3: taint_mul_compute(o.d,o.s1,o.s2,o.size); break;
++        case 4: taint_copy(o.d,o.s1,~0ULL,o.size); break;
++        case 5: taint_sext(o.d,o.s1,~0ULL,o.size); break;
++        case 6: taint_select(o.d,o.s1,o.s2,o.size); break;
++        case 7: if(o.s1) taint_load(o.d, o.s1, ~0ULL, o.size); break; /* env reg load */
++        case 8: if(o.d)  taint_store(o.d, o.s1, ~0ULL, o.size); break; /* env reg store */
++        case 9: case 10: /* SOURCE: guest-mem read / helper result */
++            if(src_mode){ uint32_t lab=g_next_label++; g_src.push_back({pc,o.kind});
++                /* label all bytes of the dest slot */
++                for(uint32_t b=0;b<o.size;b++) taint_label(o.d, b, lab); }
++            break;
++    }
++}
++
++/* Memory-by-address replay: threads taint through concrete addresses. */
++/* One label per ORIGIN, not per event. An origin is what the slice reports (an
++ * env address, or the pc of a pre-window read / sensing helper / cpuid-rdtsc),
++ * so re-reading it must reuse its label: minting a fresh label per event made
++ * the label pool explode on MBA code (>8 GB in 24 min on the Sep-27 replay),
++ * because every distinct union of labels is interned and kept. Env reads are
++ * keyed by address alone; the first reader's pc is the one reported. */
++static std::unordered_map<uint64_t,uint32_t> g_olab[4];
++static uint32_t origin_label(int kind, uint64_t key, uint64_t pc, uint64_t addr){
++    auto it=g_olab[kind].find(key); if(it!=g_olab[kind].end()) return it->second;
++    uint32_t lab=g_next_label++; g_orig[lab]={kind,pc,addr}; g_olab[kind][key]=lab; return lab;
++}
++/* inwin: is this block inside the vgkmem instrumentation window? Only in-window
++ * blocks have their guest accesses in the memlog, so only they consume it. Out-
++ * of-window (unpack) guest loads become a distinct "pre-window" source; their
++ * stores are dropped (no address recorded). Register/env taint flows either way. */
++static void apply_mem(const std::vector<TOp>&r, uint64_t pc, bool inwin,
++                      uint64_t blo, uint64_t bhi){
++    if(inwin) ml_begin_block(blo,bhi);   /* delimit this block's record run */
++    for(const TOp&o:r) switch(o.kind){
++        case 1: taint_parallel_compute(o.d,o.s1,o.s2,o.size); break;
++        case 2: taint_mix_compute(o.d,o.s1,o.s2,o.size); break;
++        case 3: taint_mul_compute(o.d,o.s1,o.s2,o.size); break;
++        case 4: taint_copy(o.d,o.s1,~0ULL,o.size); break;
++        case 5: taint_sext(o.d,o.s1,~0ULL,o.size); break;
++        case 6: taint_select(o.d,o.s1,o.s2,o.size); break;
++        case 7: if(o.s1) taint_load(o.d,o.s1,~0ULL,o.size); break;   /* env reg load */
++        case 8:
++            if(o.d) { taint_store(o.d,o.s1,~0ULL,o.size); }          /* env reg store */
++            else if(inwin) { const MemRec*m=pop_in_run(1); /* guest store */
++                   if(m){ uint32_t sz=1u<<m->sizelog; if(sz>16)sz=16;
++                          taint_store(m->vaddr,o.s1,~0ULL,sz);
++                          for(uint32_t b=0;b<sz;b++) g_written[m->vaddr+b]=1; } }
++            /* out-of-window store: address unknown, drop */
++            break;
++        case 9:
++            if(inwin){ const MemRec*m=pop_in_run(0);    /* guest load */
++                if(!m) break; uint32_t sz=1u<<m->sizelog; if(sz>16)sz=16; bool seen=false;
++                for(uint32_t b=0;b<sz;b++) if(g_written.count(m->vaddr+b)){seen=true;break;}
++                if(!seen){ uint32_t lab=origin_label(0,m->vaddr,pc,m->vaddr);
++                           for(uint32_t b=0;b<sz;b++) taint_label_mem(m->vaddr,b,lab); }
++                taint_load(o.d,m->vaddr,~0ULL,sz);
++            } else { uint32_t lab=origin_label(2,pc,pc,0); /* pre-window read */
++                for(uint32_t b=0;b<o.size;b++) taint_label(o.d,b,lab); }
++            break;
++        case 10: { uint32_t lab=origin_label(1,pc,pc,0);      /* sensing helper */
++            for(uint32_t b=0;b<o.size;b++) taint_label(o.d,b,lab); } break;
++        case 11: { /* env-sensing instruction: taint the result registers it writes.
++                      o.d=0 cpuid (EAX/EBX/ECX/EDX = env 0/24/8/16), o.d=1 rdtsc (EAX/EDX). */
++            uint32_t lab=origin_label(3,(pc<<1)|(o.d&1),pc,o.d);
++            static const uint64_t cpuid_regs[4]={0,8,16,24}, rdtsc_regs[2]={0,16};
++            const uint64_t*rg = o.d? rdtsc_regs : cpuid_regs; int nr = o.d? 2 : 4;
++            for(int i=0;i<nr;i++) for(uint32_t b=0;b<8;b++) taint_label_mem(REGBASE+rg[i],b,lab);
++        } break;
++    }
++    if(inwin) g_mc=g_run_end;   /* discard this block's leftover (helper-internal) records */
++}
++
++
++/* ---- Backward slice (default in memlog mode) -----------------------------
++ * Forward taint keeps a label set per live byte; on vgk's MBA code those sets
++ * reach thousands of labels and the run exhausts memory (6 GB cap hit on the
++ * Sep-27 replay even with pool GC). The question is one location's origins, so
++ * walk the executed trace BACKWARD from it instead: a set of live locations
++ * (memory bytes incl. the env/guest-register image at REGBASE, and per-block
++ * temporaries); an op whose destination is live kills it and makes its sources
++ * live. Same per-op rules as the forward replay, memory bounded by the live set.
++ * Guest-access addresses come from a forward MAPPING pass that consumes the
++ * memlog exactly as apply_mem does, recording each mem op's record index. */
++static const int64_t MAP_NOREC=-1, MAP_OUTWIN=-2;
++static void map_mem(const std::vector<TOp>&r, bool inwin, uint64_t blo, uint64_t bhi,
++                    std::vector<int64_t>&out){
++    if(inwin) ml_begin_block(blo,bhi);
++    for(const TOp&o:r){
++        if(o.kind==8 && o.d==0){
++            if(!inwin){ out.push_back(MAP_OUTWIN); continue; }
++            const MemRec*m=pop_in_run(1); out.push_back(m? (int64_t)(m-g_ml.data()) : MAP_NOREC);
++        } else if(o.kind==9){
++            if(!inwin){ out.push_back(MAP_OUTWIN); continue; }
++            const MemRec*m=pop_in_run(0); out.push_back(m? (int64_t)(m-g_ml.data()) : MAP_NOREC);
++        }
++    }
++    if(inwin) g_mc=g_run_end;
++}
++struct BwOrigins {
++    std::map<std::pair<uint64_t,uint64_t>,int> env;   /* (first-reader pc, addr) */
++    std::map<uint64_t,int> pre, hlp, blockin;          /* pc */
++    std::map<std::pair<uint64_t,uint64_t>,int> sense;  /* (pc, 0=cpuid/1=rdtsc) */
++    std::map<uint64_t,int> cpu0;                       /* env offset live at trace start */
++    uint64_t unmatched_loads=0, peak_live=0;
++};
++static BwOrigins backward_slice(const std::vector<std::pair<uint64_t,uint32_t>>&order,
++        std::unordered_map<uint64_t,std::vector<TOp>>&rec, const std::vector<char>&inwin_v,
++        const std::vector<size_t>&moff, const std::vector<int64_t>&mapv,
++        uint64_t seed_addr, unsigned seed_bytes){
++    BwOrigins O;
++    std::unordered_set<uint64_t> mem, tmp;              /* live memory bytes / temp (slot<<5|byte) */
++    std::unordered_map<uint64_t,uint64_t> first_reader; /* addr byte -> earliest reader pc */
++    for(unsigned b=0;b<seed_bytes;b++) mem.insert(seed_addr+b);
++    auto T=[](uint64_t s,uint32_t b){ return (s<<5)|b; };
++    auto tlive=[&](uint64_t s,uint32_t sz){ if(s==~0ULL) return false;
++        for(uint32_t b=0;b<sz;b++) if(tmp.count(T(s,b))) return true; return false; };
++    auto tadd=[&](uint64_t s,uint32_t b){ if(s!=~0ULL) tmp.insert(T(s,b)); };
++    for(size_t i=order.size(); i-- > 0;){
++        uint64_t pc=order[i].first; const std::vector<TOp>&r=rec[pc];
++        size_t mi=moff[i+1];                           /* consume this exec's map entries in reverse */
++        for(size_t k=r.size(); k-- > 0;){
++            const TOp&o=r[k]; uint32_t sz=o.size>16?16:o.size;
++            switch(o.kind){
++            case 1: case 6:                            /* bytewise union (parallel / select) */
++                for(uint32_t b=0;b<sz;b++) if(tmp.count(T(o.d,b))){
++                    tmp.erase(T(o.d,b)); tadd(o.s1,b); tadd(o.s2,b); }
++                break;
++            case 2: case 3: case 5:                    /* all bytes mix (shift/mul; sext conservatively) */
++                if(tlive(o.d,sz)){ for(uint32_t b=0;b<sz;b++) tmp.erase(T(o.d,b));
++                    for(uint32_t b=0;b<sz;b++){ tadd(o.s1,b); if(o.kind!=5) tadd(o.s2,b); } }
++                break;
++            case 4:                                    /* copy */
++                for(uint32_t b=0;b<sz;b++) if(tmp.count(T(o.d,b))){
++                    tmp.erase(T(o.d,b)); tadd(o.s1,b); }
++                break;
++            case 7:                                    /* env register load: slot <- mem[s1+b] */
++                if(!o.s1) break;
++                for(uint32_t b=0;b<sz;b++) if(tmp.count(T(o.d,b))){
++                    tmp.erase(T(o.d,b)); mem.insert(o.s1+b); }
++                break;
++            case 8:
++                if(o.d){                               /* env register store: mem[d+b] <- slot */
++                    for(uint32_t b=0;b<sz;b++) if(mem.count(o.d+b)){
++                        mem.erase(o.d+b); tadd(o.s1,b); }
++                } else { int64_t ix=mapv[--mi];        /* guest store */
++                    if(ix>=0){ const MemRec&m=g_ml[ix]; uint32_t ms=1u<<m.sizelog; if(ms>16)ms=16;
++                        for(uint32_t b=0;b<ms;b++) if(mem.count(m.vaddr+b)){
++                            mem.erase(m.vaddr+b); tadd(o.s1,b); } }
++                }
++                break;
++            case 9: { int64_t ix=mapv[--mi];           /* guest load */
++                if(ix>=0){ const MemRec&m=g_ml[ix]; uint32_t ms=1u<<m.sizelog; if(ms>16)ms=16;
++                    for(uint32_t b=0;b<ms;b++) if(tmp.count(T(o.d,b))){
++                        tmp.erase(T(o.d,b)); mem.insert(m.vaddr+b); first_reader[m.vaddr+b]=pc; }
++                } else if(tlive(o.d,sz)){
++                    for(uint32_t b=0;b<sz;b++) tmp.erase(T(o.d,b));
++                    if(ix==MAP_OUTWIN) O.pre[pc]++; else O.unmatched_loads++; }
++                } break;
++            case 10:
++                if(tlive(o.d,sz)){ for(uint32_t b=0;b<sz;b++) tmp.erase(T(o.d,b)); O.hlp[pc]++; }
++                break;
++            case 11: {                                 /* cpuid / rdtsc write guest registers */
++                static const uint64_t cpuid_regs[4]={0,8,16,24}, rdtsc_regs[2]={0,16};
++                const uint64_t*rg = o.d? rdtsc_regs : cpuid_regs; int nr = o.d? 2 : 4; bool hit=false;
++                for(int j=0;j<nr;j++) for(uint32_t b=0;b<8;b++) if(mem.erase(REGBASE+rg[j]+b)) hit=true;
++                if(hit) O.sense[{pc,o.d}]++;
++                } break;
++            }
++        }
++        if(!tmp.empty()){ O.blockin[pc]++; tmp.clear(); }   /* read-before-write: block args (env ptr) */
++        uint64_t live=mem.size(); if(live>O.peak_live) O.peak_live=live;
++    }
++    for(uint64_t a:mem){
++        if(a>=REGBASE && a<REGBASE+0x100000) O.cpu0[a-REGBASE]++;
++        else { auto it=first_reader.find(a); O.env[{it==first_reader.end()?0:it->second, a}]++; }
++    }
++    return O;
++}
++
++/* pc from a dump filename tcg_tb_<pchex>_<seq>.ll */
++static uint64_t pc_of(const std::string &stem){
++    auto a=stem.find("tcg_tb_"); if(a==std::string::npos)return 0; a+=7;
++    auto b=stem.find('_',a); return strtoull(stem.substr(a,b-a).c_str(),nullptr,16);
++}
++
++int main(int argc,char**argv){
++    if(argc<3){ fprintf(stderr,"usage: <ir_dir> <pc_trace> [label_off] [query_off] [memlog]\n"); return 2; }
++    std::string dir=argv[1], trace=argv[2];
++    uint32_t loff=argc>3?strtoul(argv[3],0,0):0, qoff=argc>4?strtoul(argv[4],0,0):0;
++    const char* memlog = argc>5 ? argv[5] : getenv("VGKMEM_LOG");
++    taint_rt_init();
++    if(const char*c=getenv("VGK_CPUID_HLP")) g_sense_cpuid=c;
++    if(const char*c=getenv("VGK_RDTSC_HLP")) g_sense_rdtsc=c;
++    if(!g_sense_cpuid.empty()||!g_sense_rdtsc.empty())
++        fprintf(stderr,"sensing: cpuid=%s rdtsc=%s\n",g_sense_cpuid.c_str(),g_sense_rdtsc.c_str());
++
++    /* index filenames by pc. VGK_IR_BASE decouples the IR source from the boot
++     * that produced the trace/memlog: the .ll files are named by the absolute
++     * guest VA of the boot that lifted them (tcg_tb_<abs_pc>_<seq>), so under a
++     * different ASLR base every PC would mismatch. Subtracting the lift boot's
++     * base normalises the key to an RVA; run then with an RVA trace and
++     * VGK_BASE=0 so the recipe keys and the trace keys meet in RVA space. Unset
++     * (default 0) keeps the legacy same-boot absolute-PC behaviour. The same
++     * decrypted bytes at a PC always lift to the same IR, so IR-by-RVA is boot-
++     * independent -- only the memlog must share a boot with the trace. */
++    uint64_t ir_base = getenv("VGK_IR_BASE")? strtoull(getenv("VGK_IR_BASE"),0,16):0;
++    std::unordered_map<uint64_t,std::string> file;
++    for(auto&e:fs::directory_iterator(dir)) if(e.path().extension()==".ll")
++        file[pc_of(e.path().stem().string()) - ir_base]=e.path().string();
++    fprintf(stderr,"recipe: %zu block files indexed (ir_base=%#llx)\n",
++            file.size(),(unsigned long long)ir_base);
++
++    /* read trace */
++    std::vector<std::pair<uint64_t,uint32_t>> order; { std::ifstream tf(trace); std::string p,z;
++        while(tf>>p>>z) order.push_back({strtoull(p.c_str(),0,16),(uint32_t)strtoul(z.c_str(),0,0)}); }
++    fprintf(stderr,"recipe: %zu trace entries\n",order.size());
++
++    /* recipes, cached to disk so iteration after the first extract is instant */
++    std::unordered_map<uint64_t,std::vector<TOp>> rec;
++    std::string cache = dir + "/../vgk-recipes2.bin";
++    { std::ifstream cf(cache, std::ios::binary);
++      if(cf){ uint64_t n; cf.read((char*)&n,8);
++        for(uint64_t i=0;i<n;i++){ uint64_t pc,m; cf.read((char*)&pc,8); cf.read((char*)&m,8);
++          std::vector<TOp> r(m); if(m) cf.read((char*)r.data(), m*sizeof(TOp)); rec[pc]=std::move(r); }
++        fprintf(stderr,"recipe: loaded %zu cached recipes\n",rec.size()); } }
++    if(rec.empty()){
++      unsigned done=0;
++      for(auto&pr:order){ uint64_t pc=pr.first; if(rec.count(pc))continue; auto it=file.find(pc);
++        if(it==file.end()){ rec[pc]={}; continue; }
++        LLVMContext ctx; SMDiagnostic err; auto m=parseIRFile(it->second,err,ctx);
++        std::vector<TOp> r; if(m) for(Function&F:*m) if(!F.isDeclaration()){ extract(F,r); break; }
++        rec[pc]=std::move(r);
++        if(++done%4000==0) fprintf(stderr,"  extracted %u/%zu\n",done,file.size()); }
++      std::ofstream cf(cache, std::ios::binary); uint64_t n=rec.size(); cf.write((char*)&n,8);
++      for(auto&kv:rec){ uint64_t pc=kv.first,m=kv.second.size(); cf.write((char*)&pc,8); cf.write((char*)&m,8);
++        if(m) cf.write((char*)kv.second.data(), m*sizeof(TOp)); }
++      fprintf(stderr,"recipe: extracted %u and cached to %s\n",done,cache.c_str());
++    }
++
++    uint32_t labs[65536]; unsigned n;
++    if(memlog && load_memlog(memlog)){
++        /* Memory-by-address slice: taint threads through concrete addresses for
++         * in-window blocks (those whose accesses vgkmem logged), so the status\'s
++         * remaining labels name real origins -- sensing helpers, reads of never-
++         * written in-window memory (environmental), and pre-window/unpack reads. */
++        uint64_t base = getenv("VGK_BASE")? strtoull(getenv("VGK_BASE"),0,16):0;
++        uint64_t wlo  = getenv("VGKMEM_RVA_LO")? strtoull(getenv("VGKMEM_RVA_LO"),0,16):0;
++        uint64_t whi  = getenv("VGKMEM_RVA_HI")? strtoull(getenv("VGKMEM_RVA_HI"),0,16):~0ULL;
++        uint64_t exlo = getenv("VGKMEM_RVA_EXLO")? strtoull(getenv("VGKMEM_RVA_EXLO"),0,16):0;
++        uint64_t exhi = getenv("VGKMEM_RVA_EXHI")? strtoull(getenv("VGKMEM_RVA_EXHI"),0,16):0;
++        std::vector<std::pair<uint64_t,uint64_t>> inc;   /* include-override ranges */
++        if(const char*ic=getenv("VGKMEM_INC")){ std::string s(ic); size_t p=0;
++            while(p<s.size()){ size_t c=s.find(':',p), comma=s.find(',',p);
++                if(c==std::string::npos) break; if(comma==std::string::npos) comma=s.size();
++                inc.push_back({strtoull(s.substr(p,c-p).c_str(),0,16),
++                               strtoull(s.substr(c+1,comma-c-1).c_str(),0,16)}); p=comma+1; } }
++        auto in_inc=[&](uint64_t rva){ for(auto&pr:inc) if(rva>=pr.first&&rva<pr.second) return true; return false; };
++        /* Frequency-based exclusion: hot-block RVA set (matches vgkmem). When
++         * present it replaces the band -- in-window = in-image AND not hot. */
++        std::unordered_set<uint64_t> hot;
++        if(const char*hf=getenv("VGKMEM_EXCLUDE_FILE")){ std::ifstream f(hf); std::string ln;
++            while(std::getline(f,ln)) if(!ln.empty()) hot.insert(strtoull(ln.c_str(),0,16)); }
++        if(!hot.empty()) fprintf(stderr,"hot-set: %zu hot blocks excluded\n",hot.size());
++        fprintf(stderr,"memlog: base=%#llx window=[%#llx,%#llx) exclude=[%#llx,%#llx)\n",
++                (unsigned long long)base,(unsigned long long)wlo,(unsigned long long)whi,
++                (unsigned long long)exlo,(unsigned long long)exhi);
++        auto inwin_of=[&](uint64_t rva){ return hot.empty()
++                ? ((rva>=wlo && rva<whi) && (!(rva>=exlo && rva<exhi) || in_inc(rva)))
++                : ((rva>=wlo && rva<whi) && !hot.count(rva)); };
++        if(!getenv("TREC_FORWARD")){
++            /* backward slice (default): mapping pass, then reverse walk */
++            std::vector<char> iw(order.size()); std::vector<size_t> moff(order.size()+1,0);
++            std::vector<int64_t> mapv; mapv.reserve(g_ml.size());
++            for(size_t i=0;i<order.size();i++){ uint64_t pc=order[i].first, rva=pc-base;
++                iw[i]=inwin_of(rva); moff[i]=mapv.size();
++                ml_take_marker(rva);
++                map_mem(rec[pc], iw[i], rva, rva+order[i].second, mapv);
++                ml_skip_to_marker(); }
++            moff[order.size()]=mapv.size();
++            fprintf(stderr,"memlog: consumed %zu/%zu records (%llu resyncs)\n",
++                    g_mc,g_ml.size(),(unsigned long long)g_ml_mis);
++            if(g_marker_mode) fprintf(stderr,"memlog: marker mode, %llu markers used, %llu marker/trace mismatches\n",
++                    (unsigned long long)g_markers_used,(unsigned long long)g_marker_mis);
++            unsigned sb = getenv("TREC_SEED_BYTES")? atoi(getenv("TREC_SEED_BYTES")) : 1;
++            BwOrigins O=backward_slice(order,rec,iw,moff,mapv,REGBASE+qoff,sb);
++            fprintf(stderr,"backward: peak %llu live memory bytes, %llu unmatched in-window loads\n",
++                    (unsigned long long)O.peak_live,(unsigned long long)O.unmatched_loads);
++            printf("\nSLICE(mem, backward): status register (reg+%u, %u byte(s)) derives from:\n", qoff, sb);
++            printf("  ENV-SENSING instructions (the environmental origin):\n");
++            for(auto&e:O.sense) printf("    pc %llx  %s\n",(unsigned long long)e.first.first,
++                e.first.second? "RDTSC (timestamp counter)":"CPUID");
++            printf("  environmental memory reads (in-window addr never written before vgk read it):\n");
++            { /* group contiguous bytes with the same first-reader pc into ranges */
++              uint64_t gpc=0,glo=0,ghi=0; bool open=false; size_t nr=0;
++              auto flush=[&]{ if(open){ printf("    pc %llx  [%llx .. %llx]  %llu byte(s)\n",
++                  (unsigned long long)gpc,(unsigned long long)glo,(unsigned long long)ghi,
++                  (unsigned long long)(ghi-glo+1)); nr++; } };
++              for(auto&e:O.env){ uint64_t p2=e.first.first,a=e.first.second;
++                  if(open && p2==gpc && a==ghi+1){ ghi=a; continue; }
++                  flush(); gpc=p2; glo=ghi=a; open=true; }
++              flush(); printf("    (%zu range(s))\n", nr); }
++            printf("  guest-register bytes live at trace start (env offset):\n");
++            { uint64_t lo=0,hi=0; bool op=false;
++              auto fl=[&]{ if(op) printf("    env+%#llx .. env+%#llx\n",(unsigned long long)lo,(unsigned long long)hi); };
++              for(auto&e:O.cpu0){ if(op && e.first==hi+1){ hi=e.first; continue; } fl(); lo=hi=e.first; op=true; }
++              fl(); }
++            printf("  pre-window/unpack reads (address not recorded):\n");
++            for(auto&e:O.pre) printf("    pc %llx\n",(unsigned long long)e.first);
++            printf("  other helper results:\n");
++            for(auto&e:O.hlp) printf("    pc %llx\n",(unsigned long long)e.first);
++            printf("  block inputs read before written (env ptr / helper state):\n");
++            for(auto&e:O.blockin) printf("    pc %llx\n",(unsigned long long)e.first);
++            printf("  (%zu sensing, %zu env-read bytes, %zu cpu-state bytes, %zu pre-window, %zu helper, %zu block-input site(s))\n",
++                   O.sense.size(),O.env.size(),O.cpu0.size(),O.pre.size(),O.hlp.size(),O.blockin.size());
++            return 0;
++        }
++        uint64_t gc_at = getenv("TREC_GC_SETS")? strtoull(getenv("TREC_GC_SETS"),0,0) : 2000000, n_gc=0;
++        for(auto&pr:order){ uint64_t pc=pr.first; uint64_t rva=pc-base;
++            bool inwin = hot.empty()
++                ? ((rva>=wlo && rva<whi) && (!(rva>=exlo && rva<exhi) || in_inc(rva)))
++                : ((rva>=wlo && rva<whi) && !hot.count(rva));
++            ml_take_marker(rva);
++            apply_mem(rec[pc], pc, inwin, rva, rva+pr.second);
++            ml_skip_to_marker();
++            if(taint_pool_size()>gc_at){ uint64_t b=taint_gc(); n_gc++;
++                if(n_gc<=3||n_gc%50==0) fprintf(stderr,"gc #%llu: pool %llu -> %llu sets\n",
++                    (unsigned long long)n_gc,(unsigned long long)b,(unsigned long long)taint_pool_size()); } }
++        fprintf(stderr,"label pool: %llu gc(s), %llu live sets at end\n",(unsigned long long)n_gc,(unsigned long long)taint_pool_size());
++        fprintf(stderr,"memlog: consumed %zu/%zu records (%llu resyncs)\n",
++                g_mc,g_ml.size(),(unsigned long long)g_ml_mis);
++        if(g_marker_mode) fprintf(stderr,"memlog: marker mode, %llu markers used, %llu marker/trace mismatches\n",
++                (unsigned long long)g_markers_used,(unsigned long long)g_marker_mis);
++        n = taint_query_mem_labels(REGBASE+qoff, 0, labs, 65536);
++        printf("\nSLICE(mem): status register (reg+%u = the refusal) derives from "
++               "%u origin label(s):\n", qoff, n);
++        std::map<std::pair<uint64_t,uint64_t>,int> env; std::map<uint64_t,int> hlp, pre;
++        std::map<std::pair<uint64_t,uint64_t>,int> sense;   /* (pc, 0=cpuid/1=rdtsc) */
++        for(unsigned i=0;i<n;i++){ auto it=g_orig.find(labs[i]); if(it==g_orig.end()) continue;
++            if(it->second.kind==0) env[{it->second.pc,it->second.addr}]++;
++            else if(it->second.kind==1) hlp[it->second.pc]++;
++            else if(it->second.kind==3) sense[{it->second.pc,it->second.addr}]++;
++            else pre[it->second.pc]++; }
++        printf("  ENV-SENSING instructions (the environmental origin):\n");
++        for(auto&e:sense) printf("    pc %llx  %s\n",(unsigned long long)e.first.first,
++            e.first.second? "RDTSC (timestamp counter)":"CPUID");
++        printf("  environmental memory reads (in-window addr never written before vgk read it):\n");
++        for(auto&e:env) printf("    pc %llx  addr %llx\n",
++            (unsigned long long)e.first.first,(unsigned long long)e.first.second);
++        printf("  other helper results:\n");
++        for(auto&e:hlp) printf("    pc %llx\n",(unsigned long long)e.first);
++        printf("  pre-window/unpack reads (address not recorded):\n");
++        for(auto&e:pre) printf("    pc %llx\n",(unsigned long long)e.first);
++        printf("  (%zu sensing site(s), %zu env read site(s), %zu helper site(s), %zu pre-window site(s))\n",
++               sense.size(), env.size(), hlp.size(), pre.size());
++        return 0;
++    }
++    for(auto&pr:order) apply(rec[pr.first], pr.first, 1);
++    n = taint_query_mem_labels(REGBASE+qoff, 0, labs, 65536);
++    printf("\nSLICE: status register (reg+%u = the 0xc0000022 refusal) derives from "
++           "%u source read(s):\n", qoff, n);
++    std::map<std::pair<uint64_t,int>,int> agg;
++    for(unsigned i=0;i<n;i++){ uint32_t l=labs[i]; if(l>=100 && l-100 < g_src.size()) agg[g_src[l-100]]++; }
++    std::vector<std::pair<std::pair<uint64_t,int>,int>> v(agg.begin(),agg.end());
++    for(auto&e:v)
++        printf("  pc %llx  %s\n", (unsigned long long)e.first.first,
++               e.first.second==10? "helper result (cpuid/rdmsr/inb/...)":"guest-memory read");
++    printf("  (%zu distinct source sites)\n", v.size());
++    return 0;
++}
+diff --git a/panda/llvm/taint_runtime.cpp b/panda/llvm/taint_runtime.cpp
+new file mode 100644
+index 0000000..7d52d13
+--- /dev/null
++++ b/panda/llvm/taint_runtime.cpp
+@@ -0,0 +1,213 @@
++#include "panda/llvm/taint_runtime.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <map>
++#include <unordered_map>
++#include <set>
++#include <vector>
++
++namespace {
++
++/* Interned label sets: a set of input-byte labels, shared by id. id 0 = empty
++ * (untainted), which keeps the common case free. */
++struct LabelPool {
++    std::vector<std::set<uint32_t>> sets;          /* id -> set */
++    std::map<std::set<uint32_t>, uint32_t> ids;    /* set -> id */
++
++    LabelPool() { sets.emplace_back(); ids[{}] = 0; }  /* id 0 = {} */
++
++    uint32_t intern(const std::set<uint32_t> &s) {
++        auto it = ids.find(s);
++        if (it != ids.end()) return it->second;
++        uint32_t id = (uint32_t)sets.size();
++        sets.push_back(s);
++        ids[s] = id;
++        return id;
++    }
++    uint32_t singleton(uint32_t label) { return intern({label}); }
++    uint32_t unite(uint32_t a, uint32_t b) {
++        if (a == b || b == 0) return a;
++        if (a == 0) return b;
++        std::set<uint32_t> u = sets[a];
++        u.insert(sets[b].begin(), sets[b].end());
++        return intern(u);
++    }
++    const std::set<uint32_t> &get(uint32_t id) { return sets[id]; }
++};
++
++LabelPool g_pool;
++/* LLVM-register shadow: (slot*MAXREGSIZE + byte) -> label-set id. Sparse. */
++std::map<uint64_t, uint32_t> g_reg;
++/* guest memory shadow: concrete byte address -> label-set id. */
++std::map<uint64_t, uint32_t> g_mem;
++
++inline uint64_t idx(uint64_t slot, uint32_t byte) {
++    return slot * TAINT_MAXREGSIZE + byte;
++}
++inline uint32_t rget(uint64_t slot, uint32_t byte) {
++    auto it = g_reg.find(idx(slot, byte));
++    return it == g_reg.end() ? 0 : it->second;
++}
++inline void rset(uint64_t slot, uint32_t byte, uint32_t ls) {
++    if (ls == 0) g_reg.erase(idx(slot, byte));
++    else g_reg[idx(slot, byte)] = ls;
++}
++
++/* Union of every byte of a source operand -- the "mix" of all its taint. */
++uint32_t mix_src(uint64_t slot, uint64_t size) {
++    uint32_t acc = 0;
++    for (uint64_t b = 0; b < size; b++) acc = g_pool.unite(acc, rget(slot, b));
++    return acc;
++}
++
++} /* namespace */
++
++extern "C" {
++
++void taint_rt_init(void) { taint_rt_reset(); }
++
++void taint_rt_reset(void) {
++    g_reg.clear();
++    g_mem.clear();
++    g_pool = LabelPool();
++}
++
++void taint_label(uint64_t slot, uint32_t byte, uint32_t label) {
++    rset(slot, byte, g_pool.singleton(label));
++}
++
++uint32_t taint_query_card(uint64_t slot, uint32_t byte) {
++    return (uint32_t)g_pool.get(rget(slot, byte)).size();
++}
++
++int taint_query_has(uint64_t slot, uint32_t byte, uint32_t label) {
++    const std::set<uint32_t> &s = g_pool.get(rget(slot, byte));
++    return s.count(label) ? 1 : 0;
++}
++
++/* move/cast: byte-for-byte copy of the source's taint. */
++void taint_copy(uint64_t dest, uint64_t src, uint64_t, uint64_t size) {
++    for (uint64_t b = 0; b < size; b++) rset(dest, b, rget(src, b));
++}
++
++/* and/or/xor/add/sub: output byte i depends on input byte i (the carry
++ * approximation taint2 also accepts for add), so union the corresponding
++ * bytes. */
++void taint_parallel_compute(uint64_t dest, uint64_t s1, uint64_t s2,
++                            uint64_t size) {
++    for (uint64_t b = 0; b < size; b++) {
++        rset(dest, b, g_pool.unite(rget(s1, b), rget(s2, b)));
++    }
++}
++
++/* shifts by a variable amount: every output byte can depend on every input
++ * byte, so mix all sources into all destination bytes. */
++void taint_mix_compute(uint64_t dest, uint64_t s1, uint64_t s2, uint64_t size) {
++    uint32_t m = g_pool.unite(mix_src(s1, size),
++                              s2 == ~0ULL ? 0 : mix_src(s2, size));
++    for (uint64_t b = 0; b < size; b++) rset(dest, b, m);
++}
++
++/* multiply: every product byte depends on all input bytes -- same shape. */
++void taint_mul_compute(uint64_t dest, uint64_t s1, uint64_t s2, uint64_t size) {
++    taint_mix_compute(dest, s1, s2, size);
++}
++
++/* sign extend: low bytes copy the source; the extended high bytes carry the
++ * taint of the source's top byte (the sign bit lives there). */
++void taint_sext(uint64_t dest, uint64_t src, uint64_t, uint64_t size) {
++    /* the source width is not in this interface; copy what exists and fill the
++     * rest from the highest non-empty source byte. */
++    uint32_t top = 0;
++    for (uint64_t b = 0; b < size; b++) {
++        uint32_t s = rget(src, b);
++        if (s) top = s;
++        rset(dest, b, s);
++    }
++    for (uint64_t b = 0; b < size; b++) {
++        if (rget(dest, b) == 0) rset(dest, b, top);
++    }
++}
++
++/* select: the result is one branch or the other, so conservatively the union
++ * of both (the selector's own taint is folded in by the caller if needed). */
++void taint_select(uint64_t dest, uint64_t s1, uint64_t s2, uint64_t size) {
++    for (uint64_t b = 0; b < size; b++) {
++        rset(dest, b, g_pool.unite(rget(s1, b), rget(s2, b)));
++    }
++}
++
++void taint_delete(uint64_t dest, uint64_t size) {
++    for (uint64_t b = 0; b < size; b++) rset(dest, b, 0);
++}
++
++static uint32_t mget(uint64_t addr) {
++    auto it = g_mem.find(addr);
++    return it == g_mem.end() ? 0 : it->second;
++}
++static void mset(uint64_t addr, uint32_t ls) {
++    if (ls == 0) g_mem.erase(addr); else g_mem[addr] = ls;
++}
++
++void taint_label_mem(uint64_t addr, uint32_t byte, uint32_t label) {
++    mset(addr + byte, g_pool.singleton(label));
++}
++uint32_t taint_query_mem_card(uint64_t addr, uint32_t byte) {
++    return (uint32_t)g_pool.get(mget(addr + byte)).size();
++}
++int taint_query_mem_has(uint64_t addr, uint32_t byte, uint32_t label) {
++    return g_pool.get(mget(addr + byte)).count(label) ? 1 : 0;
++}
++unsigned taint_query_mem_labels(uint64_t addr, uint32_t byte, uint32_t *out, unsigned cap) {
++    const std::set<uint32_t> &s = g_pool.get(mget(addr + byte));
++    unsigned n = 0; for (uint32_t l : s) { if (n < cap) out[n] = l; n++; } return n;
++}
++
++/* load: register slot receives the taint of memory at the concrete address. */
++void taint_load(uint64_t dest_slot, uint64_t addr, uint64_t, uint64_t size) {
++    for (uint64_t b = 0; b < size; b++) rset(dest_slot, b, mget(addr + b));
++}
++/* store: memory at the concrete address receives the register slot's taint. */
++void taint_store(uint64_t addr, uint64_t src_slot, uint64_t, uint64_t size) {
++    for (uint64_t b = 0; b < size; b++) mset(addr + b, rget(src_slot, b));
++}
++
++/* Garbage-collect the label pool. unite() interns every distinct union and the
++ * pool never frees one, so on MBA code the pool grows quadratically (chains of
++ * ever-larger sets) even though almost none stay referenced. Call ONLY between
++ * blocks: register slots are per-block temporaries (lifted SSA, defined before
++ * use), so g_reg is dead there and is dropped; guest memory -- including the
++ * env/guest-register image at REGBASE -- is the only live taint. Rebuild the
++ * pool with just the sets g_mem references and renumber. Exact: no label is
++ * lost from any live location. Returns the pool size before collection. */
++uint64_t taint_gc(void) {
++    uint64_t before = g_pool.sets.size();
++    g_reg.clear();
++    LabelPool np;
++    std::unordered_map<uint32_t, uint32_t> remap;
++    remap[0] = 0;
++    for (auto &kv : g_mem) {
++        auto it = remap.find(kv.second);
++        if (it == remap.end())
++            it = remap.emplace(kv.second, np.intern(g_pool.sets[kv.second])).first;
++        kv.second = it->second;
++    }
++    g_pool = std::move(np);
++    return before;
++}
++uint64_t taint_pool_size(void) { return g_pool.sets.size(); }
++
++} /* extern "C" */
++
++/* diagnostic: print guest-load addr/oi/result (execute_llvm bug chase). */
++extern "C" void tcg_llvm_dbg_ld(uint64_t addr, uint64_t oi, uint64_t val)
++{
++    static int n = 0;
++    if (getenv("PANDA_JIT_LDDBG") && n < 40) {
++        fprintf(stderr, "LLVM ld addr=%llx oi=%llx -> %llx\n",
++                (unsigned long long)addr, (unsigned long long)oi,
++                (unsigned long long)val);
++        n++;
++    }
++}
+diff --git a/panda/llvm/taint_runtime.h b/panda/llvm/taint_runtime.h
+new file mode 100644
+index 0000000..423c171
+--- /dev/null
++++ b/panda/llvm/taint_runtime.h
+@@ -0,0 +1,64 @@
++/*
++ * Taint runtime: shadow memory, interned label sets, and the propagation ops
++ * the lifted-IR instrumentation calls (pan-ty7.9).
++ *
++ * This implements taint2's propagation SEMANTICS against the interface our own
++ * InstVisitor emits -- uniform (dest, src1, src2, size) calls over slot-numbered
++ * LLVM values -- rather than porting taint2's PANDA-coupled signatures verbatim.
++ * The rules are taint2's: byte-parallel union for bitwise/additive ops, full
++ * mixing for shifts and multiplies, copy for moves/casts.
++ *
++ * A label is a uint32 naming an input byte (e.g. a CPUID leaf byte). A value's
++ * taint is a set of labels -- the inputs it derives from. Label sets are
++ * interned so equal sets share an id and union is cheap.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++#pragma once
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* MAXREGSIZE bytes of shadow per LLVM value slot, as in taint2. */
++#define TAINT_MAXREGSIZE 16
++
++/* Lifecycle. reset() clears all shadow and (optionally) the label pool. */
++void taint_rt_init(void);
++void taint_rt_reset(void);
++
++/* Labeling and query, byte-granular, over the LLVM-register shadow. */
++void     taint_label(uint64_t slot, uint32_t byte, uint32_t label);
++uint32_t taint_query_card(uint64_t slot, uint32_t byte);   /* # labels */
++int      taint_query_has(uint64_t slot, uint32_t byte, uint32_t label);
++
++/* Propagation ops the instrumentation inserts. dest/src are slot numbers;
++ * size is bytes. src2 == ~0 means "no second source". */
++void taint_copy(uint64_t dest, uint64_t src, uint64_t src2, uint64_t size);
++void taint_parallel_compute(uint64_t dest, uint64_t s1, uint64_t s2, uint64_t size);
++void taint_mix_compute(uint64_t dest, uint64_t s1, uint64_t s2, uint64_t size);
++void taint_mul_compute(uint64_t dest, uint64_t s1, uint64_t s2, uint64_t size);
++void taint_sext(uint64_t dest, uint64_t src, uint64_t src2, uint64_t size);
++void taint_select(uint64_t dest, uint64_t s1, uint64_t s2, uint64_t size);
++void taint_delete(uint64_t dest, uint64_t size);
++void tcg_llvm_dbg_ld(uint64_t addr, uint64_t oi, uint64_t val);
++
++/* Memory taint, keyed by CONCRETE address (the pointer's runtime value). A load
++ * moves memory taint into a register slot; a store moves the other way. This is
++ * what carries taint through env (guest registers) and guest RAM. */
++void taint_label_mem(uint64_t addr, uint32_t byte, uint32_t label);
++uint32_t taint_query_mem_card(uint64_t addr, uint32_t byte);
++int      taint_query_mem_has(uint64_t addr, uint32_t byte, uint32_t label);
++unsigned taint_query_mem_labels(uint64_t addr, uint32_t byte, uint32_t *out, unsigned cap);
++void taint_load(uint64_t dest_slot, uint64_t addr, uint64_t unused, uint64_t size);
++void taint_store(uint64_t addr, uint64_t src_slot, uint64_t unused, uint64_t size);
++
++/* Between blocks only: drop dead register-slot taint and compact the label pool
++ * to the sets guest memory still references. Returns the pre-GC pool size. */
++uint64_t taint_gc(void);
++uint64_t taint_pool_size(void);
++
++#ifdef __cplusplus
++}
++#endif

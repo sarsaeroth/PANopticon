@@ -64,7 +64,7 @@ Two ways out, and they are not equivalent:
 
 The canonical probe is Daax/iPower/ajkhoury/drew's `rdtsc; cpuid; rdtsc` — time a
 serializing instruction that traps. It is the first routine in `vgk.sys`'s
-`.text` (`docs/packer-identification.md`), so a real target in the corpus already
+`.text` (`targets/vanguard/docs/packer-identification.md`), so a real target in the corpus already
 does this. Under plain TCG the delta is enormous and damning.
 
 `-icount` changes the shape of the problem. With it, the guest TSC advances from

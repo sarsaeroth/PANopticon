@@ -18,7 +18,13 @@ header entirely, which is all CFGFast needs.
 
     decomp_blob.py vgc.exe --section .riot1 --out out/vgc-riot1
 """
-import argparse, json, logging, os, signal, tempfile, time
+import argparse
+import json
+import logging
+import os
+import signal
+import tempfile
+import time
 
 for n in ('angr', 'cle', 'pyvex', 'claripy'):
     logging.getLogger(n).setLevel(logging.CRITICAL)
@@ -290,7 +296,8 @@ def main():
         # absent, which is the conservative outcome.
         done[wkey] = {'functions': len(funcs)}
         save_state(done, state_path)
-        grand_ok += ok; grand_fail += fail
+        grand_ok += ok
+        grand_fail += fail
       finally:
         os.unlink(blob)
     print(f'\n  decompiled {grand_ok:,}, {grand_fail:,} failed')

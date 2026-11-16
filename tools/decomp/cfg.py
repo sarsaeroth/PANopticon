@@ -35,7 +35,9 @@ of the result, and enough to slice within.
 
     cfg.py vgk.sys --blocks vgk-blocks-run2.txt
 """
-import argparse, collections, itertools
+import argparse
+import collections
+import itertools
 
 import capstone
 import pefile
@@ -64,7 +66,7 @@ def load_image(path):
 
 def read_at(secs, rva, n):
     for nm, lo, hi, data in secs:
-        if lo <= rva < hi:
+        if lo <= rva and rva < hi:
             off = rva - lo
             return data[off:off + n], nm
     return b'', None
@@ -111,7 +113,10 @@ def build(secs, ib, leaders, max_insn=96, window=2048):
         raw, nm = read_at(secs, rva, window)
         if not raw:
             continue
-        insns, term, targets, callee = [], None, [], None
+        insns = []
+        term = None
+        targets = []
+        callee = None
         for i in md.disasm(raw, ib + rva):
             cur = i.address - ib
             # Stop before another leader only when it is adjacent-ish; a distant
@@ -121,22 +126,26 @@ def build(secs, ib, leaders, max_insn=96, window=2048):
                 targets = [cur]
                 break
             insns.append((cur, i.mnemonic, i.op_str, i.size))
-            m, ops = i.mnemonic, i.op_str
+            m = i.mnemonic
+            ops = i.op_str
             if m in TERM_STOP:
                 term = m
                 break
             if m in TERM_UNCOND:
                 if ops.startswith('0x'):
-                    term = 'jmp'; targets = [int(ops, 16) - ib]
+                    term = 'jmp'
+                    targets = [int(ops, 16) - ib]
                 else:
                     term = 'jmp_indirect'
                 break
             if m in JCC:
                 nxt = cur + i.size
                 if ops.startswith('0x'):
-                    term = 'jcc'; targets = [int(ops, 16) - ib, nxt]
+                    term = 'jcc'
+                    targets = [int(ops, 16) - ib, nxt]
                 else:
-                    term = 'jcc_indirect'; targets = [nxt]
+                    term = 'jcc_indirect'
+                    targets = [nxt]
                 break
             if m == 'call':
                 nxt = cur + i.size
@@ -153,140 +162,11 @@ def build(secs, ib, leaders, max_insn=96, window=2048):
                 targets = []
                 break
         if insns:
-            blocks[rva] = {'insns': insns, 'term': term or 'undecoded',
+            if not term:
+                term = 'undecoded'
+            blocks[rva] = {'insns': insns, 'term': term,
                            'targets': targets, 'sec': nm, 'callee': callee}
     return blocks
-
-
-def read_trace(path):
-    """(start, size) in execution order, as vgkwatch appends them.
-
-    Returns the raw sequence, not a set: the ORDER is the whole point. The
-    coverage bitmap this replaces threw it away, and with it every indirect
-    edge.
-    """
-    seq = []
-    for line in open(path):
-        parts = line.split()
-        if len(parts) != 2:
-            continue
-        try:
-            seq.append((int(parts[0], 16), int(parts[1])))
-        except ValueError:
-            continue
-    return seq
-
-
-def build_traced(secs, ib, seq):
-    """Blocks with the extents the CPU actually used.
-
-    A traced block is decoded to exactly `size` bytes -- not to the first
-    control-flow instruction, and not to the next leader. That distinction is
-    what removes the guessing: `no_terminator` disappears as a category because
-    nothing is being inferred about where the block stops.
-
-    A block that ends without a control-flow instruction is not malformed. QEMU
-    ends a translation block at a page boundary and at its instruction cap too,
-    so ~33% of vgk's blocks end mid-computation on `mov`, `and`, `not`, `popfq`.
-    Those fall through, and the trace says so.
-    """
-    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
-    md.detail = True
-    JUMP, CALL, RET = (capstone.CS_GRP_JUMP, capstone.CS_GRP_CALL,
-                       capstone.CS_GRP_RET)
-    sizes = {}
-    for a, n in seq:
-        sizes[a] = n
-    blocks, bad = {}, collections.Counter()
-    for rva, size in sizes.items():
-        raw, nm = read_at(secs, rva, size)
-        if len(raw) < size:
-            bad['unreadable'] += 1
-            continue
-        insns, off, last = [], 0, None
-        for i in md.disasm(raw, ib + rva):
-            if i.address - ib - rva != off:
-                break
-            insns.append((i.address - ib, i.mnemonic, i.op_str, i.size))
-            last, off = i, off + i.size
-            if off >= size:
-                break
-        if off != size or last is None:
-            bad['misdecoded'] += 1
-            continue
-        groups = set(last.groups)
-        end = rva + size
-        term, targets, callee = 'fallthrough', [end], None
-        if RET in groups:
-            # NOT a function return. At 0x42617b vgk does
-            # `lea rax,[rip+8]; push [rsp+0x228]; ret`, which is a computed
-            # jump. Treating it as a boundary is what capped function recovery
-            # at 20.2% of blocks, so here it is just an indirect transfer whose
-            # target the trace supplies.
-            term, targets = 'ret', []
-        elif JUMP in groups:
-            direct = last.op_str.startswith('0x')
-            tgt = int(last.op_str, 16) - ib if direct else None
-            if last.mnemonic in TERM_UNCOND:
-                term = 'jmp' if direct else 'jmp_indirect'
-                targets = [tgt] if direct else []
-            else:
-                term = 'jcc' if direct else 'jcc_indirect'
-                targets = ([tgt, end] if direct else [end])
-        elif CALL in groups:
-            direct = last.op_str.startswith('0x')
-            term = 'call' if direct else 'call_indirect'
-            callee = int(last.op_str, 16) - ib if direct else None
-            targets = [end]
-        blocks[rva] = {'insns': insns, 'term': term, 'targets': targets,
-                       'sec': nm, 'callee': callee, 'size': size}
-    if bad:
-        print('  ' + ', '.join(f'{k}: {v:,}' for k, v in bad.items()))
-    return blocks
-
-
-def observed_edges(seq, blocks):
-    """Successors actually taken, from consecutive trace entries.
-
-    Only consecutive pairs count. A block appearing twice in the trace with two
-    different successors has two observed edges, and the count matters: an
-    indirect jump with exactly ONE observed target over 94,208 entries is a
-    dispatch that only ever went one way on this run, which is collapsible with
-    the trace as the warrant. One with many is a real dispatcher.
-    """
-    edges = collections.defaultdict(collections.Counter)
-    for (a, _), (b, _) in zip(seq, itertools.islice(seq, 1, None)):
-        if a in blocks and b in blocks:
-            edges[a][b] += 1
-    return edges
-
-
-def indegree(blocks, edges=None):
-    """Distinct predecessors per block, over static targets AND observed edges.
-
-    Both sources, or the merge is unsound: a block reached only by an indirect
-    jump has static in-degree 0, and merging its one static predecessor into it
-    would silently drop the indirect path.
-
-    DISTINCT predecessors, counted from a set of (pred, target) pairs. Counting
-    edge instances instead double-counts every direct jump -- it appears once as
-    a static target and again as an observed successor -- which puts every
-    trampoline at in-degree 2 and collapses exactly nothing. That was the first
-    result this produced: 12,257 -> 12,257, 0.0% fewer, which reads like a
-    finding about the obfuscator and was a bug in this function.
-    """
-    pairs = set()
-    for a, b in blocks.items():
-        for t in b['targets']:
-            pairs.add((a, t))
-    if edges:
-        for a, succ in edges.items():
-            for t in succ:
-                pairs.add((a, t))
-    indeg = collections.Counter()
-    for _, t in pairs:
-        indeg[t] += 1
-    return indeg
 
 
 def collapse(blocks, edges=None, trace_edges=False):
@@ -306,8 +186,26 @@ def collapse(blocks, edges=None, trace_edges=False):
     only, which is the same scope traceslice already works in -- but it is a
     different claim, so it is off by default and counted separately.
     """
-    indeg = indegree(blocks, edges)
-    merged, gone = dict(blocks), set()
+    # Distinct predecessors per block, over static targets AND observed edges.
+    # Both sources, or the merge is unsound: a block reached only by an
+    # indirect jump has static in-degree 0. DISTINCT, from a set of (pred,
+    # target) pairs: counting edge instances double-counts every direct jump
+    # (static target + observed successor) and collapses nothing -- the first
+    # result this produced, 12,257 -> 12,257, was that bug.
+    pairs = set()
+    for src_rva, b in blocks.items():
+        for t in b['targets']:
+            pairs.add((src_rva, t))
+    if edges:
+        for src_rva, succ in edges.items():
+            for t in succ:
+                pairs.add((src_rva, t))
+    indeg = collections.Counter()
+    for _, t in pairs:
+        indeg[t] += 1
+
+    merged = dict(blocks)
+    gone = set()
     counts = collections.Counter()
     rounds = 0
     changed = True
@@ -320,15 +218,23 @@ def collapse(blocks, edges=None, trace_edges=False):
             term = blk['term']
             kind = None
             if term == 'jmp' and blk['targets']:
-                tgt, kind = blk['targets'][0], 'static-jmp'
+                tgt = blk['targets'][0]
+                kind = 'static-jmp'
             elif term == 'fallthrough' and blk['targets']:
-                tgt, kind = blk['targets'][0], 'static-fallthrough'
+                tgt = blk['targets'][0]
+                kind = 'static-fallthrough'
             elif trace_edges and term in ('jmp_indirect', 'ret') and edges:
-                succ = edges.get(a) or {}
-                live = [t for t in succ if t not in gone]
+                succ = {}
+                if a in edges and edges[a]:
+                    succ = edges[a]
+                live = []
+                for t in succ:
+                    if t not in gone:
+                        live.append(t)
                 if len(succ) != 1 or not live:
                     continue
-                tgt, kind = live[0], 'trace-indirect'
+                tgt = live[0]
+                kind = 'trace-indirect'
             else:
                 continue
             if tgt is None or tgt not in merged or tgt in gone or tgt == a:
@@ -339,51 +245,54 @@ def collapse(blocks, edges=None, trace_edges=False):
             # Drop A's terminator only when it IS one. A fallthrough block ends
             # on ordinary computation -- `mov`, `not`, `popfq` -- and dropping
             # its last instruction would delete a live definition.
-            body = blk['insns'] if kind == 'static-fallthrough' else blk['insns'][:-1]
+            if kind == 'static-fallthrough':
+                body = blk['insns']
+            else:
+                body = blk['insns'][:-1]
             blk['insns'] = body + nxt['insns']
             blk['term'] = nxt['term']
             blk['targets'] = nxt['targets']
-            blk['callee'] = nxt.get('callee')
-            blk['size'] = blk.get('size', 0) + nxt.get('size', 0)
+            if 'callee' in nxt:
+                blk['callee'] = nxt['callee']
+            else:
+                blk['callee'] = None
+            size_a = 0
+            if 'size' in blk:
+                size_a = blk['size']
+            size_b = 0
+            if 'size' in nxt:
+                size_b = nxt['size']
+            blk['size'] = size_a + size_b
             gone.add(tgt)
             counts[kind] += 1
             changed = True
         if rounds > 64:
             break
-    return {k: v for k, v in merged.items() if k not in gone}, rounds, counts
-
-
-def dispatch_report(blocks, edges):
-    """How much of the graph is indirect, and how far the trace gets us."""
-    kinds = ('jmp_indirect', 'call_indirect', 'jcc_indirect', 'ret')
-    rows = []
-    for k in kinds:
-        sites = [a for a, b in blocks.items() if b['term'] == k]
-        if not sites:
-            continue
-        seen = [len(edges.get(a, ())) for a in sites]
-        one = sum(1 for c in seen if c == 1)
-        none = sum(1 for c in seen if c == 0)
-        rows.append((k, len(sites), one, none, max(seen) if seen else 0))
-    print('\n  indirect control flow (static target: none; trace target: observed)')
-    print(f'    {"terminator":16} {"sites":>7} {"1 target":>9} '
-          f'{"0 targets":>10} {"max":>5}')
-    for k, n, one, none, mx in rows:
-        print(f'    {k:16} {n:7,} {one:9,} {none:10,} {mx:5,}')
-    return rows
+    survivors = {}
+    for k, v in merged.items():
+        if k not in gone:
+            survivors[k] = v
+    return survivors, rounds, counts
 
 
 def stats(blocks, label):
     n = len(blocks)
-    tot = sum(len(b['insns']) for b in blocks.values())
-    ones = sum(1 for b in blocks.values() if len(b['insns']) == 1)
-    terms = collections.Counter(b['term'] for b in blocks.values())
+    tot = 0
+    ones = 0
+    terms = collections.Counter()
+    for b in blocks.values():
+        tot += len(b['insns'])
+        if len(b['insns']) == 1:
+            ones += 1
+        terms[b['term']] += 1
     print(f'\n{label}')
     print(f'  blocks              : {n:,}')
     print(f'  instructions        : {tot:,}   mean {tot/max(n,1):.2f}/block')
     print(f'  single-instruction  : {ones:,}  ({100.0*ones/max(n,1):.1f}%)')
-    print('  terminators         : ' + ', '.join(
-        f'{k}={v:,}' for k, v in terms.most_common(6)))
+    term_parts = []
+    for k, v in terms.most_common(6):
+        term_parts.append(f'{k}={v:,}')
+    print('  terminators         : ' + ', '.join(term_parts))
     return n, tot
 
 
@@ -403,36 +312,189 @@ def main():
     ib, secs = load_image(a.image)
     rng = None
     if a.section:
-        rng = next(((lo, hi) for nm, lo, hi, _ in secs if nm == a.section), None)
+        for nm, lo, hi, _ in secs:
+            if nm == a.section:
+                rng = (lo, hi)
+                break
         if rng is None:
             raise SystemExit(f'no section {a.section}')
 
     edges = {}
+    if a.section:
+        section_note = f' in {a.section}'
+    else:
+        section_note = ''
     if a.blocks:
-        seq = read_trace(a.blocks)
+        # (start, size) in execution order, as vgkwatch appends them. The ORDER
+        # is the point: the coverage bitmap this replaces threw it away, and
+        # with it every indirect edge.
+        seq = []
+        for line in open(a.blocks):
+            parts = line.split()
+            if len(parts) != 2:
+                continue
+            try:
+                seq.append((int(parts[0], 16), int(parts[1])))
+            except ValueError:
+                continue
         if rng:
-            seq = [(x, n) for x, n in seq if rng[0] <= x < rng[1]]
-        uniq = len({x for x, _ in seq})
+            in_range = []
+            for x, n in seq:
+                if rng[0] <= x and x < rng[1]:
+                    in_range.append((x, n))
+            seq = in_range
+        distinct = set()
+        for x, _ in seq:
+            distinct.add(x)
+        uniq = len(distinct)
         print(f'{a.image}: {len(seq):,} trace entries, {uniq:,} distinct blocks'
-              + (f' in {a.section}' if a.section else ''))
-        blocks = build_traced(secs, ib, seq)
-        edges = observed_edges(seq, blocks)
+              + section_note)
+
+        # Blocks with the extents the CPU actually used: each decoded to exactly
+        # `size` bytes, so nothing is inferred about where a block stops. A block
+        # ending without a control-flow instruction is not malformed -- QEMU ends
+        # a TB at a page boundary and at its instruction cap, so ~33% of vgk's
+        # blocks end mid-computation and fall through, as the trace says.
+        md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+        md.detail = True
+        JUMP = capstone.CS_GRP_JUMP
+        CALL = capstone.CS_GRP_CALL
+        RET = capstone.CS_GRP_RET
+        sizes = {}
+        for start, n in seq:
+            sizes[start] = n
+        blocks = {}
+        bad = collections.Counter()
+        for rva, size in sizes.items():
+            raw, nm = read_at(secs, rva, size)
+            if len(raw) < size:
+                bad['unreadable'] += 1
+                continue
+            insns = []
+            off = 0
+            last = None
+            for i in md.disasm(raw, ib + rva):
+                if i.address - ib - rva != off:
+                    break
+                insns.append((i.address - ib, i.mnemonic, i.op_str, i.size))
+                last = i
+                off = off + i.size
+                if off >= size:
+                    break
+            if off != size or last is None:
+                bad['misdecoded'] += 1
+                continue
+            groups = set(last.groups)
+            end = rva + size
+            term = 'fallthrough'
+            targets = [end]
+            callee = None
+            if RET in groups:
+                # NOT a function return. At 0x42617b vgk does
+                # `lea rax,[rip+8]; push [rsp+0x228]; ret`, which is a computed
+                # jump. Treating it as a boundary is what capped function recovery
+                # at 20.2% of blocks, so here it is just an indirect transfer whose
+                # target the trace supplies.
+                term = 'ret'
+                targets = []
+            elif JUMP in groups:
+                direct = last.op_str.startswith('0x')
+                tgt = None
+                if direct:
+                    tgt = int(last.op_str, 16) - ib
+                if last.mnemonic in TERM_UNCOND:
+                    if direct:
+                        term = 'jmp'
+                        targets = [tgt]
+                    else:
+                        term = 'jmp_indirect'
+                        targets = []
+                else:
+                    if direct:
+                        term = 'jcc'
+                        targets = [tgt, end]
+                    else:
+                        term = 'jcc_indirect'
+                        targets = [end]
+            elif CALL in groups:
+                direct = last.op_str.startswith('0x')
+                if direct:
+                    term = 'call'
+                    callee = int(last.op_str, 16) - ib
+                else:
+                    term = 'call_indirect'
+                    callee = None
+                targets = [end]
+            blocks[rva] = {'insns': insns, 'term': term, 'targets': targets,
+                           'sec': nm, 'callee': callee, 'size': size}
+        if bad:
+            bad_parts = []
+            for k, v in bad.items():
+                bad_parts.append(f'{k}: {v:,}')
+            print('  ' + ', '.join(bad_parts))
+
+        # Successors actually taken, from consecutive trace entries only. An
+        # indirect jump with exactly ONE observed target is a dispatch that went
+        # one way on this run (collapsible with the trace as warrant); one with
+        # many is a real dispatcher.
+        edges = collections.defaultdict(collections.Counter)
+        for idx in range(len(seq) - 1):
+            src_rva = seq[idx][0]
+            dst_rva = seq[idx + 1][0]
+            if src_rva in blocks and dst_rva in blocks:
+                edges[src_rva][dst_rva] += 1
         print(f'  decoded {len(blocks):,}/{uniq:,} to their traced extent')
     else:
         leaders = leaders_from(open(a.coverage, 'rb').read())
         if rng:
-            leaders = [r for r in leaders if rng[0] <= r < rng[1]]
+            in_range = []
+            for r in leaders:
+                if rng[0] <= r and r < rng[1]:
+                    in_range.append(r)
+            leaders = in_range
         print(f'{a.image}: {len(leaders):,} trace-anchored leaders'
-              + (f' in {a.section}' if a.section else ''))
+              + section_note)
         blocks = build(secs, ib, leaders)
 
     n0, t0 = stats(blocks, 'before collapsing')
+    # how much of the graph is indirect, and how far the trace gets us
     if edges:
-        dispatch_report(blocks, edges)
+        rows = []
+        for k in ('jmp_indirect', 'call_indirect', 'jcc_indirect', 'ret'):
+            sites = []
+            for site_rva, b in blocks.items():
+                if b['term'] == k:
+                    sites.append(site_rva)
+            if not sites:
+                continue
+            seen = []
+            for site_rva in sites:
+                if site_rva in edges:
+                    seen.append(len(edges[site_rva]))
+                else:
+                    seen.append(0)
+            one = 0
+            none = 0
+            for c in seen:
+                if c == 1:
+                    one += 1
+                if c == 0:
+                    none += 1
+            rows.append((k, len(sites), one, none, max(seen)))
+        print('\n  indirect control flow (static target: none; trace target: observed)')
+        print(f'    {"terminator":16} {"sites":>7} {"1 target":>9} '
+              f'{"0 targets":>10} {"max":>5}')
+        for k, n, one, none, mx in rows:
+            print(f'    {k:16} {n:7,} {one:9,} {none:10,} {mx:5,}')
     merged, rounds, counts = collapse(blocks, edges, a.trace_collapse)
     n1, t1 = stats(merged, f'after collapsing ({rounds} rounds)')
-    print('  merges              : ' + (', '.join(
-        f'{k}={v:,}' for k, v in counts.most_common()) or 'none'))
+    merge_parts = []
+    for k, v in counts.most_common():
+        merge_parts.append(f'{k}={v:,}')
+    merge_text = ', '.join(merge_parts)
+    if not merge_text:
+        merge_text = 'none'
+    print('  merges              : ' + merge_text)
     print(f'\n  block reduction     : {n0:,} -> {n1:,}  '
           f'({100.0*(n0-n1)/max(n0,1):.1f}% fewer)')
     if t0 != t1:
@@ -441,11 +503,16 @@ def main():
         # rather than discovering it in a decompilation weeks later.
         lost = t0 - t1
         expect = counts['static-jmp'] + counts['trace-indirect']
-        flag = 'ok' if lost == expect else 'UNEXPECTED'
+        if lost == expect:
+            flag = 'ok'
+        else:
+            flag = 'UNEXPECTED'
         print(f'  instructions        : {t0:,} -> {t1:,}  '
               f'({lost:,} dropped, {expect:,} terminators merged away) {flag}')
 
-    longest = sorted(merged.values(), key=lambda b: -len(b['insns']))[:5]
+    by_length = list(merged.values())
+    by_length.sort(key=lambda b: -len(b['insns']))
+    longest = by_length[:5]
     print('\n  largest recovered blocks:')
     for b in longest:
         st = b['insns'][0][0]
@@ -454,15 +521,22 @@ def main():
 
     if a.dump:
         import json
+        out = {}
+        for k, v in merged.items():
+            insns = []
+            for c, m, o, sz in v['insns']:
+                insns.append([f'{c:#x}', m, o, sz])
+            targets = []
+            for t in v['targets']:
+                targets.append(f'{t:#x}')
+            if v.get('callee'):
+                callee = f'{v["callee"]:#x}'
+            else:
+                callee = None
+            out[f'{k:#x}'] = {'insns': insns, 'term': v['term'], 'targets': targets,
+                              'sec': v['sec'], 'callee': callee}
         with open(a.dump, 'w') as fh:
-            json.dump({f'{k:#x}': {'insns': [[f'{c:#x}', m, o, sz]
-                                             for c, m, o, sz in v['insns']],
-                                   'term': v['term'],
-                                   'targets': [f'{t:#x}' for t in v['targets']],
-                                   'sec': v['sec'],
-                                   'callee': (f'{v["callee"]:#x}'
-                                              if v.get('callee') else None)}
-                       for k, v in merged.items()}, fh)
+            json.dump(out, fh)
         print(f'\n  wrote {a.dump}')
     return 0
 

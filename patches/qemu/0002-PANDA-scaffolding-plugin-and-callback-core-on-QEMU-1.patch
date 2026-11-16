@@ -1,0 +1,4809 @@
+From af45e3cfe7901d5167f6a34e81a80215c94d4f92 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Fri, 21 Aug 2026 16:52:24 -0600
+Subject: [PATCH 2/7] PANDA scaffolding: plugin and callback core on QEMU 10.2
+
+First step of docs/panda-forward-port.md. Brings up the plugin registry and
+callback dispatch that taint2 registers against, built into the per-target
+system emulation because the callback signatures use target_ptr_t.
+
+Upstream carries this as a ~51KB callbacks.c against QEMU 2.9; most of that is
+monitor integration, pandalog, OS introspection and argument plumbing the taint
+port does not need. Reproduced here: the plugin registry, the doubly-linked
+per-callback lists with owner/enabled/context, and the dispatch entry points.
+The API is source-compatible with panda/plugin.h so plugins build unmodified.
+
+The header and API deltas found porting this, all marked PORT-NOTE in place:
+
+  exec/address-spaces.h   -> system/address-spaces.h
+  the memory API          -> system/memory.h
+  TARGET_PAGE_MASK/SIZE   -> exec/target_page.h
+  exec/exec-all.h         -> dissolved; TranslationBlock now in
+                             exec/translation-block.h
+  cpu->env_ptr            -> cpu_env(cpu)            [removed in 8.2]
+  address_space_translate -> gained a trailing MemTxAttrs argument
+  memory_access_is_direct -> gained a trailing MemTxAttrs argument
+  TARGET_FMT_plx          -> HWADDR_FMT_plx
+  the ram_size global     -> current_machine->ram_size
+  CONFIG_SOFTMMU          -> complement of CONFIG_USER_ONLY
+  config-target.h, qemu-common.h -> gone; osdep.h suffices
+
+PANDA's rr_log and pandalog are deliberately not carried: QEMU 10.2 ships
+replay/ and T1's 0001-tpm-record-replay.patch already journals into it.
+
+Builds clean on top of T1+T2 with 42 panda_* symbols linked. Nothing calls the
+dispatchers yet -- the core hooks are the next commit.
+---
+ meson.build                                |    2 +
+ panda/include/panda/callbacks/cb-defs.h    | 2049 ++++++++++++++++++++
+ panda/include/panda/callbacks/cb-macros.h  |  159 ++
+ panda/include/panda/callbacks/cb-support.h |   50 +
+ panda/include/panda/cheaders.h             |   59 +
+ panda/include/panda/common.h               |  680 +++++++
+ panda/include/panda/debug.h                |  124 ++
+ panda/include/panda/plugin.h               |  767 ++++++++
+ panda/include/panda/plugin_plugin.h        |  261 +++
+ panda/include/panda/types.h                |   64 +
+ panda/meson.build                          |   10 +
+ panda/src/callbacks.c                      |  439 +++++
+ 12 files changed, 4664 insertions(+)
+ create mode 100644 panda/include/panda/callbacks/cb-defs.h
+ create mode 100644 panda/include/panda/callbacks/cb-macros.h
+ create mode 100644 panda/include/panda/callbacks/cb-support.h
+ create mode 100644 panda/include/panda/cheaders.h
+ create mode 100644 panda/include/panda/common.h
+ create mode 100644 panda/include/panda/debug.h
+ create mode 100644 panda/include/panda/plugin.h
+ create mode 100644 panda/include/panda/plugin_plugin.h
+ create mode 100644 panda/include/panda/types.h
+ create mode 100644 panda/meson.build
+ create mode 100644 panda/src/callbacks.c
+
+diff --git a/meson.build b/meson.build
+index d929329..071db51 100644
+--- a/meson.build
++++ b/meson.build
+@@ -798,6 +798,7 @@ endif
+ add_project_arguments('-iquote', '.',
+                       '-iquote', meson.current_source_dir(),
+                       '-iquote', meson.current_source_dir() / 'include',
++                      '-iquote', meson.current_source_dir() / 'panda/include',
+                       language: all_languages)
+ 
+ # If a host-specific include directory exists, list that first...
+@@ -3878,6 +3879,7 @@ subdir('stats')
+ subdir('tcg')
+ subdir('fpu')
+ subdir('accel')
++subdir('panda')
+ subdir('plugins')
+ subdir('ebpf')
+ 
+diff --git a/panda/include/panda/callbacks/cb-defs.h b/panda/include/panda/callbacks/cb-defs.h
+new file mode 100644
+index 0000000..39f9421
+--- /dev/null
++++ b/panda/include/panda/callbacks/cb-defs.h
+@@ -0,0 +1,2049 @@
++/* PANDABEGINCOMMENT
++ *
++ * Authors:
++ *  Tim Leek               tleek@ll.mit.edu
++ *  Ryan Whelan            rwhelan@ll.mit.edu
++ *  Joshua Hodosh          josh.hodosh@ll.mit.edu
++ *  Michael Zhivich        mzhivich@ll.mit.edu
++ *  Brendan Dolan-Gavitt   brendandg@gatech.edu
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ * See the COPYING file in the top-level directory.
++ *
++PANDAENDCOMMENT */
++#pragma once
++/*!
++ * @file cb-defs.h
++ * @brief Definitions of the PANDA supported callbacks.
++ */
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// BEGIN_PYPANDA_NEEDS_THIS -- do not delete this comment bc pypanda
++// api autogen needs it.  And don't put any compiler directives
++// between this and END_PYPANDA_NEEDS_THIS except includes of other
++// files in this directory that contain subsections like this one.
++
++typedef enum panda_cb_type {
++    PANDA_CB_BEFORE_BLOCK_TRANSLATE,    // Before translating each basic block
++    PANDA_CB_AFTER_BLOCK_TRANSLATE,     // After translating each basic block
++    PANDA_CB_BEFORE_BLOCK_EXEC_INVALIDATE_OPT, // Before executing each basic
++                                               // block (with option to
++                                               // invalidate, may trigger
++                                               // retranslation)
++    PANDA_CB_BEFORE_TCG_CODEGEN,    // Called right before tcg_codegen.
++    PANDA_CB_BEFORE_BLOCK_EXEC,     // Before executing each basic block
++    PANDA_CB_AFTER_BLOCK_EXEC,      // After executing each basic block
++    PANDA_CB_INSN_TRANSLATE,        // Before an insn is translated
++    PANDA_CB_INSN_EXEC,             // Before an insn is executed
++    PANDA_CB_AFTER_INSN_TRANSLATE,  // After an insn is translated
++    PANDA_CB_AFTER_INSN_EXEC,       // After an insn is executed
++
++    PANDA_CB_VIRT_MEM_BEFORE_READ,  // Before read of virtual memory
++    PANDA_CB_VIRT_MEM_BEFORE_WRITE, // Before write of virtual memory
++    PANDA_CB_PHYS_MEM_BEFORE_READ,  // Before read of physical memory
++    PANDA_CB_PHYS_MEM_BEFORE_WRITE, // Before write of physical memory
++
++    PANDA_CB_VIRT_MEM_AFTER_READ,   // After read of virtual memory
++    PANDA_CB_VIRT_MEM_AFTER_WRITE,  // After write of virtual memory
++    PANDA_CB_PHYS_MEM_AFTER_READ,   // After read of physical memory
++    PANDA_CB_PHYS_MEM_AFTER_WRITE,  // After write of physical memory
++
++    PANDA_CB_MMIO_AFTER_READ,       // After each MMIO read
++    PANDA_CB_MMIO_BEFORE_WRITE,     // Before each MMIO write
++
++    PANDA_CB_HD_READ,               // Each HDD read
++    PANDA_CB_HD_WRITE,              // Each HDD write
++    PANDA_CB_GUEST_HYPERCALL,       // Hypercall from the guest (e.g. CPUID)
++    PANDA_CB_MONITOR,               // Monitor callback
++    PANDA_CB_QMP,                   // QMP callback
++    PANDA_CB_CPU_RESTORE_STATE,     // In cpu_restore_state() (fault/exception)
++    PANDA_CB_BEFORE_LOADVM,         // at start of replay, before loadvm
++    PANDA_CB_ASID_CHANGED,          // When CPU asid (address space identifier) changes
++    PANDA_CB_REPLAY_HD_TRANSFER,    // In replay, hd transfer
++    PANDA_CB_REPLAY_NET_TRANSFER,   // In replay, transfers within network card
++                                    // (currently only E1000)
++    PANDA_CB_REPLAY_SERIAL_RECEIVE, // In replay, right after data is pushed
++                                    // into the serial RX FIFO
++    PANDA_CB_REPLAY_SERIAL_READ,    // In replay, right after a value is read from
++                                    // the serial RX FIFO.
++    PANDA_CB_REPLAY_SERIAL_SEND,    // In replay, right after data is popped from
++                                    // the serial TX FIFO
++    PANDA_CB_REPLAY_SERIAL_WRITE,   // In replay, right after data is pushed into
++                                    // the serial TX FIFO.
++    PANDA_CB_REPLAY_BEFORE_DMA,     // In replay, just before RAM case of
++                                    // cpu_physical_mem_rw
++    PANDA_CB_REPLAY_AFTER_DMA,      // In replay, just after RAM case of
++                                    // cpu_physical_mem_rw
++    PANDA_CB_REPLAY_HANDLE_PACKET,  // In replay, packet in / out
++    PANDA_CB_AFTER_CPU_EXEC_ENTER,  // Just after cpu_exec_enter is called
++    PANDA_CB_BEFORE_CPU_EXEC_EXIT,  // Just before cpu_exec_exit is called
++    PANDA_CB_AFTER_MACHINE_INIT,    // Right after the machine is initialized,
++                                    // before any code runs
++    PANDA_CB_AFTER_LOADVM,          // Right after we restore from a snapshot
++    PANDA_CB_TOP_LOOP,              // At top of loop that manages emulation.
++                                    // A good place to take a snapshot.
++    PANDA_CB_DURING_MACHINE_INIT,   // At the start of machine initialization
++
++    PANDA_CB_MAIN_LOOP_WAIT,        // Called after main_loop in main_loop.c runs
++    PANDA_CB_PRE_SHUTDOWN,          // Just before shutting down
++
++    // Unassigned I/O
++    PANDA_CB_UNASSIGNED_IO_READ,
++    PANDA_CB_UNASSIGNED_IO_WRITE,
++
++    PANDA_CB_BEFORE_HANDLE_EXCEPTION, // Allows you to monitor, modify,
++                                      // or squash exceptions
++
++    PANDA_CB_BEFORE_HANDLE_INTERRUPT, // ditto, for interrupts
++    PANDA_CB_START_BLOCK_EXEC,
++    PANDA_CB_END_BLOCK_EXEC,
++
++    PANDA_CB_LAST
++} panda_cb_type;
++
++// Union of all possible callback function types
++typedef union panda_cb {
++    /* Callback ID: PANDA_CB_BEFORE_BLOCK_EXEC_INVALIDATE_OPT
++
++       before_block_exec_invalidate_opt:
++        Called before execution of every basic block, with the option
++        to invalidate the TB.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB we are about to execute
++
++       Helper call location: cpu-exec.c (indirectly)
++
++       Return value:
++        true if we should invalidate the current translation block
++        and retranslate, false otherwise.
++    */
++    bool (*before_block_exec_invalidate_opt)(CPUState *env, TranslationBlock *tb);
++
++    /* Callback ID: PANDA_CB_BEFORE_TCG_CODEGEN
++
++       before_tcg_codegen:
++        Called before host code generation for every basic block. Enables
++        inspection and modification of the TCG block after lifting from guest
++        code.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB about to be compiled
++
++       Helper call location: translate-all.c
++
++       Return value:
++        None
++    */
++    void (*before_tcg_codegen)(CPUState *env, TranslationBlock *tb);
++
++    /* Callback ID: PANDA_CB_BEFORE_BLOCK_EXEC
++
++       before_block_exec:
++        Called before execution of every basic block.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB we are about to execute
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++    void (*before_block_exec)(CPUState *env, TranslationBlock *tb);
++
++    /* Callback ID: PANDA_CB_AFTER_BLOCK_EXEC
++
++       after_block_exec:
++        Called after execution of every basic block.
++        If exitCode > TB_EXIT_IDX1, then the block exited early.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB we just executed
++        uint8_t exitCode:     why the block execution exited
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++    void (*after_block_exec)(CPUState *env, TranslationBlock *tb, uint8_t exitCode);
++
++    /* Callback ID: PANDA_CB_BEFORE_BLOCK_TRANSLATE
++
++       before_block_translate:
++        Called before translation of each basic block.
++
++       Arguments:
++        CPUState *env:   the current CPU state
++        target_ptr_t pc: the guest PC we are about to translate
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++    void (*before_block_translate)(CPUState *env, target_ptr_t pc);
++
++    /* Callback ID: PANDA_CB_AFTER_BLOCK_TRANSLATE
++
++       after_block_translate:
++        Called after the translation of each basic block.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB we just translated
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++
++       Notes:
++        This is a good place to perform extra passes over the generated
++        code (particularly by manipulating the LLVM code).
++        FIXME: How would this actually work? By this point the out ASM
++        has already been generated. Modify the IR and then regenerate?
++    */
++    void (*after_block_translate)(CPUState *env, TranslationBlock *tb);
++
++    /* Callback ID: PANDA_CB_AFTER_CPU_EXEC_ENTER
++
++       after_cpu_exec_enter:
++        Called after cpu_exec calls cpu_exec_enter function.
++
++       Arguments:
++        CPUState *env: the current CPU state
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++    void (*after_cpu_exec_enter)(CPUState *env);
++
++    /* Callback ID: PANDA_CB_BEFORE_CPU_EXEC_EXIT
++
++       before_cpu_exec_exit:
++        Called before cpu_exec calls cpu_exec_exit function.
++
++       Arguments:
++        CPUState *env: the current CPU state
++        bool ranBlock: true if ran a block since previous cpu_exec_enter
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++    void (*before_cpu_exec_exit)(CPUState *env, bool ranBlock);
++
++    /* Callback ID: PANDA_CB_INSN_TRANSLATE
++
++       insn_translate:
++        Called before the translation of each instruction.
++
++       Arguments:
++        CPUState *env:   the current CPU state
++        target_ptr_t pc: the guest PC we are about to translate
++
++       Helper call location: panda/target/ARCH/translate.c
++
++       Return value:
++        true if PANDA should insert instrumentation into the generated code,
++        false otherwise
++
++       Notes:
++        This allows a plugin writer to instrument only a small number of
++        instructions, avoiding the performance hit of instrumenting everything.
++        If you do want to instrument every single instruction, just return
++        true. See the documentation for PANDA_CB_INSN_EXEC for more detail.
++    */
++    bool (*insn_translate)(CPUState *env, target_ptr_t pc);
++
++    /* Callback ID: PANDA_CB_INSN_EXEC
++
++       insn_exec:
++        Called before execution of any instruction identified by the
++        PANDA_CB_INSN_TRANSLATE callback.
++
++       Arguments:
++        CPUState *env:   the current CPU state
++        target_ptr_t pc: the guest PC we are about to execute
++
++       Helper call location: TBA
++
++       Return value:
++        unused
++
++       Notes:
++        This instrumentation is implemented by generating a call to a
++        helper function just before the instruction itself is generated.
++        This is fairly expensive, which is why it's only enabled via
++        the PANDA_CB_INSN_TRANSLATE callback.
++    */
++    int (*insn_exec)(CPUState *env, target_ptr_t pc);
++
++    /* Callback ID: PANDA_CB_AFTER_INSN_TRANSLATE
++
++       after_insn_translate:
++        Called after the translation of each instruction.
++
++       Arguments:
++        CPUState *env:   the current CPU state
++        target_ptr_t pc: the next guest PC we've translated
++
++       Helper call location: panda/target/ARCH/translate.c
++
++       Return value:
++        true if PANDA should insert instrumentation into the generated code,
++        false otherwise
++
++       Notes:
++        See `insn_translate`, callbacks are registered via PANDA_CB_AFTER_INSN_EXEC
++    */
++    bool (*after_insn_translate)(CPUState *env, target_ptr_t pc);
++
++    /* Callback ID: PANDA_CB_AFTER_INSN_EXEC
++
++       after_insn_exec:
++        Called after execution of an instruction identified by the
++        PANDA_CB_AFTER_INSN_TRANSLATE callback
++
++       Arguments:
++        CPUState *env:   the current CPU state
++        target_ptr_t pc: the next guest PC already executed
++
++       Helper call location: TBA
++
++       Return value:
++        unused
++
++       Notes:
++        See `insn_exec`. Enabled via the PANDA_CB_AFTER_INSN_TRANSLATE callback.
++    */
++    int (*after_insn_exec)(CPUState *env, target_ptr_t pc);
++
++    /* Callback ID: PANDA_CB_VIRT_MEM_BEFORE_READ
++
++       virt_mem_before_read:
++        Called before memory is read.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the read
++        target_ptr_t addr: the (virtual) address being read
++        size_t size:       the size of the read
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*virt_mem_before_read)(CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size);
++
++    /* Callback ID: PANDA_CB_VIRT_MEM_BEFORE_WRITE
++
++       virt_mem_before_write:
++        Called before memory is written.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the write
++        target_ptr_t addr: the (virtual) address being written
++        size_t size:       the size of the write
++        uint8_t *buf:      pointer to the data that is to be written
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*virt_mem_before_write)(CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size, uint8_t *buf);
++
++    /* Callback ID: PANDA_CB_PHYS_MEM_BEFORE_READ
++
++       phys_mem_before_read:
++        Called after memory is read.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the read
++        target_ptr_t addr: the (physical) address being read
++        size_t size:       the size of the read
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*phys_mem_before_read)(CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size);
++
++    /* Callback ID: PANDA_CB_PHYS_MEM_BEFORE_WRITE
++
++       phys_mem_write:
++        Called before memory is written.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the write
++        target_ptr_t addr: the (physical) address being written
++        size_t size:       the size of the write
++        uint8_t *buf:      pointer to the data that is to be written
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*phys_mem_before_write)(CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size, uint8_t *buf);
++
++    /* Callback ID: PANDA_CB_VIRT_MEM_AFTER_READ
++
++       virt_mem_after_read:
++        Called after memory is read.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the read
++        target_ptr_t addr: the (virtual) address being read
++        size_t size:       the size of the read
++        uint8_t *buf:      pointer to data just read
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*virt_mem_after_read)(CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size, uint8_t *buf);
++
++    /* Callback ID: PANDA_CB_VIRT_MEM_AFTER_WRITE
++
++       virt_mem_after_write:
++        Called after memory is written.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the write
++        target_ptr_t addr: the (virtual) address being written
++        size_t size:       the size of the write
++        uint8_t *buf:      pointer to the data that was written
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*virt_mem_after_write)(CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size, uint8_t *buf);
++
++    /* Callback ID: PANDA_CB_PHYS_MEM_AFTER_READ
++
++       phys_mem_after_read:
++        Called after memory is read.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the read
++        target_ptr_t addr: the (physical) address being read
++        size_t size:       the size of the read
++        uint8_t *buf:      pointer to data just read
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*phys_mem_after_read)(CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size, uint8_t *buf);
++
++    /* Callback ID: PANDA_CB_PHYS_MEM_AFTER_WRITE
++
++       phys_mem_write:
++        Called after memory is written.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the write
++        target_ptr_t addr: the (physical) address being written
++        size_t size:       the size of the write
++        uint8_t *buf:      pointer to the data that was written
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*phys_mem_after_write)(CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size, uint8_t *buf);
++
++    /* Callback ID: PANDA_CB_MMIO_AFTER_READ
++
++       mmio_after_read:
++        Called after MMIO memory is read.
++
++       Arguments:
++        CPUState *env:          the current CPU state
++        target_ptr_t physaddr:  the physical address being read from
++        target_ptr_t vaddr:     the virtual address being read from
++        size_t size:            the size of the read
++        uin64_t *val:           the value being read
++
++       Helper call location: cputlb.c
++
++       Return value:
++        none
++    */
++    void (*mmio_after_read)(CPUState *env, target_ptr_t physaddr, target_ptr_t vaddr, size_t size, uint64_t *val);
++
++    /* Callback ID: PANDA_CB_MMIO_BEFORE_WRITE
++
++       mmio_before_write:
++        Called after MMIO memory is written to.
++
++       Arguments:
++        CPUState *env:          the current CPU state
++        target_ptr_t physaddr:  the physical address being written to
++        target_ptr_t vaddr:     the virtual address being written to
++        size_t size:            the size of the write
++        uin64_t *val:           the value being written
++
++       Helper call location: cputlb.c
++
++       Return value:
++        none
++    */
++    void (*mmio_before_write)(CPUState *env, target_ptr_t physaddr, target_ptr_t vaddr, size_t size, uint64_t *val);
++
++    /* Callback ID: PANDA_CB_HD_READ
++       hd_read : called when there is a hard drive read
++
++       Note: this was added to panda_cb_type enum but no callback prototype inserted
++       Here is a stub.  I'm not sure what the args should be.
++       Arguments
++       CPUState *env
++    */
++
++    void (*hd_read)(CPUState *env);
++
++    /* Callback ID: PANDA_CB_HD_WRITE
++       hd_write : called when there is a hard drive write
++
++       Note: this was added to panda_cb_type enum but no callback prototype inserted
++       Here is a stub.  I'm not sure what the args should be.
++       Arguments
++       CPUState *env
++    */
++
++    void (*hd_write)(CPUState *env);
++
++    /* Callback ID: PANDA_CB_GUEST_HYPERCALL
++
++       guest_hypercall:
++        Called when a program inside the guest makes a hypercall to pass
++        information from inside the guest to a plugin
++
++       Arguments:
++        CPUState *env: the current CPU state
++
++       Helper call location: target/i386/misc_helper.c
++
++       Return value:
++        true if the callback has processed the hypercall, false if the
++        hypercall has been ignored.
++
++       Notes:
++        On x86, this is called whenever CPUID is executed. On ARM, the
++        MCR instructions is used. Plugins should check for magic values
++        in the registers to determine if it really is a guest hypercall.
++        Parameters can be passed in other registers. If the plugin
++        processes the hypercall, it should return true so the execution
++        of the normal instruction is skipped.
++    */
++    bool (*guest_hypercall)(CPUState *env);
++
++    /* Callback ID: PANDA_CB_MONITOR
++
++       monitor:
++        Called when someone uses the plugin_cmd monitor command.
++
++       Arguments:
++        Monitor *mon:    a pointer to the Monitor
++        const char *cmd: the command string passed to plugin_cmd
++
++       Helper call location: TBA
++
++       Return value:
++        unused
++
++       Notes:
++        The command is passed as a single string. No parsing is performed
++        on the string before it is passed to the plugin, so each plugin
++        must parse the string as it deems appropriate (e.g. by using strtok
++        and getopt) to do more complex option processing.
++        It is recommended that each plugin implementing this callback respond
++        to the "help" message by listing the commands supported by the plugin.
++        Note that every loaded plugin will have the opportunity to respond to
++        each plugin_cmd; thus it is a good idea to ensure that your plugin's
++        monitor commands are uniquely named, e.g. by using the plugin name
++        as a prefix ("sample_do_foo" rather than "do_foo").
++    */
++    int (*monitor)(Monitor *mon, const char *cmd);
++
++    /* Callback ID: PANDA_CB_QMP
++
++       qmp:
++        Called when someone sends an unhandled QMP command
++
++       Arguments:
++         char *command: the command string as json
++         char *args:    the arguments string as json
++         char **result: pointer to a json result or NULL
++
++       Helper call location: TBA
++
++       Return value:
++         bool: true IFF the command was handled by the plugin
++    */
++    bool (*qmp)(char *command, char* args, char **result);
++
++
++    /* Callback ID: PANDA_CB_CPU_RESTORE_STATE
++
++       cpu_restore_state:
++        Called inside of cpu_restore_state(), when there is a CPU
++        fault/exception.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the current translation block
++
++       Helper call location: translate-all.c
++
++       Return value:
++        none
++    */
++    void (*cpu_restore_state)(CPUState *env, TranslationBlock *tb);
++
++    /* Callback ID: PANDA_CB_BEFORE_LOADVM
++
++       before_loadvm:
++        Called at start of replay, before loadvm is called. This allows
++        us to hook devices' loadvm handlers. Remember to unregister the
++        existing handler for the device first. See the example in the
++        sample plugin.
++
++       Arguments:
++        none
++
++       Helper call location: TBA
++
++       Return value:
++        unused
++    */
++    int (*before_loadvm)(void);
++
++    /* Callback ID: PANDA_CB_ASID_CHANGED
++
++       asid_changed:
++        Called when asid changes.
++
++       Arguments:
++        CPUState *env:       pointer to CPUState
++        target_ptr_t oldval: old asid value
++        target_ptr_t newval: new asid value
++
++       Helper call location: target/i386/helper.c, target/arm/helper.c
++
++       Return value:
++        true if the asid should be prevented from being changed
++        false otherwise
++
++       Notes:
++        The callback is only invoked implemented for x86 and ARM.
++        This should break plugins which rely on it to detect context
++        switches in any other architecture.
++    */
++    bool (*asid_changed)(CPUState *env, target_ptr_t oldval, target_ptr_t newval);
++
++    /* Callback ID:     PANDA_CB_REPLAY_HD_TRANSFER,
++
++       replay_hd_transfer:
++        In replay only. Some kind of data transfer involving hard drive.
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++        uint32_t type:          type of transfer  (Hd_transfer_type)
++        target_ptr_t src_addr:  address for src
++        target_ptr_t dest_addr: address for dest
++        size_t num_bytes:       size of transfer in bytes
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        none
++
++       Helper call location: TBA
++
++       Notes:
++        Unlike most callbacks, this is neither a "before" or "after" callback.
++        In replay the transfer doesn't really happen. We are *at* the point at
++        which it happened, really.
++    */
++    void (*replay_hd_transfer)(CPUState *env, uint32_t type, target_ptr_t src_addr, target_ptr_t dest_addr, size_t num_bytes);
++
++    /* Callback ID:     PANDA_CB_REPLAY_BEFORE_DMA,
++
++       replay_before_dma:
++        In replay only. We are about to dma between qemu buffer and
++        guest memory.
++
++       Arguments:
++        CPUState *env:      pointer to CPUState
++        const uint8_t *buf: pointer to the QEMU's device buffer ussed in the transfer
++        hwaddr addr:        address written to in the guest RAM
++        size_t size:        size of transfer
++        bool is_write:      indicates whether the DMA transfer writes to memory
++
++       Helper call location: exec.c
++
++       Return value:
++        none
++    */
++    void (*replay_before_dma)(CPUState *env, const uint8_t *buf, hwaddr addr, size_t size, bool is_write);
++
++    /* Callback ID:     PANDA_CB_REPLAY_AFTER_DMA,
++
++       In replay only, we are about to dma between qemu buffer and guest memory
++
++       Arguments:
++        CPUState *env:      pointer to CPUState
++        const uint8_t *buf: pointer to the QEMU's device buffer ussed in the transfer
++        hwaddr addr:        address written to in the guest RAM
++        size_t size:        size of transfer
++        bool is_write:      indicates whether the DMA transfer writes to memory
++
++       Helper call location: exec.c
++
++       Return value:
++        none
++    */
++    void (*replay_after_dma)(CPUState *env, const uint8_t *buf, hwaddr addr, size_t size, bool is_write);
++
++    /* Callback ID:   PANDA_CB_REPLAY_HANDLE_PACKET,
++
++       In replay only, we have a packet (incoming / outgoing) in hand.
++
++       Arguments:
++        CPUState *env:         pointer to CPUState
++        uint8_t *buf:          buffer containing packet data
++        size_t size:           num bytes in buffer
++        uint8_t direction:     either `PANDA_NET_RX` or `PANDA_NET_TX`
++        uint64_t buf_addr_rec: the address of `buf` at the time of recording
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        none
++
++       Notes:
++        `buf_addr_rec` corresponds to the address of the device buffer of
++        the emulated NIC. I.e. it is the address of a VM-host-side buffer.
++        It is useful for implementing network tainting in an OS-agnostic
++        way, in conjunction with taint2_label_io().
++
++        FIXME: The `buf_addr_rec` maps to the `uint8_t *buf` field of the
++        internal `RR_handle_packet_args` struct. The field is dumped/loaded
++        to/from the trace without proper serialization/deserialization. As
++        a result, a 64bit build of PANDA will not be able to process traces
++        produced by a 32bit of PANDA, and vice-versa.
++        There are more internal structs that suffer from the same issue.
++        This is an oversight that will eventually be fixed. But as the
++        real impact is minimal (virtually nobody uses 32bit builds),
++        the fix has a very low priority in the bugfix list.
++    */
++    void (*replay_handle_packet)(CPUState *env, uint8_t *buf, size_t size, uint8_t direction, uint64_t buf_addr_rec);
++
++    /* Callback ID:     PANDA_CB_REPLAY_NET_TRANSFER,
++
++       replay_net_transfer:
++       In replay only, some kind of data transfer within the network card
++       (currently, only the E1000 is supported).
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++        uint32_t type:          type of transfer  (Net_transfer_type)
++        uint64_t src_addr:      address for src
++        uint64_t dest_addr:     address for dest
++        size_t num_bytes:       size of transfer in bytes
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        none
++
++       Notes:
++        Unlike most callbacks, this is neither a "before" or "after" callback.
++        In replay the transfer doesn't really happen. We are *at* the point at
++        which it happened, really.
++        Also, the src_addr and dest_addr may be for either host (ie. a location
++        in the emulated network device) or guest, depending upon the type.
++    */
++    void (*replay_net_transfer)(CPUState *env, uint32_t type, uint64_t src_addr, uint64_t dest_addr, size_t num_bytes);
++
++    /* Callback ID:     PANDA_CB_REPLAY_SERIAL_RECEIVE,
++
++        replay_serial_receive:
++        In replay only, called when a byte is received on the serial port.
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++        target_ptr_t fifo_addr: address of the data within the fifo
++        uint8_t value:          value received
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        unused
++    */
++    void (*replay_serial_receive)(CPUState *env, target_ptr_t fifo_addr, uint8_t value);
++
++    /* Callback ID:     PANDA_CB_REPLAY_SERIAL_READ,
++
++       replay_serial_read:
++        In replay only, called when a byte read from the serial RX FIFO
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++        target_ptr_t fifo_addr: address of the data within the fifo (source)
++        uint32_t port_addr:     address of the IO port where data is being read (destination)
++        uint8_t value:          value read
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        none
++    */
++    void (*replay_serial_read)(CPUState *env, target_ptr_t fifo_addr, uint32_t port_addr, uint8_t value);
++
++    /* Callback ID:     PANDA_CB_REPLAY_SERIAL_SEND,
++
++       replay_serial_send:
++        In replay only, called when a byte is sent on the serial port.
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++        target_ptr_t fifo_addr: address of the data within the fifo
++        uint8_t value:          value received
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        none
++    */
++    void (*replay_serial_send)(CPUState *env, target_ptr_t fifo_addr, uint8_t value);
++
++    /* Callback ID:     PANDA_CB_REPLAY_SERIAL_WRITE,
++
++       In replay only, called when a byte written to the serial TX FIFO
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++        target_ptr_t fifo_addr: address of the data within the fifo (source)
++        uint32_t port_addr:     address of the IO port where data is being read (destination)
++        uint8_t value:          value read
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        none
++    */
++    void (*replay_serial_write)(CPUState *env, target_ptr_t fifo_addr, uint32_t port_addr, uint8_t value);
++
++    /* Callback ID:     PANDA_CB_AFTER_MACHINE_INIT
++
++       after_machine_init:
++        Called right after the machine has been initialized, but before
++        any guest code runs.
++
++       Arguments:
++        void *cpu_env: pointer to CPUState
++
++       Helper call location: TBA
++
++       Return value:
++        none
++
++       Notes:
++        This callback allows initialization of components that need
++        access to the RAM, CPU object, etc. E.g. for the taint2 plugin,
++        this is the appropriate place to call taint2_enable_taint().
++    */
++    void (*after_machine_init)(CPUState *env);
++
++    /* Callback ID:     PANDA_CB_AFTER_LOADVM
++
++       after_loadvm:
++        Called right after a snapshot has been loaded (either with loadvm or replay initialization),
++        but before any guest code runs.
++
++       Arguments:
++        void *cpu_env: pointer to CPUState
++
++       Return value:
++        none
++
++    */
++    void (*after_loadvm)(CPUState *env);
++
++    /* Callback ID:     PANDA_CB_TOP_LOOP
++
++       top_loop:
++        Called at the top of the loop that manages emulation.
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++
++       Helper call location: cpus.c
++
++       Return value:
++        unused
++     */
++    void (*top_loop)(CPUState *env);
++    /* Callback ID:     PANDA_CB_DURING_MACHINE_INIT
++
++       during_machine_init: Called in the middle of machine initialization
++
++       Arguments:
++         MachineState *machine: pointer to the machine state
++
++       Return value:
++         None
++     */
++
++    void (*during_machine_init)(MachineState *machine);
++
++    /* Callback ID:     PANDA_CB_MAIN_LOOP_WAIT
++
++       main_loop_wait: Called in IO thread in place where monitor cmds are processed
++
++       Arguments:
++         None
++
++       Return value:
++         None
++     */
++
++    void (*main_loop_wait)(void);
++
++    /* Callback ID:     PANDA_CB_PRE_SHUTDOWN
++
++      pre_shutdown: Called just before qemu shuts down
++
++       Arguments:
++         None
++
++       Return value:
++         None
++     */
++    void (*pre_shutdown)(void);
++
++    /* Callback ID:     PANDA_CB_UNASSIGNED_IO_READ
++
++      unassigned_io_read: Called when the guest attempts to read from an unmapped peripheral via MMIO
++
++       Arguments:
++         pc: Guest program counter at time of write
++         addr: Physical address written to
++         size: Size of write
++         val: Pointer to a buffer that will be passed to the guest as the result of the read
++
++       Return value:
++         True if value read was changed by a PANDA plugin and should be returned
++         False if error-logic (invalid write) should be run
++     */
++    bool (*unassigned_io_read)(CPUState *env, target_ptr_t pc, hwaddr addr, size_t size, uint64_t *val);
++
++    /* Callback ID:     PANDA_CB_UNASSIGNED_IO_WRITE
++
++      unassigned_io_write: Called when the guest attempts to write to an unmapped peripheral via MMIO
++
++       Arguments:
++         pc: Guest program counter at time of write
++         addr: Physical address written to
++         size: Size of write
++         val: Data being written, up to 8 bytes
++
++       Return value:
++         True if the write should be allowed without error
++         False if normal behavior should be used (error-logic)
++     */
++    bool (*unassigned_io_write)(CPUState *env, target_ptr_t pc, hwaddr addr, size_t size, uint64_t val);
++
++
++    /* Callback ID:     PANDA_CB_BEFORE_HANDLE_EXCEPTION
++
++       before_handle_exception: Called just before we are about to
++       handle an exception.
++
++       Note: only called for cpu->exception_index > 0
++
++       Arguments:
++         exception_index (the current exception number)
++
++       Return value:
++         a new exception_index.
++
++       Note: There might be more than one callback for this location.
++       First callback that returns an exception index that *differs*
++       from the one passed as an arg wins. That is what we return as
++       the new exception index, which will replace
++       cpu->exception_index
++
++     */
++
++    int32_t (*before_handle_exception)(CPUState *cpu, int32_t exception_index);
++
++    /* Callback ID:     PANDA_CB_BEFORE_HANDLE_INTERRUPT
++
++       before_handle_interrupt: Called just before we are about to
++       handle an interrupt.
++
++       Arguments:
++         interrupt request
++
++       Return value:
++         new interrupt_rquest
++
++       Note: There might be more than one callback for this location.
++       First callback that returns an interrupt_request that *differs*
++       from the one passed as an arg wins.
++
++     */
++
++
++    int32_t (*before_handle_interrupt)(CPUState *cpu, int32_t interrupt_request);
++    
++    /* Callback ID: PANDA_CB_START_BLOCK_EXEC
++
++       start_block_exec:
++        This is like before_block_exec except its part of the TCG stream.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB we are executing
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++
++    void (*start_block_exec)(CPUState *cpu, TranslationBlock* tb);
++
++    /* Callback ID: PANDA_CB_END_BLOCK_EXEC
++
++       end_block_exec:
++        This is like after_block_exec except its part of the TCG stream.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB we are executing
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++    void (*end_block_exec)(CPUState *cpu, TranslationBlock* tb);
++
++    /* cbaddr is a dummy union member.
++
++       This union only contains function pointers.
++       Using the cbaddr member one can compare if two union instances
++       point to the same callback function. In principle, any other
++       member could be used instead.
++       However, cbaddr provides neutral semantics for the comparisson.
++    */
++
++    void (*cbaddr)(void);
++
++} panda_cb;
++
++typedef union panda_cb_with_context {
++    /* Callback ID: PANDA_CB_BEFORE_BLOCK_EXEC_INVALIDATE_OPT
++
++       before_block_exec_invalidate_opt:
++        Called before execution of every basic block, with the option
++        to invalidate the TB.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB we are about to execute
++
++       Helper call location: cpu-exec.c (indirectly)
++
++       Return value:
++        true if we should invalidate the current translation block
++        and retranslate, false otherwise.
++    */
++    bool (*before_block_exec_invalidate_opt)(void* context, CPUState *env, TranslationBlock *tb);
++
++    /* Callback ID: PANDA_CB_BEFORE_TCG_CODEGEN
++
++       before_tcg_codegen:
++        Called before host code generation for every basic block. Enables
++        inspection and modification of the TCG block after lifting from guest
++        code.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB about to be compiled
++
++       Helper call location: translate-all.c
++
++       Return value:
++        None
++    */
++    void (*before_tcg_codegen)(void* context, CPUState *env, TranslationBlock *tb);
++
++    /* Callback ID: PANDA_CB_BEFORE_BLOCK_EXEC
++
++       before_block_exec:
++        Called before execution of every basic block.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB we are about to execute
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++    void (*before_block_exec)(void* context, CPUState *env, TranslationBlock *tb);
++
++    /* Callback ID: PANDA_CB_AFTER_BLOCK_EXEC
++
++       after_block_exec:
++        Called after execution of every basic block.
++        If exitCode > TB_EXIT_IDX1, then the block exited early.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB we just executed
++        uint8_t exitCode:     why the block execution exited
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++    void (*after_block_exec)(void* context, CPUState *env, TranslationBlock *tb, uint8_t exitCode);
++
++    /* Callback ID: PANDA_CB_BEFORE_BLOCK_TRANSLATE
++
++       before_block_translate:
++        Called before translation of each basic block.
++
++       Arguments:
++        CPUState *env:   the current CPU state
++        target_ptr_t pc: the guest PC we are about to translate
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++    void (*before_block_translate)(void* context, CPUState *env, target_ptr_t pc);
++
++    /* Callback ID: PANDA_CB_AFTER_BLOCK_TRANSLATE
++
++       after_block_translate:
++        Called after the translation of each basic block.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB we just translated
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++
++       Notes:
++        This is a good place to perform extra passes over the generated
++        code (particularly by manipulating the LLVM code).
++        FIXME: How would this actually work? By this point the out ASM
++        has already been generated. Modify the IR and then regenerate?
++    */
++    void (*after_block_translate)(void* context, CPUState *env, TranslationBlock *tb);
++
++    /* Callback ID: PANDA_CB_AFTER_CPU_EXEC_ENTER
++
++       after_cpu_exec_enter:
++        Called after cpu_exec calls cpu_exec_enter function.
++
++       Arguments:
++        CPUState *env: the current CPU state
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++    void (*after_cpu_exec_enter)(void* context, CPUState *env);
++
++    /* Callback ID: PANDA_CB_BEFORE_CPU_EXEC_EXIT
++
++       before_cpu_exec_exit:
++        Called before cpu_exec calls cpu_exec_exit function.
++
++       Arguments:
++        CPUState *env: the current CPU state
++        bool ranBlock: true if ran a block since previous cpu_exec_enter
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++    void (*before_cpu_exec_exit)(void* context, CPUState *env, bool ranBlock);
++
++    /* Callback ID: PANDA_CB_INSN_TRANSLATE
++
++       insn_translate:
++        Called before the translation of each instruction.
++
++       Arguments:
++        CPUState *env:   the current CPU state
++        target_ptr_t pc: the guest PC we are about to translate
++
++       Helper call location: panda/target/ARCH/translate.c
++
++       Return value:
++        true if PANDA should insert instrumentation into the generated code,
++        false otherwise
++
++       Notes:
++        This allows a plugin writer to instrument only a small number of
++        instructions, avoiding the performance hit of instrumenting everything.
++        If you do want to instrument every single instruction, just return
++        true. See the documentation for PANDA_CB_INSN_EXEC for more detail.
++    */
++    bool (*insn_translate)(void* context, CPUState *env, target_ptr_t pc);
++
++    /* Callback ID: PANDA_CB_INSN_EXEC
++
++       insn_exec:
++        Called before execution of any instruction identified by the
++        PANDA_CB_INSN_TRANSLATE callback.
++
++       Arguments:
++        CPUState *env:   the current CPU state
++        target_ptr_t pc: the guest PC we are about to execute
++
++       Helper call location: TBA
++
++       Return value:
++        unused
++
++       Notes:
++        This instrumentation is implemented by generating a call to a
++        helper function just before the instruction itself is generated.
++        This is fairly expensive, which is why it's only enabled via
++        the PANDA_CB_INSN_TRANSLATE callback.
++    */
++    int (*insn_exec)(void* context, CPUState *env, target_ptr_t pc);
++
++    /* Callback ID: PANDA_CB_AFTER_INSN_TRANSLATE
++
++       after_insn_translate:
++        Called after the translation of each instruction.
++
++       Arguments:
++        CPUState *env:   the current CPU state
++        target_ptr_t pc: the next guest PC we've translated
++
++       Helper call location: panda/target/ARCH/translate.c
++
++       Return value:
++        true if PANDA should insert instrumentation into the generated code,
++        false otherwise
++
++       Notes:
++        See `insn_translate`, callbacks are registered via PANDA_CB_AFTER_INSN_EXEC
++    */
++    bool (*after_insn_translate)(void* context, CPUState *env, target_ptr_t pc);
++
++    /* Callback ID: PANDA_CB_AFTER_INSN_EXEC
++
++       after_insn_exec:
++        Called after execution of an instruction identified by the
++        PANDA_CB_AFTER_INSN_TRANSLATE callback
++
++       Arguments:
++        CPUState *env:   the current CPU state
++        target_ptr_t pc: the next guest PC already executed
++
++       Helper call location: TBA
++
++       Return value:
++        unused
++
++       Notes:
++        See `insn_exec`. Enabled via the PANDA_CB_AFTER_INSN_TRANSLATE callback.
++    */
++    int (*after_insn_exec)(void* context, CPUState *env, target_ptr_t pc);
++
++    /* Callback ID: PANDA_CB_VIRT_MEM_BEFORE_READ
++
++       virt_mem_before_read:
++        Called before memory is read.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the read
++        target_ptr_t addr: the (virtual) address being read
++        size_t size:       the size of the read
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*virt_mem_before_read)(void* context, CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size);
++
++    /* Callback ID: PANDA_CB_VIRT_MEM_BEFORE_WRITE
++
++       virt_mem_before_write:
++        Called before memory is written.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the write
++        target_ptr_t addr: the (virtual) address being written
++        size_t size:       the size of the write
++        uint8_t *buf:      pointer to the data that is to be written
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*virt_mem_before_write)(void* context, CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size, uint8_t *buf);
++
++    /* Callback ID: PANDA_CB_PHYS_MEM_BEFORE_READ
++
++       phys_mem_before_read:
++        Called after memory is read.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the read
++        target_ptr_t addr: the (physical) address being read
++        size_t size:       the size of the read
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*phys_mem_before_read)(void* context, CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size);
++
++    /* Callback ID: PANDA_CB_PHYS_MEM_BEFORE_WRITE
++
++       phys_mem_write:
++        Called before memory is written.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the write
++        target_ptr_t addr: the (physical) address being written
++        size_t size:       the size of the write
++        uint8_t *buf:      pointer to the data that is to be written
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*phys_mem_before_write)(void* context, CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size, uint8_t *buf);
++
++    /* Callback ID: PANDA_CB_VIRT_MEM_AFTER_READ
++
++       virt_mem_after_read:
++        Called after memory is read.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the read
++        target_ptr_t addr: the (virtual) address being read
++        size_t size:       the size of the read
++        uint8_t *buf:      pointer to data just read
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*virt_mem_after_read)(void* context, CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size, uint8_t *buf);
++
++    /* Callback ID: PANDA_CB_VIRT_MEM_AFTER_WRITE
++
++       virt_mem_after_write:
++        Called after memory is written.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the write
++        target_ptr_t addr: the (virtual) address being written
++        size_t size:       the size of the write
++        uint8_t *buf:      pointer to the data that was written
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*virt_mem_after_write)(void* context, CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size, uint8_t *buf);
++
++    /* Callback ID: PANDA_CB_PHYS_MEM_AFTER_READ
++
++       phys_mem_after_read:
++        Called after memory is read.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the read
++        target_ptr_t addr: the (physical) address being read
++        size_t size:       the size of the read
++        uint8_t *buf:      pointer to data just read
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*phys_mem_after_read)(void* context, CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size, uint8_t *buf);
++
++    /* Callback ID: PANDA_CB_PHYS_MEM_AFTER_WRITE
++
++       phys_mem_write:
++        Called after memory is written.
++
++       Arguments:
++        CPUState *env:     the current CPU state
++        target_ptr_t pc:   the guest PC doing the write
++        target_ptr_t addr: the (physical) address being written
++        size_t size:       the size of the write
++        uint8_t *buf:      pointer to the data that was written
++
++       Helper call location: TBA
++
++       Return value:
++        none
++    */
++    void (*phys_mem_after_write)(void* context, CPUState *env, target_ptr_t pc, target_ptr_t addr, size_t size, uint8_t *buf);
++
++    /* Callback ID: PANDA_CB_MMIO_AFTER_READ
++
++       mmio_after_read:
++        Called after MMIO memory is read.
++
++       Arguments:
++        CPUState *env:          the current CPU state
++        target_ptr_t physaddr:  the physical address being read from
++        target_ptr_t vaddr:     the virtual address being read from
++        size_t size:            the size of the read
++        uin64_t *val:           the value being read
++
++       Helper call location: cputlb.c
++
++       Return value:
++        none
++    */
++    void (*mmio_after_read)(void* context, CPUState *env, target_ptr_t physaddr, target_ptr_t vaddr, size_t size, uint64_t *val);
++
++    /* Callback ID: PANDA_CB_MMIO_BEFORE_WRITE
++
++       mmio_before_write:
++        Called after MMIO memory is written to.
++
++       Arguments:
++        CPUState *env:          the current CPU state
++        target_ptr_t physaddr:  the physical address being written to
++        target_ptr_t vaddr:     the virtual address being written to
++        size_t size:            the size of the write
++        uin64_t *val:           the value being written
++
++       Helper call location: cputlb.c
++
++       Return value:
++        none
++    */
++    void (*mmio_before_write)(void* context, CPUState *env, target_ptr_t physaddr, target_ptr_t vaddr, size_t size, uint64_t *val);
++
++    /* Callback ID: PANDA_CB_HD_READ
++       hd_read : called when there is a hard drive read
++
++       Note: this was added to panda_cb_type enum but no callback prototype inserted
++       Here is a stub.  I'm not sure what the args should be.
++       Arguments
++       CPUState *env
++    */
++
++    void (*hd_read)(void* context, CPUState *env);
++
++    /* Callback ID: PANDA_CB_HD_WRITE
++       hd_write : called when there is a hard drive write
++
++       Note: this was added to panda_cb_type enum but no callback prototype inserted
++       Here is a stub.  I'm not sure what the args should be.
++       Arguments
++       CPUState *env
++    */
++
++    void (*hd_write)(void* context, CPUState *env);
++
++    /* Callback ID: PANDA_CB_GUEST_HYPERCALL
++
++       guest_hypercall:
++        Called when a program inside the guest makes a hypercall to pass
++        information from inside the guest to a plugin
++
++       Arguments:
++        CPUState *env: the current CPU state
++
++       Helper call location: target/i386/misc_helper.c
++
++       Return value:
++        true if the callback has processed the hypercall, false if the
++        hypercall has been ignored.
++
++       Notes:
++        On x86, this is called whenever CPUID is executed. On ARM, the
++        MCR instructions is used. Plugins should check for magic values
++        in the registers to determine if it really is a guest hypercall.
++        Parameters can be passed in other registers. If the plugin
++        processes the hypercall, it should return true so the execution
++        of the normal instruction is skipped.
++    */
++    bool (*guest_hypercall)(void* context, CPUState *env);
++
++    /* Callback ID: PANDA_CB_MONITOR
++
++       monitor:
++        Called when someone uses the plugin_cmd monitor command.
++
++       Arguments:
++        Monitor *mon:    a pointer to the Monitor
++        const char *cmd: the command string passed to plugin_cmd
++
++       Helper call location: TBA
++
++       Return value:
++        unused
++
++       Notes:
++        The command is passed as a single string. No parsing is performed
++        on the string before it is passed to the plugin, so each plugin
++        must parse the string as it deems appropriate (e.g. by using strtok
++        and getopt) to do more complex option processing.
++        It is recommended that each plugin implementing this callback respond
++        to the "help" message by listing the commands supported by the plugin.
++        Note that every loaded plugin will have the opportunity to respond to
++        each plugin_cmd; thus it is a good idea to ensure that your plugin's
++        monitor commands are uniquely named, e.g. by using the plugin name
++        as a prefix ("sample_do_foo" rather than "do_foo").
++    */
++    int (*monitor)(void* context, Monitor *mon, const char *cmd);
++
++    /* Callback ID: PANDA_CB_QMP
++
++       qmp:
++        Called when someone sends an unhandled QMP command
++
++       Arguments:
++         char *command: the command string as json
++         char *args:    the arguments string as json
++         char **result: pointer to a json result or NULL
++
++       Helper call location: TBA
++
++       Return value:
++         bool: true IFF the command was handled by the plugin
++    */
++    bool (*qmp)(void* context, char *command, char* args, char **result);
++
++
++    /* Callback ID: PANDA_CB_CPU_RESTORE_STATE
++
++       cpu_restore_state:
++        Called inside of cpu_restore_state(), when there is a CPU
++        fault/exception.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the current translation block
++
++       Helper call location: translate-all.c
++
++       Return value:
++        none
++    */
++    void (*cpu_restore_state)(void* context, CPUState *env, TranslationBlock *tb);
++
++    /* Callback ID: PANDA_CB_BEFORE_LOADVM
++
++       before_loadvm:
++        Called at start of replay, before loadvm is called. This allows
++        us to hook devices' loadvm handlers. Remember to unregister the
++        existing handler for the device first. See the example in the
++        sample plugin.
++
++       Arguments:
++        none
++
++       Helper call location: TBA
++
++       Return value:
++        unused
++    */
++    int (*before_loadvm)(void* context);
++
++    /* Callback ID: PANDA_CB_ASID_CHANGED
++
++       asid_changed:
++        Called when asid changes.
++
++       Arguments:
++        CPUState *env:       pointer to CPUState
++        target_ptr_t oldval: old asid value
++        target_ptr_t newval: new asid value
++
++       Helper call location: target/i386/helper.c, target/arm/helper.c
++
++       Return value:
++        true if the asid should be prevented from being changed
++        false otherwise
++
++       Notes:
++        The callback is only invoked implemented for x86 and ARM.
++        This should break plugins which rely on it to detect context
++        switches in any other architecture.
++    */
++    bool (*asid_changed)(void* context, CPUState *env, target_ptr_t oldval, target_ptr_t newval);
++
++    /* Callback ID:     PANDA_CB_REPLAY_HD_TRANSFER,
++
++       replay_hd_transfer:
++        In replay only. Some kind of data transfer involving hard drive.
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++        uint32_t type:          type of transfer  (Hd_transfer_type)
++        target_ptr_t src_addr:  address for src
++        target_ptr_t dest_addr: address for dest
++        size_t num_bytes:       size of transfer in bytes
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        none
++
++       Helper call location: TBA
++
++       Notes:
++        Unlike most callbacks, this is neither a "before" or "after" callback.
++        In replay the transfer doesn't really happen. We are *at* the point at
++        which it happened, really.
++    */
++    void (*replay_hd_transfer)(void* context, CPUState *env, uint32_t type, target_ptr_t src_addr, target_ptr_t dest_addr, size_t num_bytes);
++
++    /* Callback ID:     PANDA_CB_REPLAY_BEFORE_DMA,
++
++       replay_before_dma:
++        In replay only. We are about to dma between qemu buffer and
++        guest memory.
++
++       Arguments:
++        CPUState *env:      pointer to CPUState
++        const uint8_t *buf: pointer to the QEMU's device buffer ussed in the transfer
++        hwaddr addr:        address written to in the guest RAM
++        size_t size:        size of transfer
++        bool is_write:      indicates whether the DMA transfer writes to memory
++
++       Helper call location: exec.c
++
++       Return value:
++        none
++    */
++    void (*replay_before_dma)(void* context, CPUState *env, const uint8_t *buf, hwaddr addr, size_t size, bool is_write);
++
++    /* Callback ID:     PANDA_CB_REPLAY_AFTER_DMA,
++
++       In replay only, we are about to dma between qemu buffer and guest memory
++
++       Arguments:
++        CPUState *env:      pointer to CPUState
++        const uint8_t *buf: pointer to the QEMU's device buffer ussed in the transfer
++        hwaddr addr:        address written to in the guest RAM
++        size_t size:        size of transfer
++        bool is_write:      indicates whether the DMA transfer writes to memory
++
++       Helper call location: exec.c
++
++       Return value:
++        none
++    */
++    void (*replay_after_dma)(void* context, CPUState *env, const uint8_t *buf, hwaddr addr, size_t size, bool is_write);
++
++    /* Callback ID:   PANDA_CB_REPLAY_HANDLE_PACKET,
++
++       In replay only, we have a packet (incoming / outgoing) in hand.
++
++       Arguments:
++        CPUState *env:         pointer to CPUState
++        uint8_t *buf:          buffer containing packet data
++        size_t size:           num bytes in buffer
++        uint8_t direction:     either `PANDA_NET_RX` or `PANDA_NET_TX`
++        uint64_t buf_addr_rec: the address of `buf` at the time of recording
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        none
++
++       Notes:
++        `buf_addr_rec` corresponds to the address of the device buffer of
++        the emulated NIC. I.e. it is the address of a VM-host-side buffer.
++        It is useful for implementing network tainting in an OS-agnostic
++        way, in conjunction with taint2_label_io().
++
++        FIXME: The `buf_addr_rec` maps to the `uint8_t *buf` field of the
++        internal `RR_handle_packet_args` struct. The field is dumped/loaded
++        to/from the trace without proper serialization/deserialization. As
++        a result, a 64bit build of PANDA will not be able to process traces
++        produced by a 32bit of PANDA, and vice-versa.
++        There are more internal structs that suffer from the same issue.
++        This is an oversight that will eventually be fixed. But as the
++        real impact is minimal (virtually nobody uses 32bit builds),
++        the fix has a very low priority in the bugfix list.
++    */
++    void (*replay_handle_packet)(void* context, CPUState *env, uint8_t *buf, size_t size, uint8_t direction, uint64_t buf_addr_rec);
++
++    /* Callback ID:     PANDA_CB_REPLAY_NET_TRANSFER,
++
++       replay_net_transfer:
++       In replay only, some kind of data transfer within the network card
++       (currently, only the E1000 is supported).
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++        uint32_t type:          type of transfer  (Net_transfer_type)
++        uint64_t src_addr:      address for src
++        uint64_t dest_addr:     address for dest
++        size_t num_bytes:       size of transfer in bytes
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        none
++
++       Notes:
++        Unlike most callbacks, this is neither a "before" or "after" callback.
++        In replay the transfer doesn't really happen. We are *at* the point at
++        which it happened, really.
++        Also, the src_addr and dest_addr may be for either host (ie. a location
++        in the emulated network device) or guest, depending upon the type.
++    */
++    void (*replay_net_transfer)(void* context, CPUState *env, uint32_t type, uint64_t src_addr, uint64_t dest_addr, size_t num_bytes);
++
++    /* Callback ID:     PANDA_CB_REPLAY_SERIAL_RECEIVE,
++
++        replay_serial_receive:
++        In replay only, called when a byte is received on the serial port.
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++        target_ptr_t fifo_addr: address of the data within the fifo
++        uint8_t value:          value received
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        unused
++    */
++    void (*replay_serial_receive)(void* context, CPUState *env, target_ptr_t fifo_addr, uint8_t value);
++
++    /* Callback ID:     PANDA_CB_REPLAY_SERIAL_READ,
++
++       replay_serial_read:
++        In replay only, called when a byte read from the serial RX FIFO
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++        target_ptr_t fifo_addr: address of the data within the fifo (source)
++        uint32_t port_addr:     address of the IO port where data is being read (destination)
++        uint8_t value:          value read
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        none
++    */
++    void (*replay_serial_read)(void* context, CPUState *env, target_ptr_t fifo_addr, uint32_t port_addr, uint8_t value);
++
++    /* Callback ID:     PANDA_CB_REPLAY_SERIAL_SEND,
++
++       replay_serial_send:
++        In replay only, called when a byte is sent on the serial port.
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++        target_ptr_t fifo_addr: address of the data within the fifo
++        uint8_t value:          value received
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        none
++    */
++    void (*replay_serial_send)(void* context, CPUState *env, target_ptr_t fifo_addr, uint8_t value);
++
++    /* Callback ID:     PANDA_CB_REPLAY_SERIAL_WRITE,
++
++       In replay only, called when a byte written to the serial TX FIFO
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++        target_ptr_t fifo_addr: address of the data within the fifo (source)
++        uint32_t port_addr:     address of the IO port where data is being read (destination)
++        uint8_t value:          value read
++
++       Helper call location: panda/src/rr/rr_log.c
++
++       Return value:
++        none
++    */
++    void (*replay_serial_write)(void* context, CPUState *env, target_ptr_t fifo_addr, uint32_t port_addr, uint8_t value);
++
++    /* Callback ID:     PANDA_CB_AFTER_MACHINE_INIT
++
++       after_machine_init:
++        Called right after the machine has been initialized, but before
++        any guest code runs.
++
++       Arguments:
++        void *cpu_env: pointer to CPUState
++
++       Helper call location: TBA
++
++       Return value:
++        none
++
++       Notes:
++        This callback allows initialization of components that need
++        access to the RAM, CPU object, etc. E.g. for the taint2 plugin,
++        this is the appropriate place to call taint2_enable_taint().
++    */
++    void (*after_machine_init)(void* context, CPUState *env);
++
++    /* Callback ID:     PANDA_CB_AFTER_LOADVM
++
++       after_loadvm:
++        Called right after a snapshot has been loaded (either with loadvm or replay initialization),
++        but before any guest code runs.
++
++       Arguments:
++        void *cpu_env: pointer to CPUState
++
++       Return value:
++        none
++
++    */
++    void (*after_loadvm)(void* context, CPUState *env);
++
++    /* Callback ID:     PANDA_CB_TOP_LOOP
++
++       top_loop:
++        Called at the top of the loop that manages emulation.
++
++       Arguments:
++        CPUState *env:          pointer to CPUState
++
++       Helper call location: cpus.c
++
++       Return value:
++        unused
++     */
++    void (*top_loop)(void* context, CPUState *env);
++    /* Callback ID:     PANDA_CB_DURING_MACHINE_INIT
++
++       during_machine_init: Called in the middle of machine initialization
++
++       Arguments:
++         MachineState *machine: pointer to the machine state
++
++       Return value:
++         None
++     */
++
++    void (*during_machine_init)(void* context, MachineState *machine);
++
++    /* Callback ID:     PANDA_CB_MAIN_LOOP_WAIT
++
++       main_loop_wait: Called in IO thread in place where monitor cmds are processed
++
++       Arguments:
++         None
++
++       Return value:
++         None
++     */
++
++    void (*main_loop_wait)(void* context);
++
++    /* Callback ID:     PANDA_CB_PRE_SHUTDOWN
++
++      pre_shutdown: Called just before qemu shuts down
++
++       Arguments:
++         None
++
++       Return value:
++         None
++     */
++    void (*pre_shutdown)(void* context);
++
++    /* Callback ID:     PANDA_CB_UNASSIGNED_IO_READ
++
++      unassigned_io_read: Called when the guest attempts to read from an unmapped peripheral via MMIO
++
++       Arguments:
++         pc: Guest program counter at time of write
++         addr: Physical address written to
++         size: Size of write
++         val: Pointer to a buffer that will be passed to the guest as the result of the read
++
++       Return value:
++         True if value read was changed by a PANDA plugin and should be returned
++         False if error-logic (invalid write) should be run
++     */
++    bool (*unassigned_io_read)(void* context, CPUState *env, target_ptr_t pc, hwaddr addr, size_t size, uint64_t *val);
++
++    /* Callback ID:     PANDA_CB_UNASSIGNED_IO_WRITE
++
++      unassigned_io_write: Called when the guest attempts to write to an unmapped peripheral via MMIO
++
++       Arguments:
++         pc: Guest program counter at time of write
++         addr: Physical address written to
++         size: Size of write
++         val: Data being written, up to 8 bytes
++
++       Return value:
++         True if the write should be allowed without error
++         False if normal behavior should be used (error-logic)
++     */
++    bool (*unassigned_io_write)(void* context, CPUState *env, target_ptr_t pc, hwaddr addr, size_t size, uint64_t val);
++
++
++    /* Callback ID:     PANDA_CB_BEFORE_HANDLE_EXCEPTION
++
++       before_handle_exception: Called just before we are about to
++       handle an exception.
++
++       Note: only called for cpu->exception_index > 0
++
++       Arguments:
++         exception_index (the current exception number)
++
++       Return value:
++         a new exception_index.
++
++       Note: There might be more than one callback for this location.
++       First callback that returns an exception index that *differs*
++       from the one passed as an arg wins. That is what we return as
++       the new exception index, which will replace
++       cpu->exception_index
++
++     */
++
++    int32_t (*before_handle_exception)(void* context, CPUState *cpu, int32_t exception_index);
++
++    /* Callback ID:     PANDA_CB_BEFORE_HANDLE_INTERRUPT
++
++       before_handle_interrupt: Called just before we are about to
++       handle an interrupt.
++
++       Arguments:
++         interrupt request
++
++       Return value:
++         new interrupt_rquest
++
++       Note: There might be more than one callback for this location.
++       First callback that returns an interrupt_request that *differs*
++       from the one passed as an arg wins.
++
++     */
++
++
++    int32_t (*before_handle_interrupt)(void* context, CPUState *cpu, int32_t interrupt_request);
++    
++    /* Callback ID: PANDA_CB_START_BLOCK_EXEC
++
++       start_block_exec:
++        This is like before_block_exec except its part of the TCG stream.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB we are executing
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++
++    void (*start_block_exec)(void* context, CPUState *cpu, TranslationBlock* tb);
++
++    /* Callback ID: PANDA_CB_END_BLOCK_EXEC
++
++       end_block_exec:
++        This is like after_block_exec except its part of the TCG stream.
++
++       Arguments:
++        CPUState *env:        the current CPU state
++        TranslationBlock *tb: the TB we are executing
++
++       Helper call location: cpu-exec.c
++
++       Return value:
++        none
++    */
++    void (*end_block_exec)(void* context, CPUState *cpu, TranslationBlock* tb);
++
++    /* cbaddr is a dummy union member.
++
++       This union only contains function pointers.
++       Using the cbaddr member one can compare if two union instances
++       point to the same callback function. In principle, any other
++       member could be used instead.
++       However, cbaddr provides neutral semantics for the comparisson.
++    */
++
++    void (*cbaddr)(void);
++
++} panda_cb_with_context;
++
++// END_PYPANDA_NEEDS_THIS -- do not delete this comment!
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/panda/include/panda/callbacks/cb-macros.h b/panda/include/panda/callbacks/cb-macros.h
+new file mode 100644
+index 0000000..5b3cb75
+--- /dev/null
++++ b/panda/include/panda/callbacks/cb-macros.h
+@@ -0,0 +1,159 @@
++// Macros to help with cb-support.c
++
++// The COMBINE_TYPES series of macros will combine a list of
++// (type1, var1, type2, var2, ...) into (type1 var1, type2 var2...)
++// Supports up to 10 elements (5 pairs)
++// Given a list of types and variables, combine them - (int, b, bool, d) -> (int b, bool d)
++#define COMBINE_TYPES0(...)
++#define COMBINE_TYPES1_(second, ...) second
++#define COMBINE_TYPES1(first, ...) first COMBINE_TYPES1_(__VA_ARGS__)
++#define COMBINE_TYPES2_(second, ...) second, COMBINE_TYPES1(__VA_ARGS__)
++#define COMBINE_TYPES2(first, ...) first COMBINE_TYPES2_(__VA_ARGS__)
++#define COMBINE_TYPES3_(second, ...) second, COMBINE_TYPES2(__VA_ARGS__)
++#define COMBINE_TYPES3(first, ...) first COMBINE_TYPES3_(__VA_ARGS__)
++#define COMBINE_TYPES4_(second, ...) second, COMBINE_TYPES3(__VA_ARGS__)
++#define COMBINE_TYPES4(first, ...) first COMBINE_TYPES4_(__VA_ARGS__)
++#define COMBINE_TYPES5_(second, ...) second, COMBINE_TYPES4(__VA_ARGS__)
++#define COMBINE_TYPES5(first, ...) first COMBINE_TYPES5_(__VA_ARGS__)
++
++// Edge case: when we get a single argument we want fn(void) which is called as fn()
++#define COMBINE_TYPES_void(...) void
++#define COUNT_PAIRS_COMBINE(_1,__1,_2,__2,_3,__3,_4,__4,_5,__5,num,...) COMBINE_TYPES ## num
++#define COMBINE_TYPES(...) COUNT_PAIRS_COMBINE(__VA_ARGS__,5,ERROR,4,ERROR,3,ERROR,2,ERROR,1,_void)(__VA_ARGS__)
++
++// The EVERY_SECOND series of macros will subselect from a list of
++// (type1, var1, type2, var2, ...) into (var1, var2, ...)
++// Supports up to 10 elements (5 pairs)
++// Inspired by https://stackoverflow.com/a/45758785
++#define EVERY_SECOND0(...)
++#define EVERY_SECOND1_(second, ...) second
++#define EVERY_SECOND1(first, ...) EVERY_SECOND1_(__VA_ARGS__)
++#define EVERY_SECOND2_(second, ...) second, EVERY_SECOND1(__VA_ARGS__)
++#define EVERY_SECOND2(first, ...) EVERY_SECOND2_(__VA_ARGS__)
++#define EVERY_SECOND3_(second, ...) second, EVERY_SECOND2(__VA_ARGS__)
++#define EVERY_SECOND3(first, ...) EVERY_SECOND3_(__VA_ARGS__)
++#define EVERY_SECOND4_(second, ...) second, EVERY_SECOND3(__VA_ARGS__)
++#define EVERY_SECOND4(first, ...) EVERY_SECOND4_(__VA_ARGS__)
++#define EVERY_SECOND5_(second, ...) second, EVERY_SECOND4(__VA_ARGS__)
++#define EVERY_SECOND5(first, ...) EVERY_SECOND5_(__VA_ARGS__)
++#define COUNT_PAIRS_SECOND(_1,__1,_2,__2,_3,__3,_4,__4,_5,__5,num,...) EVERY_SECOND ## num
++#define EVERY_SECOND(...) COUNT_PAIRS_SECOND(__VA_ARGS__,5,5,4,4,3,3,2,2,1,0)(__VA_ARGS__)
++
++#define ENTRY_NAME(name, ...) name (__VA_ARGS__)
++
++#define ENTRY_NAME0(name) name ()
++
++// TODO: These require name and name_upper so we can both use entry.name(...) and
++//       panda_cbs[NAME]. Unfortunately the preprocessor can't do the case conversion
++//       for us. Is there a better way than taking in both as arguments?
++
++// Call all enabled & registered functions for this callback. Return void
++#define MAKE_CALLBACK_void(name_upper, name, ...) \
++    void panda_callbacks_ ## name(COMBINE_TYPES(__VA_ARGS__)) { \
++        panda_cb_list *plist; \
++        for (plist = panda_cbs[PANDA_CB_ ## name_upper]; \
++             plist != NULL; \
++             plist = panda_cb_list_next(plist)) { \
++              if (plist->enabled) \
++                plist->entry. ENTRY_NAME(name, plist->context, EVERY_SECOND(__VA_ARGS__)); \
++        } \
++    } \
++    void panda_cb_trampoline_ ## name(void* context, COMBINE_TYPES(__VA_ARGS__)) {\
++        (*(panda_cb*)context) . ENTRY_NAME(name, EVERY_SECOND(__VA_ARGS__)); \
++    }
++
++#define MAKE_CALLBACK_int(name_upper, name, ...) \
++    int panda_callbacks_ ## name(COMBINE_TYPES(__VA_ARGS__)) { \
++        panda_cb_list *plist; \
++        for (plist = panda_cbs[PANDA_CB_ ## name_upper]; \
++             plist != NULL; \
++             plist = panda_cb_list_next(plist)) { \
++              if (plist->enabled) \
++                plist->entry. ENTRY_NAME(name, plist->context, EVERY_SECOND(__VA_ARGS__)); \
++        } \
++        return 0; \
++    } \
++    int panda_cb_trampoline_ ## name(void* context, COMBINE_TYPES(__VA_ARGS__)) {\
++        return (*(panda_cb*)context) . ENTRY_NAME(name, EVERY_SECOND(__VA_ARGS__)); \
++    }
++
++// Call all enabled & registered functions for this callback. Return
++// all results together OR'd together.
++// XXX: double underscore in name is intentional
++#define MAKE_CALLBACK__Bool(name_upper, name, ...) \
++    bool panda_callbacks_ ## name(COMBINE_TYPES(__VA_ARGS__)) { \
++        panda_cb_list *plist; \
++        bool any_true = false; \
++        for (plist = panda_cbs[PANDA_CB_ ## name_upper]; \
++             plist != NULL; \
++             plist = panda_cb_list_next(plist)) { \
++              if (plist->enabled) \
++                any_true |= plist->entry. ENTRY_NAME(name, plist->context, EVERY_SECOND(__VA_ARGS__)); \
++        } \
++        return any_true; \
++    } \
++    bool panda_cb_trampoline_ ## name(void* context, COMBINE_TYPES(__VA_ARGS__)) {\
++        return (*(panda_cb*)context) . ENTRY_NAME(name, EVERY_SECOND(__VA_ARGS__)); \
++    }
++
++// XXX: gcc/clang both stringify 'void' -> 'void' but 'bool' -> '_Bool'
++#define _GET_CB_NAME(rettype) \
++  MAKE_CALLBACK_ ## rettype
++
++// Given a return type, callback name uppercase, lowercase, and a list of
++// arg1type, arg1, arg2type, arg2.... Generate the code to call the registered
++// and enabled functions and return the correct result.
++// Supports up to 5 arguments and return types of void or bool
++#define MAKE_CALLBACK(rettype, ...) _GET_CB_NAME(rettype)(__VA_ARGS__)
++
++// Callback only to be checked if in replay. These are all void because they can't change execution
++#define MAKE_REPLAY_ONLY_CALLBACK(name_upper, name, ...) \
++    void panda_callbacks_ ## name(COMBINE_TYPES(__VA_ARGS__)) { \
++        if (rr_in_replay()) { \
++          panda_cb_list *plist; \
++          for (plist = panda_cbs[PANDA_CB_ ## name_upper]; \
++               plist != NULL; \
++               plist = panda_cb_list_next(plist)) { \
++                if (plist->enabled) \
++                  plist->entry. ENTRY_NAME(name, plist->context, EVERY_SECOND(__VA_ARGS__)); \
++          } \
++        } \
++    } \
++    void panda_cb_trampoline_ ## name(void* context, COMBINE_TYPES(__VA_ARGS__)) {\
++        (*(panda_cb*)context) . ENTRY_NAME(name, EVERY_SECOND(__VA_ARGS__)); \
++    }
++
++#define MAKE_CALLBACK_NO_ARGS_void(name_upper, name) \
++    void panda_callbacks_ ## name(void) { \
++        panda_cb_list *plist; \
++        for (plist = panda_cbs[PANDA_CB_ ## name_upper]; \
++             plist != NULL; \
++             plist = panda_cb_list_next(plist)) { \
++              if (plist->enabled) \
++                plist->entry. ENTRY_NAME(name, plist->context); \
++        } \
++    } \
++    void panda_cb_trampoline_ ## name(void* context) {\
++        (*(panda_cb*)context) . ENTRY_NAME(name); \
++    }
++
++#define MAKE_CALLBACK_NO_ARGS__Bool(name_upper, name) \
++    bool panda_callbacks_ ## name(void) { \
++        panda_cb_list *plist; \
++        bool any_true = false; \
++        for (plist = panda_cbs[PANDA_CB_ ## name_upper]; \
++             plist != NULL; \
++             plist = panda_cb_list_next(plist)) { \
++              if (plist->enabled) \
++                any_true |= plist->entry. ENTRY_NAME(name, plist->context); \
++        } \
++        return any_true; \
++    } \
++    bool panda_cb_trampoline_ ## name(void* context) {\
++        return (*(panda_cb*)context) . ENTRY_NAME(name); \
++    }
++
++#define _GET_CB_NAME_NO_ARGS(rettype) \
++  MAKE_CALLBACK_NO_ARGS_ ## rettype
++
++#define MAKE_CALLBACK_NO_ARGS(rettype, ...) _GET_CB_NAME_NO_ARGS(rettype)(__VA_ARGS__)
+diff --git a/panda/include/panda/callbacks/cb-support.h b/panda/include/panda/callbacks/cb-support.h
+new file mode 100644
+index 0000000..c6a7cc1
+--- /dev/null
++++ b/panda/include/panda/callbacks/cb-support.h
+@@ -0,0 +1,50 @@
++/*
++ * Dispatch entry points called from QEMU core into the PANDA callback lists.
++ *
++ * Upstream declares a much larger set; this is the subset the forward-port
++ * currently wires up. Adding one means adding both the declaration here and a
++ * call site in QEMU core -- see docs/panda-forward-port.md.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++#pragma once
++
++#include "panda/types.h"
++#include "panda/callbacks/cb-defs.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++bool panda_callbacks_before_block_exec_invalidate_opt(CPUState *cpu,
++                                                      TranslationBlock *tb);
++void panda_callbacks_before_block_exec(CPUState *cpu, TranslationBlock *tb);
++void panda_callbacks_after_block_exec(CPUState *cpu, TranslationBlock *tb,
++                                      uint8_t exit_request);
++void panda_callbacks_before_block_translate(CPUState *cpu, target_ptr_t pc);
++void panda_callbacks_after_block_translate(CPUState *cpu, TranslationBlock *tb);
++void panda_callbacks_after_cpu_exec_enter(CPUState *cpu);
++void panda_callbacks_before_cpu_exec_exit(CPUState *cpu, bool ranBlock);
++bool panda_callbacks_asid_changed(CPUState *cpu, target_ptr_t old,
++                                  target_ptr_t new_asid);
++bool panda_callbacks_guest_hypercall(CPUState *cpu);
++void panda_callbacks_phys_mem_before_read(CPUState *cpu, target_ptr_t pc,
++                                          target_ptr_t addr, size_t size);
++void panda_callbacks_phys_mem_before_write(CPUState *cpu, target_ptr_t pc,
++                                           target_ptr_t addr, size_t size,
++                                           uint8_t *buf);
++void panda_callbacks_phys_mem_after_read(CPUState *cpu, target_ptr_t pc,
++                                         target_ptr_t addr, size_t size,
++                                         uint8_t *buf);
++void panda_callbacks_phys_mem_after_write(CPUState *cpu, target_ptr_t pc,
++                                          target_ptr_t addr, size_t size,
++                                          uint8_t *buf);
++
++/* Control flags consulted by the translator and cpu-exec hooks. */
++extern bool panda_update_pc;
++extern bool panda_use_memcb;
++extern bool panda_tb_chaining;
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/panda/include/panda/cheaders.h b/panda/include/panda/cheaders.h
+new file mode 100644
+index 0000000..8010133
+--- /dev/null
++++ b/panda/include/panda/cheaders.h
+@@ -0,0 +1,59 @@
++#ifndef __PANDA_CHEADERS_H__
++#define __PANDA_CHEADERS_H__
++
++// ugh these are here so that g++ can actually handle gnarly qemu code
++
++#ifdef __cplusplus
++#include <type_traits>
++#pragma push_macro("new")
++#pragma push_macro("typename")
++#pragma push_macro("typeof")
++#pragma push_macro("export")
++#define new pandanew
++#define typename
++#define typeof(x) std::remove_const<std::remove_reference<decltype(x)>::type>::type
++#define export pandaexport
++
++extern "C" {
++#endif
++
++/*
++ * PORT-NOTE: upstream includes config-host.h, config-target.h and
++ * qemu-common.h. In QEMU 10.2 config-target.h is generated per-target with a
++ * prefixed name and is pulled in by osdep.h's machinery, and qemu-common.h was
++ * removed in 5.x with its contents scattered into qemu/*.h. osdep.h alone is
++ * both necessary and sufficient here, and must come first.
++ */
++#include "qemu/osdep.h"
++
++#ifdef __cplusplus
++// Temporarily turn off narrowing warnings for C++.
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wnarrowing"
++#include "cpu.h"
++#pragma GCC diagnostic pop
++#else
++#include "cpu.h"
++#endif
++
++#include "panda/common.h"
++/*
++ * PORT-NOTE: exec/exec-all.h was dissolved in QEMU 10.x. The declarations
++ * PANDA used from it now live in exec/translation-block.h (TranslationBlock)
++ * and exec/cpu-common.h.
++ */
++#include "exec/translation-block.h"
++#include "exec/cpu-common.h"
++#include "tcg/tcg.h"
++#include "disas/disas.h"
++
++// Don't forget to undefine it so people can actually use C++ stuff...
++#ifdef __cplusplus
++}
++#pragma pop_macro("new")
++#pragma pop_macro("typename")
++#pragma pop_macro("typeof")
++#pragma pop_macro("export")
++#endif
++
++#endif
+diff --git a/panda/include/panda/common.h b/panda/include/panda/common.h
+new file mode 100644
+index 0000000..577095d
+--- /dev/null
++++ b/panda/include/panda/common.h
+@@ -0,0 +1,680 @@
++/*!
++ * @file panda/common.h
++ * @brief Common PANDA utility functions.
++ *
++ * @note Functions that are both simple and frequently called are
++ * defined here as inlines. Functions that are either complex or
++ * infrequently called are decalred here and defined in `src/common.c`.
++ */
++#pragma once
++#if !defined(__cplusplus)
++#include <stdint.h>
++#include <stdbool.h>
++#else
++#include <cstdint>
++#include <cstdbool>
++#endif
++#include "cpu.h"
++/*
++ * PORT-NOTE: header reshuffle since 2.9.
++ *   exec/address-spaces.h -> system/address-spaces.h
++ *   the memory API (MemoryRegion, address_space_translate,
++ *     memory_access_is_direct, qemu_map_ram_ptr) -> system/memory.h
++ *   TARGET_PAGE_MASK / TARGET_PAGE_SIZE -> exec/target_page.h
++ */
++/*
++ * PORT-NOTE (forward-port to QEMU 10.2):
++ *   cpu->env_ptr            -> cpu_env(cpu)               [removed in 8.2]
++ *   address_space_translate -> gained a trailing MemTxAttrs argument
++ *   memory_access_is_direct -> gained a trailing MemTxAttrs argument
++ *   TARGET_FMT_plx          -> HWADDR_FMT_plx
++ *   the ram_size global     -> current_machine->ram_size
++ * MEMTXATTRS_UNSPECIFIED preserves upstream behaviour: PANDA's helpers are
++ * analysis-side accesses with no special transaction semantics.
++ */
++#include "system/address-spaces.h"
++#include "hw/boards.h"   /* current_machine, for ram_size */
++#include "system/memory.h"
++#include "exec/target_page.h"
++#include "panda/types.h"
++
++/*
++ * @brief Branch predition hint macros.
++ */
++#if !defined(likely)
++#define likely(x) __builtin_expect(!!(x), 1)
++#endif
++#if !defined(unlikely)
++#define unlikely(x) __builtin_expect(!!(x), 0)
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++    
++#if defined(TARGET_MIPS)
++#define MIPS_HFLAG_KSU    0x00003 /* kernel/supervisor/user mode mask   */
++#define MIPS_HFLAG_KM     0x00000 /* kernel mode flag                   */
++/*
++ *  Register values from: http://www.cs.uwm.edu/classes/cs315/Bacon/Lecture/HTML/ch05s03.html
++ */
++#define MIPS_SP           29      /* value for MIPS stack pointer offset into GPR */
++#define MIPS_V0           2
++#define MIPS_V1           3
++#endif
++// BEGIN_PYPANDA_NEEDS_THIS -- do not delete this comment bc pypanda
++// api autogen needs it.  And don't put any compiler directives
++// between this and END_PYPANDA_NEEDS_THIS except includes of other
++// files in this directory that contain subsections like this one.
++
++void panda_cleanup(void);
++void panda_set_os_name(char *os_name);
++void panda_before_find_fast(void);
++void panda_disas(FILE *out, void *code, unsigned long size);
++void panda_break_main_loop(void);
++MemoryRegion* panda_find_ram(void);
++    
++extern bool panda_exit_loop;
++extern bool panda_break_vl_loop_req;
++
++
++/**
++ * panda_current_asid() - Obtain guest ASID.
++ * @env: Pointer to cpu state.
++ * 
++ * This function figures out and returns the ASID (address space
++ * identifier) for a number of archiectures (e.g., cr3 for x86). In
++ * many cases, this can be used to distinguish between processes.
++ * 
++ * Return: A guest pointer is returned, the ASID.
++*/
++target_ulong panda_current_asid(CPUState *env);
++    
++/**
++ * panda_current_pc() - Get current program counter.
++ * @cpu: Cpu state.
++ *
++ * Note that Qemu typically only updates the pc after executing each
++ * basic block of code. If you want this value to be more accurate,
++ * you will have to call panda_enable_precise_pc.
++ * 
++ * Return: Program counter is returned.
++ */
++target_ulong panda_current_pc(CPUState *cpu);
++
++// END_PYPANDA_NEEDS_THIS -- do not delete this comment!
++
++/**
++ * panda_find_max_ram_address() - Get max guest ram address.
++ *
++ * Computes the maximum address of guest system memory that maps to
++ * RAM.
++ * 
++ * Return: The max ram address is returned.
++ */
++Int128 panda_find_max_ram_address(void);
++
++
++/* (not kernel-doc)
++ * panda_physical_memory_rw() - Copy data between host and guest.
++ * @addr: Guest physical addr of start of read or write.
++ * @buf: Host pointer to a buffer either containing the data to be
++ *    written to guest memory, or into which data will be copied
++ *    from guest memory.
++ * @len: The number of bytes to copy
++ * @is_write: If true, then buf will be copied into guest
++ *    memory, else buf will be copied out of guest memory.
++ *
++ * Either reads memory out of the guest into a buffer if
++ * (is_write==false), or writes data from a buffer into guest memory
++ * (is_write==true). Note that buf has to be big enough for read or
++ * write indicated by len.
++ *
++ * Return:
++ * * MEMTX_OK      - Read/write succeeded
++ * * MEMTX_ERROR   - An error 
++ */
++static inline int panda_physical_memory_rw(hwaddr addr, uint8_t *buf, int len,
++                                           bool is_write) {
++    hwaddr l = len;
++    hwaddr addr1;
++    MemoryRegion *mr = address_space_translate(&address_space_memory, addr,
++                                               &addr1, &l, is_write, MEMTXATTRS_UNSPECIFIED);
++
++    if (!memory_access_is_direct(mr, is_write, MEMTXATTRS_UNSPECIFIED)) {
++        // fail for MMIO regions of physical address space
++        return MEMTX_ERROR;
++    }
++    void *ram_ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
++
++    if (is_write) {
++        memcpy(ram_ptr, buf, len);
++    } else {
++        memcpy(buf, ram_ptr, len);
++    }
++    return MEMTX_OK;
++}
++
++
++/* (not kernel-doc)
++ * panda_physical_memory_read() - Copy data from guest memory into host buffer.
++ * @addr: Guest physical address of start of read.
++ * @buf: Host pointer to a buffer into which data will be copied from guest.
++ * @len: Number of bytes to copy.
++ * 
++ * Return: 
++ * * MEMTX_OK      - Read succeeded
++ * * MEMTX_ERROR   - An error
++ */
++static inline int panda_physical_memory_read(hwaddr addr,
++                                            uint8_t *buf, int len) {
++    return panda_physical_memory_rw(addr, buf, len, 0);
++}
++
++
++/* (not kernel-doc)
++ * panda_physical_memory_write() - Copy data from host buffer into guest memory.
++ * @addr: Guest physical address of start of desired write.
++ * @buf: Host pointer to a buffer from which data will be copied into guest.
++ * @len: Number of bytes to copy.
++ * 
++ * Return: 
++ * * MEMTX_OK      - Write succeeded
++ * * MEMTX_ERROR   - An error
++ */
++static inline int panda_physical_memory_write(hwaddr addr,
++                                             uint8_t *buf, int len) {
++    return panda_physical_memory_rw(addr, buf, len, 1);
++}
++
++
++/**
++ * panda_virt_to_phys() - Translate guest virtual to physical address.
++ * @env: Cpu state.
++ * @addr: Guest virtual address.
++ *
++ * This conversion will fail if asked about a virtual address that is
++ * not currently mapped to a physical one in the guest. Good luck on MIPS.
++ *
++ * Return: A guest physical address.
++ */
++static inline hwaddr panda_virt_to_phys(CPUState *env, target_ulong addr) {
++    target_ulong page;
++    hwaddr phys_addr;
++    page = addr & TARGET_PAGE_MASK;
++    phys_addr = cpu_get_phys_page_debug(env, page);
++    if (phys_addr == -1) {
++        // no physical page mapped
++        return -1;
++    }
++    phys_addr += (addr & ~TARGET_PAGE_MASK);
++    return phys_addr;
++}
++
++
++/**
++ * enter_priv() - Enter privileged mode.
++ * @cpu: Cpu state.
++ * 
++ * Enter into a higher-privileged mode, e.g., in order to conduct some
++ * memory access. This is a NO-OP on systems without different
++ * privilege modes.
++ * 
++ * Return: 
++ * * True      -  Switch into high-privilege happened.
++ * * False     -  Switch did not happen.
++ */
++bool enter_priv(CPUState* cpu);
++
++
++/**
++ * exit_priv() - Exit privileged mode.
++ * @cpu: Cpu state. 
++ *
++ * Revert the guest to the privilege mode it was in prior to the last call
++ * to enter_priv(). A NO-OP for architectures where enter_priv() is a NO-OP.
++ */
++void exit_priv(CPUState* cpu);
++
++    
++/* (not kernel-doc)
++ * panda_virtual_memory_rw() - Copy data between host and guest.
++ * @env: Cpu sate.
++ * @addr: Guest virtual addr of start of read or write.
++ * @buf: Host pointer to a buffer either containing the data to be
++ *    written to guest memory, or into which data will be copied
++ *    from guest memory.
++ * @len: The number of bytes to copy
++ * @is_write: If true, then buf will be copied into guest
++ *    memory, else buf will be copied out of guest memory.
++ *
++ * Either reads memory out of the guest into a buffer if
++ * (is_write==false), or writes data from a buffer into guest memory
++ * (is_write==true). Note that buf has to be big enough for read or
++ * write indicated by len. Also note that if the virtual address is
++ * not mapped, then the read or write will fail.
++ *
++ * We switch into privileged mode if the access fails. The mode is always reset
++ * before we return.
++ * 
++ * Return:
++ * * 0      - Read/write succeeded
++ * * -1     - An error 
++ */
++static inline int panda_virtual_memory_rw(CPUState *env, target_ulong addr,
++                                          uint8_t *buf, int len, bool is_write) {
++    int l;
++    int ret;
++    hwaddr phys_addr;
++    target_ulong page;
++    bool changed_priv = false;
++
++    while (len > 0) {
++        page = addr & TARGET_PAGE_MASK;
++        phys_addr = cpu_get_phys_page_debug(env, page);
++        // If we failed and we aren't in priv mode and we CAN go into it, toggle modes and try again
++        if (phys_addr == -1  && !changed_priv && (changed_priv=enter_priv(env))) {
++            phys_addr = cpu_get_phys_page_debug(env, page);
++            //if (phys_addr != -1) printf("[panda dbg] virt->phys failed until privileged mode\n");
++        }
++
++        // No physical page mapped, even after potential privileged switch, abort
++        if (phys_addr == -1)  {
++            if (changed_priv) exit_priv(env); // Cleanup mode if necessary
++            return -1;
++        }
++
++        l = (page + TARGET_PAGE_SIZE) - addr;
++        if (l > len) {
++            l = len;
++        }
++        phys_addr += (addr & ~TARGET_PAGE_MASK);
++        ret = panda_physical_memory_rw(phys_addr, buf, l, is_write);
++
++        // Failed and privileged mode wasn't already enabled - enable priv and retry if we can
++        if (ret != MEMTX_OK && !changed_priv && (changed_priv = enter_priv(env))) {
++            ret = panda_physical_memory_rw(phys_addr, buf, l, is_write);
++            //if (ret == MEMTX_OK) printf("[panda dbg] accessing phys failed until privileged mode\n");
++        }
++        // Still failed, even after potential privileged switch, abort
++        if (ret != MEMTX_OK) {
++            if (changed_priv) exit_priv(env); // Cleanup mode if necessary
++            return ret;
++        }
++
++        len -= l;
++        buf += l;
++        addr += l;
++    }
++    if (changed_priv) exit_priv(env); // Clear privileged mode if necessary
++    return 0;
++}
++
++
++/* (not kernel-doc)
++ * panda_virtual_memory_read() - Copy data from guest memory into host buffer.
++ * @env: Cpu sate.
++ * @addr: Guest virtual address of start of desired read
++ * @buf: Host pointer to a buffer into which data will be copied from guest.
++ * @len: Number of bytes to copy.
++ * 
++ * Return:
++ * * 0      - Read succeeded
++ * * -1     - An error 
++ */ 
++static inline int panda_virtual_memory_read(CPUState *env, target_ulong addr,
++                                            uint8_t *buf, int len) {
++    return panda_virtual_memory_rw(env, addr, buf, len, 0);
++}
++
++    
++/* (not kernel-doc)
++ * panda_virtual_memory_write() - Copy data from host buffer into guest memory.
++ * @env: Cpu sate.
++ * @addr: Guest virtual address of start of desired write.
++ * @buf: Host pointer to a buffer from which data will be copied into guest.
++ * @len: Number of bytes to copy.
++ * 
++ * Return:
++ * * 0      - Write succeeded
++ * * -1     - An error 
++ */ 
++static inline int panda_virtual_memory_write(CPUState *env, target_ulong addr,
++                                             uint8_t *buf, int len) {
++    return panda_virtual_memory_rw(env, addr, buf, len, 1);
++}
++
++    
++/**
++ * panda_map_virt_to_host() - Map guest virtual addresses into host.
++ * @env: Cpu state.
++ * @addr: Guest virtual address start of range.
++ * @len: Length of address range.
++ * 
++ * Returns a pointer to host memory that is an alias for a range of
++ * guest virtual addresses.
++ *
++ * Return: A host pointer.
++ */
++static inline void *panda_map_virt_to_host(CPUState *env, target_ulong addr,
++                                           int len)
++{
++    hwaddr phys = panda_virt_to_phys(env, addr);
++    hwaddr l = len;
++    hwaddr addr1;
++    MemoryRegion *mr =
++        address_space_translate(&address_space_memory, phys, &addr1, &l, true, MEMTXATTRS_UNSPECIFIED);
++
++    if (!memory_access_is_direct(mr, true, MEMTXATTRS_UNSPECIFIED)) {
++        return NULL;
++    }
++
++    return qemu_map_ram_ptr(mr->ram_block, addr1);
++}
++
++
++/**
++ * PandaPhysicalAddressToRamOffset() - Translate guest physical address to ram offset.
++ * @out: A pointer to the ram_offset_t, which will be written by this function.
++ * @addr: The guest physical address.
++ * @is_write: Is this mapping for ultimate read or write.
++ *  
++ * This function is useful for callers needing to know not merely the
++ * size of physical memory, but the actual largest physical address
++ * that might arise given non-contiguous ram map.  Panda's taint
++ * system needs it to set up its shadow ram, e.g..
++ * 
++ * Return: The desired return value is pointed to by out.
++ * * MEMTX_OK      - Read succeeded
++ * * MEMTX_ERROR   - An error
++ */
++static inline MemTxResult PandaPhysicalAddressToRamOffset(ram_addr_t* out, hwaddr addr, bool is_write)
++{
++    hwaddr TranslatedAddress;
++    hwaddr AccessLength = 1;
++    MemoryRegion* mr;
++    ram_addr_t RamOffset;
++
++    rcu_read_lock();
++    mr = address_space_translate(&address_space_memory, addr, &TranslatedAddress, &AccessLength, is_write, MEMTXATTRS_UNSPECIFIED);
++
++    if (!mr || !memory_region_is_ram(mr) || memory_region_is_ram_device(mr) || memory_region_is_romd(mr) || (is_write && mr->readonly))
++    {
++        /*
++            We only want actual RAM.
++            I can't find a concrete instance of a RAM Device,
++            but from the docs/comments I can find, this seems
++            like the appropriate check.
++        */
++        rcu_read_unlock();
++        return MEMTX_ERROR;
++    }
++
++    if ((RamOffset = memory_region_get_ram_addr(mr)) == RAM_ADDR_INVALID)
++    {
++        rcu_read_unlock();
++        return MEMTX_ERROR;
++    }
++
++    rcu_read_unlock();
++
++    RamOffset += TranslatedAddress;
++
++    if (RamOffset >= current_machine->ram_size)
++    {
++        /*
++            HACK
++            For the moment, the taint system (the only consumer of this) will die in very unfortunate
++            ways if the translated offset exceeds the size of "RAM" (the argument given to -m in
++            qemu's invocation)...
++            Unfortunately there's other "RAM" qemu tracks that's not differentiable in a target-independent
++            way. For instance: the PC BIOS memory and VGA memory. In the future it would probably be easier
++            to modify the taint system to use last_ram_offset() rather tham ram_size, and/or register an
++            address space listener to update it's shadow RAM with qemu's hotpluggable memory.
++            From brief observation, the qemu machine implementations seem to map the system "RAM"
++            people are most likely thinking about when they say "RAM" first, so the ram_addr_t values
++            below ram_size should belong to those memory regions. This isn't required however, so beware.
++        */
++        fprintf(stderr, "PandaPhysicalAddressToRamOffset: Translated Physical Address 0x" HWADDR_FMT_plx " has RAM Offset Above ram_size (0x" RAM_ADDR_FMT " >= 0x" RAM_ADDR_FMT ")\n", addr, RamOffset, current_machine->ram_size);
++        return MEMTX_DECODE_ERROR;
++    }
++
++    if (out)
++        *out = RamOffset;
++
++    return MEMTX_OK;
++}
++
++
++/**
++ * PandaVirtualAddressToRamOffset() - Translate guest virtual address to ram offset,
++ * @out: A pointer to the ram_offset_t, which will be written by this function.
++ * @cpu: Cpu state.
++ * @addr: The guest virtual address.
++ * @is_write: Is this mapping for ultimate read or write.
++ *  
++ * This function is useful for callers needing to know not merely the
++ * size of virtual memory, but the actual largest virtual address that
++ * might arise given non-contiguous ram map.  Panda's taint system
++ * needs it to set up its shadow ram.
++ * 
++ * Return: The desired return value is pointed to by out.
++ * * MEMTX_OK      - Read succeeded
++ * * MEMTX_ERROR   - An error
++ */
++static inline MemTxResult PandaVirtualAddressToRamOffset(ram_addr_t* out, CPUState* cpu, target_ulong addr, bool is_write)
++{
++    hwaddr PhysicalAddress = panda_virt_to_phys(cpu, addr);
++    if (PhysicalAddress == (hwaddr)-1)
++        return MEMTX_ERROR;
++    return PandaPhysicalAddressToRamOffset(out, PhysicalAddress, is_write);
++}
++
++
++/* (not kernel-doc)
++ * panda_in_kernel_mode() - Determine if guest is in kernel.
++ * @cpu: Cpu state.
++ *
++ * Determines if guest is currently executing in kernel mode, e.g. execution privilege level.
++ *
++ * Return: True if in kernel, false otherwise.
++ */
++static inline bool panda_in_kernel_mode(const CPUState *cpu) {
++    CPUArchState *env = (CPUArchState *)cpu_env(cpu);
++#if defined(TARGET_I386)
++    return ((env->hflags & HF_CPL_MASK) == 0);
++#elif defined(TARGET_ARM)
++    // See target/arm/cpu.h arm_current_el
++    if (env->aarch64) {
++        return extract32(env->pstate, 2, 2) > 0;
++    }
++    // Note: returns true for non-SVC modes (hypervisor, monitor, system, etc).
++    // See: https://www.keil.com/pack/doc/cmsis/Core_A/html/group__CMSIS__CPSR__M.html
++    return ((env->uncached_cpsr & CPSR_M) > ARM_CPU_MODE_USR);
++#elif defined(TARGET_PPC)
++    return msr_pr;
++#elif defined(TARGET_MIPS)
++    return (env->hflags & MIPS_HFLAG_KSU) == MIPS_HFLAG_KM;
++#else
++#error "panda_in_kernel_mode() not implemented for target architecture."
++    return false;
++#endif
++}
++
++
++/* (not kernel-doc)
++ * panda_in_kernel() - Determine if guest is in kernel.
++ * @cpu: Cpu state.
++ *
++ * Determines if guest is currently executing in kernel mode, e.g. execution privilege level.
++ * DEPRECATED.
++ * 
++ * Return: True if in kernel, false otherwise.
++ */
++static inline bool panda_in_kernel(const CPUState *cpu) {
++    return panda_in_kernel_mode(cpu);
++}
++
++
++/* (not kernel-doc)
++ * address_in_kernel_code_linux() - Determine if virtual address is in kernel.                                                                           *                                                                                                                       
++ * @addr: Virtual address to check.
++ *
++ * Checks the top bit of the address to determine if the address is in
++ * kernel space. Checking the MSB means this should work even if KASLR
++ * is enabled.
++ *
++ * Return: True if address is in kernel, false otherwise.
++ */
++static inline bool address_in_kernel_code_linux(target_ulong addr){
++    // TODO: Find a way to ask QEMU what the permissions are on an area.
++    #if (defined(TARGET_ARM) && !defined(TARGET_AARCH64)) || (defined(TARGET_I386) && !defined(TARGET_X86_64))
++    // I386: https://elixir.bootlin.com/linux/latest/source/arch/x86/include/asm/page_32_types.h#L18
++    // ARM32: https://people.kernel.org/linusw/how-the-arm32-kernel-starts
++    // ARM has a variable VMSPLIT. Technically this can be several values,
++    // but the most common offset is 0xc0000000. 
++    target_ulong vmsplit =  0xc0000000;
++    return addr >= vmsplit;
++    #else
++    // MIPS32: https://elixir.bootlin.com/linux/latest/source/arch/mips/include/asm/mach-malta/spaces.h#L36
++    // https://techpubs.jurassic.nl/manuals/0620/developer/DevDriver_PG/sgi_html/ch01.html
++    // https://www.kernel.org/doc/html/latest/vm/highmem.html
++    // x86_64: https://github.com/torvalds/linux/blob/master/Documentation/x86/x86_64/mm.rst
++    // If addr MSB set -> kernelspace!
++    // AARCH64: https://elixir.bootlin.com/linux/latest/source/arch/arm64/include/asm/memory.h#L45
++    target_ulong msb_mask = ((target_ulong)1 << ((sizeof(target_long) * 8) - 1));
++    return msb_mask & addr;
++    #endif
++}
++
++
++/* (not kernel-doc)
++ * panda_in_kernel_code_linux() - Determine if current pc is kernel code.
++ * @cpu: Cpu state.
++ *
++ * Determines if guest is currently executing kernelspace code,
++ * regardless of privilege level.  Necessary because there's a small
++ * bit of kernelspace code that runs AFTER a switch to usermode
++ * privileges.  Therefore, certain analysis logic can't rely on
++ * panda_in_kernel_mode() alone. 
++ *
++ * Return: true if pc is in kernel, false otherwise.
++ */
++static inline bool panda_in_kernel_code_linux(CPUState *cpu) {
++    return address_in_kernel_code_linux(panda_current_pc(cpu));
++}
++
++
++/* (not kernel-doc)
++ * panda_current_ksp() - Get guest kernel stack pointer.
++ * @cpu: Cpu state.
++ * 
++ * Return: Guest pointer value.
++ */
++static inline target_ulong panda_current_ksp(CPUState *cpu) {
++    CPUArchState *env = (CPUArchState *)cpu_env(cpu);
++#if defined(TARGET_I386)
++    if (panda_in_kernel(cpu)) {
++        // Return directly the ESP register value.
++        return env->regs[R_ESP];
++    } else {
++        // Returned kernel ESP stored in the TSS.
++        // Related reading: https://css.csail.mit.edu/6.858/2018/readings/i386/c07.htm
++        const uint32_t esp0 = 4;
++        const target_ulong tss_base = ((CPUX86State *)env)->tr.base + esp0;
++        target_ulong kernel_esp = 0;
++        if (panda_virtual_memory_rw(cpu, tss_base, (uint8_t *)&kernel_esp, sizeof(kernel_esp), false ) < 0) {
++            return 0;
++        }
++        return kernel_esp;
++    }
++#elif defined(TARGET_ARM)
++    if(env->aarch64) {
++        return env->sp_el[1];
++    } else {
++        if ((env->uncached_cpsr & CPSR_M) == ARM_CPU_MODE_SVC) {
++            return env->regs[13];
++        }else {
++            // Read banked R13 for SVC mode to get the kernel SP (1=>SVC bank from target/arm/internals.h)
++            return env->banked_r13[1];
++        }
++    }
++#elif defined(TARGET_PPC)
++    // R1 on PPC.
++    return env->gpr[1];
++#elif defined(TARGET_MIPS)
++    return env->active_tc.gpr[MIPS_SP];
++#else
++#error "panda_current_ksp() not implemented for target architecture."
++    return 0;
++#endif
++}
++
++
++/* (not kernel-doc)
++ * panda_current_sp() - Get current guest stack pointer.
++ * @cpu: Cpu state.
++ * 
++ * Return: Returns guest pointer.
++ */
++static inline target_ulong panda_current_sp(const CPUState *cpu) {
++    CPUArchState *env = (CPUArchState *)cpu_env(cpu);
++#if defined(TARGET_I386)
++    // valid on x86 and x86_64
++    return env->regs[R_ESP];
++#elif defined(TARGET_ARM)
++    if (env->aarch64) {
++        // X31 on AARCH64.
++        return env->xregs[31];
++    } else {
++        // R13 on ARM.
++        return env->regs[13];
++    }
++#elif defined(TARGET_PPC)
++    // R1 on PPC.
++    return env->gpr[1];
++#elif defined(TARGET_MIPS)
++    return env->active_tc.gpr[MIPS_SP];
++#else
++#error "panda_current_sp() not implemented for target architecture."
++    return 0;
++#endif
++}
++
++
++/* (not kernel-doc)
++ * panda_get_retval() - Get return value for function.
++ * @cpu: Cpu state.
++ *
++ * This function provides a platform-independent abstraction for
++ * retrieving a call return value. It still has to be used in the
++ * proper context to retrieve a meaningful value, such as just after a
++ * RET instruction under x86.
++ *
++ * Return: Guest ulong value.
++ */
++static inline target_ulong panda_get_retval(const CPUState *cpu) {
++    CPUArchState *env = (CPUArchState *)cpu_env(cpu);
++#if defined(TARGET_I386)
++    // EAX for x86.
++    return env->regs[R_EAX];
++#elif defined(TARGET_ARM)
++    // R0 on ARM.
++    return env->regs[0];
++#elif defined(TARGET_PPC)
++    // R3 on PPC.
++    return env->gpr[3];
++#elif defined(TARGET_MIPS)
++    // MIPS has 2 return registers v0 and v1. Here we choose v0.
++    return env->active_tc.gpr[MIPS_V0];
++#else
++#error "panda_get_retval() not implemented for target architecture."
++    return 0;
++#endif
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++/* vim:set tabstop=4 softtabstop=4 expandtab: */
+diff --git a/panda/include/panda/debug.h b/panda/include/panda/debug.h
+new file mode 100644
+index 0000000..8e9af0c
+--- /dev/null
++++ b/panda/include/panda/debug.h
+@@ -0,0 +1,124 @@
++/*!
++ * @file debug.h
++ * @brief Macros for better debug output.
++ */
++#pragma once
++#if !defined(__cplusplus)
++#include <stdio.h>
++#else
++#include <cstdio>
++#endif
++
++/**
++ * @brief Macro that evaluates to the basename of the current file.
++ */
++#define __FILENAME__ (__builtin_strrchr(__FILE__, '/') ? __builtin_strrchr(__FILE__, '/') + 1 : __FILE__)
++
++/**
++ * @brief Name to report in messages when PLUGIN_NAME is not set.
++ */
++#define PANDA_CORE_NAME "core"
++
++/**
++ * @brief Prefix for the PANDA message prefix.
++ */
++#define PANDA_MSG_PREFIX "PANDA["
++
++/**
++ * @brief Suffix for the PANDA message prefix.
++ */
++#define PANDA_MSG_SUFFIX "]:"
++
++/**
++ * @brief Format for creating a PANDA message prefix with a dynamic plugin name.
++ *
++ * @note This comes handy in plugin initialization code, where you want to
++ * report a plugin name rather than the less specific PANDA_CORE_NAME.
++ */
++#define PANDA_MSG_FMT PANDA_MSG_PREFIX "%s" PANDA_MSG_SUFFIX
++
++/**
++ * @brief PANDA message prefix macro.
++ */
++#ifdef PLUGIN_NAME
++#define PANDA_MSG PANDA_MSG_PREFIX PLUGIN_NAME PANDA_MSG_SUFFIX
++#else
++#define PANDA_MSG PANDA_MSG_PREFIX PANDA_CORE_NAME PANDA_MSG_SUFFIX
++#endif
++
++/**
++ * @brief Get a textual representation of a flag variable.
++ */
++#define PANDA_FLAG_STATUS(flag) ((flag) ? "ENABLED" : "DISABLED")
++
++/**
++ * @brief PANDA log-levels.
++ */
++#define PANDA_LOG_NOTHING 0
++#define PANDA_LOG_ERROR   1
++#define PANDA_LOG_WARNING 2
++#define PANDA_LOG_INFO    3
++#define PANDA_LOG_DEBUG   4
++
++/**
++ * @brief Set default PANDA log-level.
++ */
++#if !defined(PANDA_LOG_LEVEL)
++#define PANDA_LOG_LEVEL 2
++#endif
++
++/**
++ * @brief Macro for logging error messages.
++ */
++#if !defined(PANDA_ERROR_FILE)
++#define LOG_ERROR_FILE stderr
++#endif
++#if PANDA_LOG_LEVEL < PANDA_LOG_ERROR
++#define LOG_ERROR(fmt, args...) {}
++#else
++#define LOG_ERROR(fmt, args...) fprintf(LOG_ERROR_FILE, PANDA_MSG "E:%s(%s)> " fmt "\n", __FILENAME__, __func__, ## args)
++#endif
++
++/**
++ * @brief Macro for logging warning messages.
++ */
++#if !defined(LOG_WARNING_FILE)
++#define LOG_WARNING_FILE stderr
++#endif
++#if PANDA_LOG_LEVEL < PANDA_LOG_WARNING
++#define LOG_WARNING(fmt, args...) {}
++#else
++#define LOG_WARNING(fmt, args...)  fprintf(LOG_WARNING_FILE, PANDA_MSG "W> "  fmt "\n", ## args)
++#endif
++
++/**
++ * @brief Macro for logging informational messages.
++ */
++#if !defined(LOG_INFO_FILE)
++#define LOG_INFO_FILE stderr
++#endif
++#if PANDA_LOG_LEVEL < PANDA_LOG_INFO
++#define LOG_INFO(fmt, args...) {}
++#else
++#define LOG_INFO(fmt, args...)  fprintf(LOG_INFO_FILE, PANDA_MSG "I> "  fmt "\n", ## args)
++#endif
++
++/**
++ * @brief Macro for logging debug messages.
++ */
++#if !defined(LOG_DEBUG_FILE)
++#define LOG_DEBUG_FILE stderr
++#endif
++#if !defined(LOG_PANDALN_FILE)
++#define LOG_PANDALN_FILE stdout
++#endif
++
++#if PANDA_LOG_LEVEL < PANDA_LOG_DEBUG
++#define LOG_DEBUG(fmt, args...) {}
++#define PANDALN
++#else
++#define LOG_DEBUG(fmt, args...)  fprintf(LOG_DEBUG_FILE, PANDA_MSG "D> "  fmt "\n", ## args)
++#define PANDALN fprintf(LOG_PANDALN_FILE, "-> %s:%03d %s()\n", __FILENAME__, __LINE__, __func__)
++#endif
++
++/* vim:set tabstop=4 softtabstop=4 expandtab: */
+diff --git a/panda/include/panda/plugin.h b/panda/include/panda/plugin.h
+new file mode 100644
+index 0000000..50eebb9
+--- /dev/null
++++ b/panda/include/panda/plugin.h
+@@ -0,0 +1,767 @@
++/* PANDABEGINCOMMENT
++ *
++ * Authors:
++ *  Tim Leek               tleek@ll.mit.edu
++ *  Ryan Whelan            rwhelan@ll.mit.edu
++ *  Joshua Hodosh          josh.hodosh@ll.mit.edu
++ *  Michael Zhivich        mzhivich@ll.mit.edu
++ *  Brendan Dolan-Gavitt   brendandg@gatech.edu
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ * See the COPYING file in the top-level directory.
++ *
++PANDAENDCOMMENT */
++#pragma once
++#include "panda/debug.h"
++#include "panda/cheaders.h"
++
++/* PORT-NOTE: CONFIG_SOFTMMU became CONFIG_USER_ONLY's complement in QEMU 8.x. */
++#ifdef CONFIG_USER_ONLY
++#include "linux-user/qemu-types.h"
++#include "thunk.h"
++#endif
++
++#define MAX_PANDA_PLUGINS 16
++#define MAX_PANDA_PLUGIN_ARGS 32
++
++#include "panda/callbacks/cb-defs.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// BEGIN_PYPANDA_NEEDS_THIS -- do not delete this comment bc pypanda
++// api autogen needs it.  And don't put any compiler directives
++// between this and END_PYPANDA_NEEDS_THIS except includes of other
++// files in this directory that contain subsections like this one.
++
++// Doubly linked list that stores a callback, along with its owner
++typedef struct _panda_cb_list panda_cb_list;
++struct _panda_cb_list {
++    panda_cb_with_context entry;
++    void *owner;
++    panda_cb_list *next;
++    panda_cb_list *prev;
++    bool enabled;
++    void* context;
++};
++panda_cb_list *panda_cb_list_next(panda_cb_list *plist);
++
++
++/**
++ * panda_enable_plugin() - Enable this plugin.
++ * @plugin: Pointer to the plugin (handle).
++ *
++ * Mark plugin as enabled so that its callbacks will run in future.
++ */
++void panda_enable_plugin(void *plugin);
++
++
++/**
++ * panda_disable_plugin() - Disable this plugin.
++ * @plugin: Pointer to the plugin (handle).
++ *
++ * Mark plugin as disabled so that its callbacks will NOT run in future.
++ */
++void panda_disable_plugin(void *plugin);
++
++
++// Structure to store metadata about a plugin
++typedef struct panda_plugin {
++    char *name;            // Plugin name: basename(filename)
++    void *plugin;          // Handle to the plugin (for use with dlsym())
++    bool unload;           // When true, unload plugin when safe
++    bool exported_symbols; // True if plugin dlopened with RTLD_GLOBAL
++} panda_plugin;
++
++
++// XXX Not sure what this is exactly or howt to doc.  Is it really an API fn?
++// If so, that's concerning...
++panda_cb_with_context panda_get_cb_trampoline(panda_cb_type type);
++
++
++/**
++ * panda_register_callback() - Register a callback for a plugin, and enable it.
++ * @plugin: Pointer to plugin.
++ * @type: Type of callback, indicating when cb function will run.
++ * @cb: The callback function itself and other info.
++ *
++ * This function will register a callback to run in panda and is
++ * typically called from plugin code.  
++ *
++ * The order of callback registration will determine the order in which
++ * callbacks of the same type will be invoked.
++ *
++ * NB: Registering a callback function twice from the same plugin will
++ * trigger an assertion error.
++ * 
++ * type is number. See typedef panda_cb_type.
++ * cb is a pointer to a struct. See typedef panda_cb.
++ */
++void panda_register_callback(void *plugin, panda_cb_type type, panda_cb cb);
++
++
++/**
++ * panda_register_callback_with_context() - Register a callback for a plugin with context.
++ * @plugin: Pointer to plugin.
++ * @type: Type of callback, indicating when cb function will run.
++ * @cb: The callback function itself and other info.
++ * @context: Pointer to context.
++ *
++ * Same as panda_register_callback, but with context.
++ */
++void panda_register_callback_with_context(void *plugin, panda_cb_type type, panda_cb_with_context cb, void* context);
++
++
++/**
++ * panda_disable_callback() - Disable callback for this plugin from running.
++ * @plugin: Pointer to plugin.
++ * @type: Type of callback, indicating when cb function will run.
++ * @cb: The callback function itself and other info.
++ * 
++ * Mark this callback as disabled so that it stops running. 
++ * 
++ * NB: enable/disable are faster than register/unregister since they
++ * set a flag rather than adding/removing something from a list.
++ */
++void panda_disable_callback(void *plugin, panda_cb_type type, panda_cb cb);
++
++
++/**
++ * panda_disable_callback_with_context() - Disable callback for this plugin from running (with context).
++ * @plugin: Pointer to plugin.
++ * @type: Type of callback, indicating when cb function will run.
++ * @cb: The callback function itself and other info.
++ * @context: Pointer to context.
++ * 
++ * Same as padna_disable_callback, but with context.
++ */
++void panda_disable_callback_with_context(void *plugin, panda_cb_type type, panda_cb_with_context cb, void* context);
++
++
++/**
++ * panda_enable_callback() - Enable callback for this plugin so that it can run.
++ * @plugin: Pointer to plugin.
++ * @type: Type of callback, indicating when cb function will run.
++ * @cb: The callback function itself and other info.
++ * 
++ * Mark this callback as enabled so that it will run from now on. 
++ *
++ * NB: enable/disable are faster than register/unregister since they
++ * set a flag rather than adding/removing something from a list.
++ */
++void panda_enable_callback(void *plugin, panda_cb_type type, panda_cb cb);
++
++
++/**
++ * panda_enable_callback_with_context() - Enable this callback for this plugin so that it can run (with context)/
++ * @plugin: Pointer to plugin.
++ * @type: Type of callback, indicating when cb function will run.
++ * @cb: The callback function itself and other info.
++ * @context: Pointer to context.
++ * 
++ * Same as panda_enable_callback, but with context.
++ */
++void panda_enable_callback_with_context(void *plugin, panda_cb_type type, panda_cb_with_context cb, void* context);
++
++
++/**
++ * panda_unregister_callbacks() - Unregister all callbacks for this plugin.
++ * @plugin: Pointer to plugin.
++ * 
++ */
++void panda_unregister_callbacks(void *plugin);
++
++
++/**
++ * panda_load_plugin() - Load this plugin into panda.
++ * @filename: The path to the shared object plugin code.
++ * @plugin_name: The name of the plugin.
++ *
++ * This will load the code for this plugin and run its init_plugin function.
++ *
++ * Return: True if success, False otherwise.
++ */
++bool panda_load_plugin(const char *filename, const char *plugin_name);
++
++/**
++ * panda_add_arg() - Add an argument to those for a plugin.
++ * @plugin_name: The name of the plugin.
++ * @plugin_arg: The plugin argument, unparsed.
++ * 
++ * Return: Always returns True
++ */
++bool panda_add_arg(const char *plugin_name, const char *plugin_arg);
++
++/**
++ * panda_get_plugin_by_name() - Returns pointer to the plugin of this name.
++ * @name: The name of the desired plugin.
++ *
++ * Return: Pointer to plugin (handle)
++ */
++void * panda_get_plugin_by_name(const char *name);
++
++/**
++ * panda_unload_plugin_by_name() - Unload plugin.
++ * @name: The name of the plugin to unload.
++ */
++void panda_unload_plugin_by_name(const char* name);
++
++// Not an API function.
++void panda_do_unload_plugin(int index);
++
++/**
++ * panda_unload_plugin() - Unload plugin.
++ * @plugin: Pointer to the plugin (handle) to unload.
++ */
++void panda_unload_plugin(void *plugin);
++
++// Not an API function
++void panda_unload_plugin_idx(int idx);
++
++/**
++ * panda_unload_plugins() - Unload all the plugins currently loaded.
++ */
++void panda_unload_plugins(void);
++
++extern bool panda_update_pc;
++extern bool panda_use_memcb;
++extern panda_cb_list *panda_cbs[PANDA_CB_LAST];
++extern bool panda_tb_chaining;
++
++// this stuff is used by the new qemu cmd-line arg '-os os_name'
++typedef enum OSFamilyEnum { OS_UNKNOWN, OS_WINDOWS, OS_LINUX, OS_FREEBSD } PandaOsFamily;
++
++// these are set in panda/src/common.c via call to panda_set_os_name(os_name)
++extern char *panda_os_name;           // the full name of the os, as provided by the user
++extern char *panda_os_family;         // parsed os family
++extern char *panda_os_variant;        // parsed os variant
++extern uint32_t panda_os_bits;        // parsed os bits
++extern PandaOsFamily panda_os_familyno; // numeric identifier for family
++
++
++
++/* Internal callback functions that plugins shouldn't use. These unset the flag when called so must be handled */
++bool panda_break_exec(void);
++bool panda_flush_tb(void);
++
++/* Regular functions plugins should use */
++
++/**
++ * panda_do_flush_tb() - Request flush of translation block cache.
++ *
++ * Qemu's emulation operates on basic blocks of translated code (a
++ * basic block is a sequence of instructions without control flow).
++ * These blocks are cached which means if an analysis wants to change
++ * how translation injects instrumentation, then the cache should be
++ * flushed so that new instrumentation can appear.
++ */
++void panda_do_flush_tb(void);
++
++/**
++ * panda_do_break_exec() - Request break out of emulation loop.
++ *
++ * Qemu emulates using a cache (see panda_do_flush_tb) but also tends
++ * to mostly sit in a tight loop executing basic blocks in succession.
++ * Sometimes an anlysis will want to force an exit from that loop,
++ * which causes interrupts and device housekeeping code to run.
++ */   
++void panda_do_break_exec(void);
++
++/**
++ * panda_enable_precise_pc() - Turn on accurate PC mode.
++ *
++ * Qemu does not update the program counter in the middle of a basic
++ * block. However, for many analyses, we might want to know the PC at
++ * the instruction level, accurately. This enables a mode in which
++ * panda updates a shadow PC to serve that purpose.
++ */
++void panda_enable_precise_pc(void);
++
++/**
++ * panda_disable_precise_pc() - Turn off accurate PC mode.
++ */
++void panda_disable_precise_pc(void);
++
++/** 
++ * panda_enable_memcb() - Turn on memory callbacks.
++ *
++ * Callbacks on LD/ST are expensive in panda. If required, they must
++ * be enabled explicitly using this function which swaps out the
++ * helper functions used by qemu for loads and stores.
++ */
++void panda_enable_memcb(void);
++
++/** 
++ * panda_disable_memcb() - Turn on memory callbacks.
++ */
++void panda_disable_memcb(void);
++
++/**
++ * panda_enable_llvm() - Turn on LLVM translation-mediated emulation.
++ *
++ * Analyses involving all or most machine instructions on many
++ * architectures are well served by translating emulated code to a
++ * simple, common intermediate language first. This function enables a
++ * mode in which every basic block of emualted code is translated from
++ * TCG to LLVM which can be analyzed or instrumented via LLVM passes.
++ * In addition, a benefit of using LLVM, even C-implementations of
++ * functionality in "helpers" can additionally be subject to analysis
++ * if they compiled with CLANG and thus their code made available for
++ * analysis as LLVM.
++ * 
++ * NB: Beware that LLVM emulation mode is slow. The resulting object
++ * code is highly un-optimized.
++ */
++void panda_enable_llvm(void);
++
++/**
++ * panda_enable_llvm_no_exec() - Turn on LLVM translation for inspection.
++ *
++ * Enable translation of basic blocks to LLVM and make this available
++ * for perusal via `-d llvm_ir`.  Whole-system emulation will continue
++ * to use its normal faster emultion.
++ */
++void panda_enable_llvm_no_exec(void);
++
++/**
++ * panda_disable_llvm() - Turn off LLVM translation-mediated emulation.
++ */
++void panda_disable_llvm(void);
++
++// Not API functions.
++void panda_enable_llvm_helpers(void);
++void panda_disable_llvm_helpers(void);
++int panda_write_current_llvm_bitcode_to_file(const char* path);
++uintptr_t panda_get_current_llvm_module(void);
++
++/**
++ * panda_disable_tb_chaining() - Turn off translation block chaining.
++ * 
++ * Qemu typically emulates by *chaining* the execution of emulated
++ * basic blocks of guest code, meaning the execution of one follows
++ * another without returning control to the emulation loop. This is
++ * fast because qemu just lets translated code execute, one block
++ * after another.
++ * 
++ * For some analyses this is problematic and so this function disables
++ * the behavior, meaning that emulation of a basic block of guest code
++ * always returns control to the main emulation loop after it is done.
++ */
++void panda_disable_tb_chaining(void);
++
++/**
++ * panda_enable_tb_chaining() - Turn on translation block chaining.
++ *
++ * Turns on the chaining behavior described in panda_disable_tb_chaining. 
++ */
++void panda_enable_tb_chaining(void);
++
++/**
++ * panda_memsavep() - Save RAM to a file.
++ * @file: An open and writeable file pointer.
++ *
++ * This function should simply copy the contents of RAM to the
++ * provided file pointer. One possible use is to provide this file to
++ * memory forensic tools like Volatility.
++ */
++void panda_memsavep(FILE *file);
++
++// Not and API function.
++char* panda_get_rr_name(void);
++
++// Struct for holding a parsed key/value pair from
++// a -panda-arg plugin:key=value style argument.
++typedef struct panda_arg {
++    char *argptr;   // For internal use only
++    char *key;      // Pointer to the key string
++    char *value;    // Pointer to the value string
++} panda_arg;
++
++typedef struct panda_arg_list {
++    int nargs;
++    panda_arg *list;
++    char *plugin_name;
++} panda_arg_list;
++
++
++/**
++ * panda_get_args() - Parse arguments for a plugin into panda_arg_list.
++ * @plugin_name: The plugin name.
++ *
++ * This function is used in a plugin's initialization to parse
++ * arguments to a plugin into a panda_arg_list. Arguments are
++ * key/value string pairs.
++ *
++ * Return: pointer to panda_arg_list.
++ */
++panda_arg_list *panda_get_args(const char *plugin_name);
++
++/** 
++ * panda_free_args() - Free plugin arguments from a panda_arg_list.
++ * @args: Pointer to panda_arg_list struct.
++ *
++ * Use this to free the memory allocated by panda_get_args.
++ */
++void panda_free_args(panda_arg_list *args);
++
++/** 
++ * panda_parse_ulong() - Get value corresponding to this plugin arg as a ulong, with default.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @defval: A default value.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * translate the associated value into a ulong and return it.  If no
++ * such name is found, use the provided default.
++ *
++ * Return: a ulong from args or default.
++ */
++target_ulong panda_parse_ulong(panda_arg_list *args, const char *argname, target_ulong defval);
++
++/** 
++ * panda_parse_ulong_req() - Get required value corresponding to this plugin arg as a ulong.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @help: Help text.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * translate the associated value into a ulong and return it. As this
++ * argument is required, if no such name is found, plugin load should
++ * fail. 
++ *
++ * Return: a ulong from args.
++ */
++target_ulong panda_parse_ulong_req(panda_arg_list *args, const char *argname, const char *help);
++
++/** 
++ * panda_parse_ulong_opt() - Get optional value corresponding to this plugin arg as a ulong.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @defval: A default value.
++ * @help: Help text.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * translate the associated value into a ulong and return it.  If no
++ * such name is found, use the default.
++ *
++ * Return: a ulong from args.
++ */
++target_ulong panda_parse_ulong_opt(panda_arg_list *args, const char *argname, target_ulong defval, const char *help);
++
++/** 
++ * panda_parse_uint32() - Get value corresponding to this plugin arg as a uint32, with default.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @defval: A default value.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * translate the associated value into a uint32 and return it.  If no
++ * such name is found, use the provided default.
++ *
++ * Return: a uint32 from args or default.
++ */                     
++uint32_t panda_parse_uint32(panda_arg_list *args, const char *argname, uint32_t defval);
++
++/** 
++ * panda_parse_uint32_req() - Get required value corresponding to this plugin arg as a uint32.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @help: Help text.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * translate the associated value into a uint32 and return it. As this
++ * argument is required, if no such name is found, plugin load should
++ * fail.
++ *
++ * Return: a uint32 from args.
++ */
++uint32_t panda_parse_uint32_req(panda_arg_list *args, const char *argname, const char *help);
++
++/** 
++ * panda_parse_uint32_opt() - Get optional value corresponding to this plugin arg as a uint32.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @defval: A default value.
++ * @help: Help text.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * translate the associated value into a uint32 and return it.  If no
++ * such name is found, use the default.
++ *
++ * Return: a uint32 from args.
++ */
++uint32_t panda_parse_uint32_opt(panda_arg_list *args, const char *argname, uint32_t defval, const char *help);
++
++/** 
++ * panda_parse_uint64() - Get value corresponding to this plugin arg as a uint64, with default.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @defval: A default value.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * translate the associated value into a uint64 and return it.  If no
++ * such name is found, use the provided default.
++ *
++ * Return: a uint64 from args or default.
++ */                     
++uint64_t panda_parse_uint64(panda_arg_list *args, const char *argname, uint64_t defval);
++
++/** 
++ * panda_parse_uint64_req() - Get required value corresponding to this plugin arg as a uint64.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @help: Help text.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * translate the associated value into a uint64 and return it. As this
++ * argument is required, if no such name is found, plugin load should
++ * fail.
++ *
++ * Return: a uint64 from args.
++ */
++uint64_t panda_parse_uint64_req(panda_arg_list *args, const char *argname, const char *help);
++
++/** 
++ * panda_parse_uint64_opt() - Get optional value corresponding to this plugin arg as a uint64.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @defval: A default value.
++ * @help: Help text.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * translate the associated value into a uint64 and return it.  If no
++ * such name is found, use the default.
++ *
++ * Return: a uint64 from args.
++ */
++uint64_t panda_parse_uint64_opt(panda_arg_list *args, const char *argname, uint64_t defval, const char *help);
++
++/** 
++ * panda_parse_double() - Get value corresponding to this plugin arg as a double, with default.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @defval: A default value.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * translate the associated value into a double and return it.  If no
++ * such name is found, use the provided default.
++ *
++ * Return: a double from args or default.
++ */                     
++double panda_parse_double(panda_arg_list *args, const char *argname, double defval);
++
++/** 
++ * panda_parse_double_req() - Get required value corresponding to this plugin arg as a double.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @help: Help text.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * translate the associated value into a double and return it. As this
++ * argument is required, if no such name is found, plugin load should
++ * fail.
++ *
++ * Return: a double from args.
++ */
++double panda_parse_double_req(panda_arg_list *args, const char *argname, const char *help);
++
++/** 
++ * panda_parse_double_opt() - Get optional value corresponding to this plugin arg as a double.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @defval: A default value.
++ * @help: Help text.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * translate the associated value into a double and return it.  If no
++ * such name is found, use the default.
++ *
++ * Return: a double from args.
++ */
++double panda_parse_double_opt(panda_arg_list *args, const char *argname, double defval, const char *help);
++
++/** 
++ * panda_parse_bool() - Determine if this boolean argument is set for this plugin.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * compare the associated value with a set of strings that likely mean
++ * "true" and another set that likely mean "false" in order to
++ * determine the boolean setting for that argument, which is returned.
++ * Note: This means to set a boolean argument for a panda plugin you
++ * need something like '-panda taint2:opt=true'.
++ *
++ * NB: If the argument is missing, false will be returned.
++ * 
++ * Return: the boolean setting, true/false.
++ */                     
++bool panda_parse_bool(panda_arg_list *args, const char *argname);
++
++/** 
++ * panda_parse_bool_req() - Determine if this required boolean argument is set for this plugin.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @help: Help text.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * compare the associated value with a set of strings that likely mean
++ * "true" and another set that likely mean "false" in order to
++ * determine the boolean setting for that argument, which is returned.
++ * Note: This means to set a boolean argument for a panda plugin you
++ * need something like '-panda taint2:opt=true'.
++ *
++ * As this argument is required, if it is not found, plugin load
++ * should fail.
++ *
++ * Return: the boolean setting, true/false.
++ */
++bool panda_parse_bool_req(panda_arg_list *args, const char *argname, const char *help);
++
++/** 
++ * panda_parse_bool_opt() - Determine if this optional boolean argument is set for this plugin.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @help: Help text.
++ * 
++ * Same behavior as panda_parse_bool.
++ *
++ * Return: the boolean setting, true/false.
++ */
++bool panda_parse_bool_opt(panda_arg_list *args, const char *argname, const char *help);
++
++/** 
++ * panda_parse_string() - Get required value corresponding to this plugin arg as a string.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @defval: A default value.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * return the associated string value.  If the arg is not found, the
++ * default will be returned.
++ *
++ * Return: a string value.
++ */
++const char *panda_parse_string(panda_arg_list *args, const char *argname, const char *defval);
++
++/** 
++ * panda_parse_string_req() - Get value corresponding to this plugin arg as a string.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @help: Help text.
++ *
++ * Look through the arguments in args, and if any have name argname,
++ * return the associated string value.
++ *
++ * As this argument is required, if it is not found, plugin load
++ * should fail.
++ *
++ * Return: a string value.
++ */
++const char *panda_parse_string_req(panda_arg_list *args, const char *argname, const char *help);
++
++/** 
++ * panda_parse_string_opt() - Look for optional string value corresponding to this plugin arg.
++ * @args: The previously parsed panda_arg_list.
++ * @argname: The name of the argument in args.
++ * @defval: A default value.
++ * @help: Help text.
++ * *
++ * Look through the arguments in args, and if any have name argname,
++ * return the associated string value.  If the arg is not found, the
++ * default will be returned.
++ *
++ * Return: a string value.
++ */
++const char *panda_parse_string_opt(panda_arg_list *args, const char *argname, const char *defval, const char *help);
++
++
++extern gchar *panda_argv[MAX_PANDA_PLUGIN_ARGS];
++extern int panda_argc;
++
++
++// Not API functions
++char** str_split(char *a_str, const char a_delim);
++char* resolve_file_from_plugin_directory(const char* file_name_fmt, const char* name);
++
++/**
++ * panda_plugin_path() - Get path to plugin shared object.
++ * @name: Plugin name.
++ *
++ * Python magic needs this. Returns full path to shared object for this plugin. 
++ * For example, "taint2" might resolve to /path/to/build/x86_64-softmmu/panda/plugins/panda_taint2.so
++ *
++ * Return: A filesystem path.
++ */
++char *panda_plugin_path(const char *name);
++
++/**
++ * panda_shared_library_path() - Get path for plugin shared library.
++ * @name: Plugin name.
++ * 
++ * Find full path to shared library (not plugin .so).
++ * For example, "libso.so" might resolve to 
++ * /path/to/build/x86_64-softmmu/panda/plugins/libso.so
++ */
++char* panda_shared_library_path(const char* name);
++
++
++/**
++ * panda_require() - Require (import) a plugin by name, library mode.
++ * @name: Plugin name.
++ * Load this plugin bc caller requires (depends upon) it.
++ */
++void panda_require(const char *name);
++
++/**
++ * panda_require_from_library() - Require (import) a plugin by name, library mode.
++ * @plugin_name: Plugin name.
++ * @plugin_args: Plugin args.
++ * @num_args: Number of args.
++ * 
++ * Same as panda_require but in library mode we have to pass plugin args manually.
++ */
++void panda_require_from_library(const char *plugin_name, char **plugin_args, uint32_t num_args);
++
++/**
++ * panda_is_callback_enabled() - Determine if this plugin is loaded and enabled.
++ * @plugin: Pointer to plugin (handle).
++ * @type: Type of callback
++ * @cb: The callback fn.
++ *
++ * Oddly, this function requires not the name of the plugin but
++ * handle. Given that and callback type and fn, search the list of
++ * callbacks and return true iff that one is both registered and
++ * enabled.
++ * 
++ * See panda_cb_type. 
++ * See panda_cb. 
++ *
++ * Return: True if enabled, false otherwise. 
++*/
++bool panda_is_callback_enabled(void *plugin, panda_cb_type type, panda_cb cb);
++
++// END_PYPANDA_NEEDS_THIS -- do not delete this comment!
++
++#ifdef __cplusplus
++}
++#endif
++
++#include "panda/plugin_plugin.h"
++
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/*
++ * PORT-NOTE: upstream includes panda/rr/rr_log.h and panda/plog.h here. The
++ * forward-port uses QEMU's own replay/ subsystem (see docs/panda-forward-port.md)
++ * and does not carry pandalog, so neither is included.
++ */
++
++#ifdef __cplusplus
++}
++#endif
++
+diff --git a/panda/include/panda/plugin_plugin.h b/panda/include/panda/plugin_plugin.h
+new file mode 100644
+index 0000000..5dad109
+--- /dev/null
++++ b/panda/include/panda/plugin_plugin.h
+@@ -0,0 +1,261 @@
++
++#ifndef __PANDA_PLUGIN_PLUGIN_H_
++#define __PANDA_PLUGIN_PLUGIN_H_
++
++#include <dlfcn.h>
++
++/*
++
++  Facilities for plugin-architecture to plugins.  
++  
++  Let's say you are writing plugin B.
++  But you really want to use the functionality of plugin A.  If plugin A has been
++  written with this sort of thing in mind and employing the facilities herein, 
++  you can just write some little function in B and register it to be called at a 
++  particular point in plugin A.  
++
++  Consider the interaction between tstringsearch and stringsearch plugins.  
++  stringsearch dynamically monitors all tap points (load and store instructions) 
++  and determines when the data streaming through any of them matches any of a
++  number of search strings.  stringsearch has one pluggable point, upon string match.
++  We can register a function to be called when that match occurs.  tstringsearch
++  does precisely this, handing stringsearch the function tstringsearch_match
++  to be called whenever there is a match.  
++
++*/
++
++
++
++
++/****************************************************************
++This stuff gets used in "plugin A", i.e., the plugin inside of which
++we want to be able to register callbacks.  Thus, there are facilities
++for adding callbacks to an array but also for calling all the callbacks
++in the list at the right point.
++****************************************************************/
++
++
++
++
++  
++#define PPP_MAX_CB 256
++
++
++// use this at head of A plugin
++#ifdef __cplusplus
++#define PPP_PROT_REG_CB(cb_name) \
++extern "C" { \
++void ppp_add_cb_##cb_name(cb_name##_t fptr) ;                \
++void ppp_add_cb_##cb_name##_slot(cb_name##_t fptr, int slot_num) ; \
++bool ppp_remove_cb_##cb_name(cb_name##_t fptr) ; \
++\
++void ppp_add_cb_##cb_name##_with_context(cb_name##_with_context_t fptr, void* context) ;                \
++void ppp_add_cb_##cb_name##_slot_with_context(cb_name##_with_context_t fptr, int slot_num, void* context) ; \
++bool ppp_remove_cb_##cb_name##_with_context(cb_name##_with_context_t fptr, void* context) ; \
++}
++#else
++#define PPP_PROT_REG_CB(cb_name) \
++void ppp_add_cb_##cb_name(cb_name##_t fptr) ;                \
++void ppp_add_cb_##cb_name##_slot(cb_name##_t fptr, int slot_num) ; \
++bool ppp_remove_cb_##cb_name(cb_name##_t fptr) ;\
++\
++void ppp_add_cb_##cb_name##_with_context(cb_name##_with_context_t fptr, void* context) ;                \
++void ppp_add_cb_##cb_name##_slot_with_context(cb_name##_with_context_t fptr, int slot_num, void* context) ; \
++bool ppp_remove_cb_##cb_name##_with_context(cb_name##_with_context_t fptr, void* context) ;
++#endif
++
++/*
++  employ this somewhere in the plugin near the top.
++  1. creates global array of fn pointers for this plugin
++  2. creates global int tracking the number of plugins
++  3. create fn for registering a callback
++  4. creates a fn for registering a callback in a particlular slot.  Since the
++  callbacks are in an array and we will call them in order, one may want to
++  take advantage of that fact by ordering them carefully.  However, be careful
++  as there isnt any attempt, here, to detect if you leave a slot empty
++*/
++
++#define PPP_CB_BOILERPLATE(cb_name)                                               \
++cb_name##_t ppp_##cb_name##_cb[PPP_MAX_CB];                                       \
++int ppp_##cb_name##_num_cb = 0;                                                   \
++                                                                                  \
++void ppp_add_cb_##cb_name(cb_name##_t fptr) {                                     \
++  assert (ppp_##cb_name##_num_cb < PPP_MAX_CB);                                   \
++  ppp_##cb_name##_cb[ppp_##cb_name##_num_cb] = fptr;                              \
++  ppp_##cb_name##_num_cb += 1;                                                    \
++}                                                                                 \
++                                                                                  \
++void ppp_add_cb_##cb_name##_slot(cb_name##_t fptr, int slot_num) {                \
++  assert (slot_num < PPP_MAX_CB);                                                 \
++  ppp_##cb_name##_cb[slot_num] = fptr;                                            \
++  ppp_##cb_name##_num_cb = MAX(slot_num, ppp_##cb_name##_num_cb);                 \
++}                                                                                 \
++bool ppp_remove_cb_##cb_name(cb_name##_t fptr) {                                  \
++  int i = 0;                                                                      \
++  bool found = false;                                                             \
++  for (; i<MIN(PPP_MAX_CB,ppp_##cb_name##_num_cb); i++){                          \
++    if (!found && fptr == ppp_##cb_name##_cb[i]) {                                \
++        found = true;                                                             \
++        ppp_##cb_name##_num_cb--;                                                 \
++    }                                                                             \
++    if (found && i < PPP_MAX_CB -2 ){                                             \
++        ppp_##cb_name##_cb[i] = ppp_##cb_name##_cb[i+1];                          \
++    }                                                                             \
++  }                                                                               \
++  return found;                                                                   \
++}                                                                                 \
++cb_name##_with_context_t ppp_##cb_name##_cb_with_context[PPP_MAX_CB];             \
++void* ppp_##cb_name##_cb_context[PPP_MAX_CB];                                     \
++int ppp_##cb_name##_num_cb_with_context = 0;                                      \
++                                                                                  \
++void ppp_add_cb_##cb_name##_with_context(                                           \
++    cb_name##_with_context_t fptr,                                                \
++    void* context                                                                 \
++) {                                                                               \
++  assert (ppp_##cb_name##_num_cb_with_context < PPP_MAX_CB);                      \
++  ppp_##cb_name##_cb_with_context[ppp_##cb_name##_num_cb_with_context] = fptr;    \
++  ppp_##cb_name##_cb_context[ppp_##cb_name##_num_cb_with_context] = context;      \
++  ppp_##cb_name##_num_cb_with_context += 1;                                       \
++}                                                                                 \
++                                                                                  \
++void ppp_add_cb_##cb_name##_slot_with_context(                                    \
++    cb_name##_with_context_t fptr, int slot_num, void* context                    \
++) {                                                                               \
++  assert (slot_num < PPP_MAX_CB);                                                 \
++  ppp_##cb_name##_cb_with_context[slot_num] = fptr;                               \
++  ppp_##cb_name##_cb_context[slot_num] = context;                                 \
++  ppp_##cb_name##_num_cb_with_context = MAX(                                      \
++          slot_num, ppp_##cb_name##_num_cb_with_context                           \
++  );                                                                              \
++}                                                                                 \
++bool ppp_remove_cb_##cb_name##_with_context(                                        \
++    cb_name##_with_context_t fptr, void* context                                  \
++) {                                                                               \
++  int i = 0;                                                                      \
++  bool found = false;                                                             \
++  for (; i<MIN(PPP_MAX_CB,ppp_##cb_name##_num_cb_with_context); i++){             \
++    if (                                                                          \
++        !found && fptr == ppp_##cb_name##_cb_with_context[i]                      \
++        && ppp_##cb_name##_cb_context[i] == context                               \
++    ) {                                                                           \
++        found = true;                                                             \
++        ppp_##cb_name##_num_cb_with_context--;                                    \
++    }                                                                             \
++    if (found && i < PPP_MAX_CB -2 ){                                             \
++        ppp_##cb_name##_cb_with_context[i] = ppp_##cb_name##_cb_with_context[i+1];\
++        ppp_##cb_name##_cb_context[i] = ppp_##cb_name##_cb_context[i+1];          \
++    }                                                                             \
++  }                                                                               \
++  return found;                                                                   \
++}
++
++#define PPP_CB_EXTERN(cb_name) \
++extern cb_name##_t ppp_##cb_name##_cb[PPP_MAX_CB]; \
++extern int ppp_##cb_name##_num_cb;\
++extern cb_name##_with_context_t ppp_##cb_name##_cb_with_context[PPP_MAX_CB]; \
++extern void* ppp_##cb_name##_cb_context[PPP_MAX_CB]; \
++extern int ppp_##cb_name##_num_cb_with_context;
++
++/*
++  And employ this where you want the callback functions to be called 
++*/
++ 
++#define PPP_RUN_CB(cb_name, ...)                                              \
++  {                                                                           \
++    int ppp_cb_ind;                                                           \
++    for (ppp_cb_ind = 0; ppp_cb_ind < ppp_##cb_name##_num_cb; ppp_cb_ind++) { \
++      if (ppp_##cb_name##_cb[ppp_cb_ind] != NULL) {                           \
++    ppp_##cb_name##_cb[ppp_cb_ind]( __VA_ARGS__ ) ;                           \
++      }                                                                       \
++    }                                                                         \
++    for (ppp_cb_ind = 0;                                                      \
++            ppp_cb_ind < ppp_##cb_name##_num_cb_with_context;                 \
++            ppp_cb_ind++) {                                                   \
++      if (ppp_##cb_name##_cb_with_context[ppp_cb_ind] != NULL) {              \
++        void* context = ppp_##cb_name##_cb_context[ppp_cb_ind];               \
++        ppp_##cb_name##_cb_with_context[ppp_cb_ind](context, __VA_ARGS__ ) ;  \
++      }                                                                       \
++    }                                                                         \
++  }
++
++// If any of the registered functions returns true, take the if body
++// Usage: IF_PPP_RUN_BOOL_CB(...) { printf("True"); }
++#define IF_PPP_RUN_BOOL_CB(cb_name, ...)                                      \
++  bool __ret = false;                                                         \
++  {                                                                           \
++    int ppp_cb_ind;                                                           \
++    for (ppp_cb_ind = 0; ppp_cb_ind < ppp_##cb_name##_num_cb; ppp_cb_ind++) { \
++      if (ppp_##cb_name##_cb[ppp_cb_ind] != NULL) {                           \
++        __ret |= ppp_##cb_name##_cb[ppp_cb_ind]( __VA_ARGS__ ) ;              \
++      }                                                                       \
++    }                                                                         \
++  }; if (__ret)
++
++#define PPP_CHECK_CB(cb_name) \
++    ((ppp_##cb_name##_num_cb > 0) || (ppp_##cb_name##_num_cb_with_context > 0))
++
++/****************************************************************
++This stuff gets used in "plugin B", i.e., the plugin that wants
++to add a callback to be run inside of plugin A.
++****************************************************************/
++
++
++// Use this in the very begining of plugin B's init_plugin fn 
++#define PPP_REG_CB(other_plugin, cb_name, cb_func)                                          \
++  {                                                                                         \
++    dlerror();                                                                              \
++    void *op = panda_get_plugin_by_name(other_plugin);                                      \
++    if (!op) {                                                                              \
++      printf("In trying to add plugin callback, couldn't load %s plugin\n", other_plugin);  \
++      assert (op);                                                                          \
++    }                                                                                       \
++    void (*add_cb)(cb_name##_t fptr) = (void (*)(cb_name##_t)) dlsym(op, "ppp_add_cb_" #cb_name); \
++    assert (add_cb != 0);                                                                   \
++    add_cb (cb_func);                                                                       \
++  }
++
++#define PPP_REG_CB_WITH_CONTEXT(other_plugin, cb_name, cb_func, context)                    \
++  {                                                                                         \
++    dlerror();                                                                              \
++    void *op = panda_get_plugin_by_name(other_plugin);                                      \
++    if (!op) {                                                                              \
++      printf("In trying to add plugin callback, couldn't load %s plugin\n", other_plugin);  \
++      assert (op);                                                                          \
++    }                                                                                       \
++    void (*add_cb)(cb_name##_with_context_t fptr, void* context) = \
++      (void (*)(cb_name##_with_context_t, void*)) \
++      dlsym(op, "ppp_add_cb_" #cb_name "_with_context"); \
++    assert (add_cb != 0);                                                                   \
++    add_cb (cb_func, context);                                                                       \
++  }
++
++
++// Use to disable (delete) a ppp-callback
++#define PPP_REMOVE_CB(other_plugin, cb_name, cb_func)                                               \
++  {                                                                                                 \
++    dlerror();                                                                                      \
++    void *op = panda_get_plugin_by_name(other_plugin);                                              \
++    if (!op) {                                                                                      \
++      printf("In trying to remove plugin callback, couldn't load %s plugin\n", other_plugin);       \
++      assert (op);                                                                                  \
++    }                                                                                               \
++    void (*rm_cb)(cb_name##_t fptr) = (void (*)(cb_name##_t)) dlsym(op, "ppp_remove_cb_" #cb_name); \
++    assert (rm_cb != 0);                                                                            \
++    rm_cb (cb_func);                                                                                \
++  }
++
++#define PPP_REMOVE_CB_WITH_CONTEXT(other_plugin, cb_name, cb_func, context)                         \
++  {                                                                                                 \
++    dlerror();                                                                                      \
++    void *op = panda_get_plugin_by_name(other_plugin);                                              \
++    if (!op) {                                                                                      \
++      printf("In trying to remove plugin callback, couldn't load %s plugin\n", other_plugin);       \
++      assert (op);                                                                                  \
++    }                                                                                               \
++    void (*rm_cb)(cb_name##_with_context_t fptr, void* context) = \
++      (void (*)(cb_name##_t, void*)) dlsym(op, "ppp_remove_cb_" #cb_name "_with_context"); \
++    assert (rm_cb != 0);                                                                            \
++    rm_cb (cb_func, context);                                                                                \
++  }
++
++#endif // __PANDA_PLUGIN_PLUGIN_H_
+diff --git a/panda/include/panda/types.h b/panda/include/panda/types.h
+new file mode 100644
+index 0000000..8852df4
+--- /dev/null
++++ b/panda/include/panda/types.h
+@@ -0,0 +1,64 @@
++/*!
++ * @file panda/types.h
++ * @brief Common PANDA data types. This header is meant for low-level
++ * data types and helper functions/macros that are used across plugins.
++ *
++ * @note Currently, the data types defined here are meant as
++ * code-readability enhancements. I.e. they make more explicit the
++ * intended use of variables, rather than re-using target_ulong
++ * everywhere.
++ */
++#pragma once
++#if !defined(__cplusplus)
++#include <stdbool.h>
++#include <stdint.h>
++#else
++#include <cstdbool>
++#include <cstdint>
++#endif
++
++/**
++ * @brief Wrapper macro for quashing warnings for unused variables.
++ */
++#if defined(UNUSED)
++#elif defined(__GNUC__)
++#define UNUSED(x) x __attribute__((unused))
++#elif defined(__LCLINT__)
++#define UNUSED(x) /*@unused@*/ x
++#else
++#define UNUSED(x) x
++#endif
++
++#if defined(__cplusplus)
++extern "C" {
++#endif
++#include "cpu.h"
++#if defined(__cplusplus)
++}
++#endif
++
++/** @brief Pointer type for the guest VM. */
++typedef target_ulong target_ptr_t;
++
++/** @brief Print format for guest VM pointers. */
++#define TARGET_PTR_FMT TARGET_FMT_lx
++
++/**
++ * @brief Type for the guest VM pids.
++ * We use the type mostly for denoting argumant/variable semantics.
++ * In principle, the pid type depends on the guest-OS. However, so
++ * far we have only met cases of operating systems with 32bit pids.
++ * This is a signed type in order to match the signature of the linux
++ * kill system call.
++ */
++typedef int32_t target_pid_t;
++
++/** @brief macro for defining a PPP callback typedef */
++#define PPP_CB_TYPEDEF(ret_type, cb_name, ...) \
++    typedef ret_type (*cb_name##_t)(__VA_ARGS__); \
++    typedef ret_type (*cb_name##_with_context_t)(void* context, __VA_ARGS__);
++
++/** @brief Print format for guest VM pids. */
++#define TARGET_PID_FMT "%u"
++
++/* vim:set tabstop=4 softtabstop=4 expandtab: */
+diff --git a/panda/meson.build b/panda/meson.build
+new file mode 100644
+index 0000000..4d5604f
+--- /dev/null
++++ b/panda/meson.build
+@@ -0,0 +1,10 @@
++# PANDA scaffolding for the forward-port (docs/panda-forward-port.md).
++#
++# Built into the per-target system emulation because the callback signatures
++# use target_ptr_t, which is target_ulong and therefore target-width dependent.
++# Upstream PANDA has the same constraint and solves it the same way.
++
++panda_ss = ss.source_set()
++panda_ss.add(files('src/callbacks.c'))
++
++specific_ss.add_all(when: 'CONFIG_SYSTEM_ONLY', if_true: panda_ss)
+diff --git a/panda/src/callbacks.c b/panda/src/callbacks.c
+new file mode 100644
+index 0000000..4654604
+--- /dev/null
++++ b/panda/src/callbacks.c
+@@ -0,0 +1,439 @@
++/*
++ * PANDA plugin and callback core, ported to QEMU 10.2.
++ *
++ * Upstream PANDA carries this as a ~51KB file against QEMU 2.9. Most of that
++ * bulk is monitor integration, pandalog, OS-introspection glue and argument
++ * plumbing that the taint port does not need. What is reproduced here is the
++ * part taint2 actually depends on: the plugin registry, the doubly-linked
++ * per-callback lists with owner/enabled/context, and the dispatch entry points.
++ *
++ * The API is kept source-compatible with upstream so plugins written against
++ * panda/plugin.h build unmodified. Behaviour differences from upstream are
++ * marked PORT-NOTE.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/error-report.h"
++#include "hw/core/cpu.h"
++#include "exec/translation-block.h"
++
++#include <dlfcn.h>
++
++#include "qemu/cutils.h"
++#include "panda/plugin.h"
++
++/* ------------------------------------------------------------------ */
++/* Plugin registry                                                     */
++/* ------------------------------------------------------------------ */
++
++/* panda_plugin and panda_cbs are declared by panda/plugin.h; define, do not
++ * shadow, so plugins built against the upstream header see the same objects. */
++panda_plugin panda_plugins[MAX_PANDA_PLUGINS];
++int nb_panda_plugins;
++panda_cb_list *panda_cbs[PANDA_CB_LAST];
++
++/* Control flags read by the translator and cpu-exec hooks. */
++bool panda_update_pc;
++bool panda_use_memcb;
++bool panda_tb_chaining = true;
++static bool panda_please_flush_tb;
++static bool panda_please_break_exec;
++
++panda_cb_list *panda_cb_list_next(panda_cb_list *plist)
++{
++    if (!plist) {
++        return NULL;
++    }
++    for (panda_cb_list *n = plist->next; n != NULL; n = n->next) {
++        if (n->enabled) {
++            return n;
++        }
++    }
++    return NULL;
++}
++
++static panda_cb_list *panda_cb_list_first(panda_cb_type type)
++{
++    panda_cb_list *l = panda_cbs[type];
++    if (l && !l->enabled) {
++        return panda_cb_list_next(l);
++    }
++    return l;
++}
++
++/* ------------------------------------------------------------------ */
++/* Registration                                                        */
++/* ------------------------------------------------------------------ */
++
++static void panda_register_ctx(void *plugin, panda_cb_type type,
++                               panda_cb_with_context cb, void *context)
++{
++    if (type >= PANDA_CB_LAST) {
++        error_report("panda: callback type %d out of range", (int)type);
++        return;
++    }
++    panda_cb_list *n = g_new0(panda_cb_list, 1);
++    n->entry = cb;
++    n->owner = plugin;
++    n->enabled = true;
++    n->context = context;
++
++    if (!panda_cbs[type]) {
++        panda_cbs[type] = n;
++    } else {
++        panda_cb_list *last = panda_cbs[type];
++        while (last->next) {
++            last = last->next;
++        }
++        last->next = n;
++        n->prev = last;
++    }
++
++    /*
++     * PORT-NOTE: memory callbacks require instrumentation that is only emitted
++     * when panda_use_memcb is set at translate time, so enabling one has to
++     * invalidate already-translated blocks.
++     */
++    if (type == PANDA_CB_PHYS_MEM_BEFORE_READ ||
++        type == PANDA_CB_PHYS_MEM_AFTER_READ ||
++        type == PANDA_CB_PHYS_MEM_BEFORE_WRITE ||
++        type == PANDA_CB_PHYS_MEM_AFTER_WRITE ||
++        type == PANDA_CB_VIRT_MEM_BEFORE_READ ||
++        type == PANDA_CB_VIRT_MEM_AFTER_READ ||
++        type == PANDA_CB_VIRT_MEM_BEFORE_WRITE ||
++        type == PANDA_CB_VIRT_MEM_AFTER_WRITE) {
++        panda_enable_memcb();
++    }
++}
++
++void panda_register_callback(void *plugin, panda_cb_type type, panda_cb cb)
++{
++    panda_cb_with_context ctx_cb;
++    /*
++     * A context-free callback is stored in the same slot as a contextual one.
++     * The trampoline in cb-trampolines.h discards the leading context
++     * argument; upstream relies on the same union aliasing.
++     */
++    memcpy(&ctx_cb, &cb, sizeof(cb));
++    panda_register_ctx(plugin, type, ctx_cb, NULL);
++}
++
++void panda_register_callback_with_context(void *plugin, panda_cb_type type,
++                                          panda_cb_with_context cb,
++                                          void *context)
++{
++    panda_register_ctx(plugin, type, cb, context);
++}
++
++static void panda_set_cb_enabled(void *plugin, panda_cb_type type,
++                                 void *cb_ptr, bool enabled)
++{
++    for (panda_cb_list *l = panda_cbs[type]; l != NULL; l = l->next) {
++        if (l->owner == plugin && memcmp(&l->entry, cb_ptr, sizeof(void *)) == 0) {
++            l->enabled = enabled;
++        }
++    }
++}
++
++void panda_disable_callback(void *plugin, panda_cb_type type, panda_cb cb)
++{
++    panda_set_cb_enabled(plugin, type, &cb, false);
++}
++
++void panda_enable_callback(void *plugin, panda_cb_type type, panda_cb cb)
++{
++    panda_set_cb_enabled(plugin, type, &cb, true);
++}
++
++void panda_disable_callback_with_context(void *plugin, panda_cb_type type,
++                                         panda_cb_with_context cb, void *context)
++{
++    panda_set_cb_enabled(plugin, type, &cb, false);
++}
++
++void panda_enable_callback_with_context(void *plugin, panda_cb_type type,
++                                        panda_cb_with_context cb, void *context)
++{
++    panda_set_cb_enabled(plugin, type, &cb, true);
++}
++
++void panda_unregister_callbacks(void *plugin)
++{
++    for (int t = 0; t < PANDA_CB_LAST; t++) {
++        panda_cb_list *l = panda_cbs[t];
++        while (l) {
++            panda_cb_list *next = l->next;
++            if (l->owner == plugin) {
++                if (l->prev) {
++                    l->prev->next = l->next;
++                } else {
++                    panda_cbs[t] = l->next;
++                }
++                if (l->next) {
++                    l->next->prev = l->prev;
++                }
++                g_free(l);
++            }
++            l = next;
++        }
++    }
++}
++
++/* ------------------------------------------------------------------ */
++/* Plugin loading                                                      */
++/* ------------------------------------------------------------------ */
++
++typedef bool (*plugin_init_fn)(void *);
++typedef void (*plugin_uninit_fn)(void *);
++
++bool panda_load_plugin(const char *filename, const char *plugin_name)
++{
++    if (nb_panda_plugins >= MAX_PANDA_PLUGINS) {
++        error_report("panda: too many plugins loaded (max %d)", MAX_PANDA_PLUGINS);
++        return false;
++    }
++    void *handle = dlopen(filename, RTLD_NOW | RTLD_GLOBAL);
++    if (!handle) {
++        error_report("panda: could not load plugin %s: %s", filename, dlerror());
++        return false;
++    }
++    plugin_init_fn init = (plugin_init_fn)dlsym(handle, "init_plugin");
++    if (!init) {
++        error_report("panda: %s has no init_plugin: %s", filename, dlerror());
++        dlclose(handle);
++        return false;
++    }
++
++    panda_plugin *p = &panda_plugins[nb_panda_plugins];
++    p->name = g_strdup(plugin_name);
++    p->plugin = handle;
++    p->unload = false;
++    p->exported_symbols = true;
++    nb_panda_plugins++;
++
++    if (!init(handle)) {
++        error_report("panda: init_plugin failed for %s", plugin_name);
++        nb_panda_plugins--;
++        dlclose(handle);
++        return false;
++    }
++    return true;
++}
++
++void *panda_get_plugin_by_name(const char *name)
++{
++    for (int i = 0; i < nb_panda_plugins; i++) {
++        if (strcmp(panda_plugins[i].name, name) == 0) {
++            return panda_plugins[i].plugin;
++        }
++    }
++    return NULL;
++}
++
++void panda_do_unload_plugin(int idx)
++{
++    if (idx < 0 || idx >= nb_panda_plugins) {
++        return;
++    }
++    void *handle = panda_plugins[idx].plugin;
++    plugin_uninit_fn uninit = (plugin_uninit_fn)dlsym(handle, "uninit_plugin");
++    if (uninit) {
++        uninit(handle);
++    }
++    panda_unregister_callbacks(handle);
++    dlclose(handle);
++    g_free(panda_plugins[idx].name);
++    for (int i = idx; i < nb_panda_plugins - 1; i++) {
++        panda_plugins[i] = panda_plugins[i + 1];
++    }
++    nb_panda_plugins--;
++}
++
++void panda_unload_plugin(void *plugin)
++{
++    for (int i = 0; i < nb_panda_plugins; i++) {
++        if (panda_plugins[i].plugin == plugin) {
++            panda_do_unload_plugin(i);
++            return;
++        }
++    }
++}
++
++void panda_unload_plugin_idx(int idx) { panda_do_unload_plugin(idx); }
++
++void panda_unload_plugin_by_name(const char *name)
++{
++    for (int i = 0; i < nb_panda_plugins; i++) {
++        if (strcmp(panda_plugins[i].name, name) == 0) {
++            panda_do_unload_plugin(i);
++            return;
++        }
++    }
++}
++
++void panda_unload_plugins(void)
++{
++    while (nb_panda_plugins > 0) {
++        panda_do_unload_plugin(nb_panda_plugins - 1);
++    }
++}
++
++void panda_enable_plugin(void *plugin)
++{
++    /* PORT-NOTE: upstream's panda_plugin has no enabled flag; enable/disable
++     * are expressed through the per-callback enabled bit instead. */
++    (void)plugin;
++}
++
++void panda_disable_plugin(void *plugin)
++{
++    (void)plugin;
++}
++
++/* ------------------------------------------------------------------ */
++/* Execution control                                                   */
++/* ------------------------------------------------------------------ */
++
++void panda_do_flush_tb(void)          { panda_please_flush_tb = true; }
++bool panda_flush_tb(void)
++{
++    bool r = panda_please_flush_tb;
++    panda_please_flush_tb = false;
++    return r;
++}
++void panda_do_break_exec(void)        { panda_please_break_exec = true; }
++bool panda_break_exec(void)
++{
++    bool r = panda_please_break_exec;
++    panda_please_break_exec = false;
++    return r;
++}
++void panda_enable_precise_pc(void)    { panda_update_pc = true; }
++void panda_disable_precise_pc(void)   { panda_update_pc = false; }
++void panda_enable_memcb(void)         { panda_use_memcb = true; panda_do_flush_tb(); }
++void panda_disable_memcb(void)        { panda_use_memcb = false; panda_do_flush_tb(); }
++void panda_disable_tb_chaining(void)  { panda_tb_chaining = false; }
++void panda_enable_tb_chaining(void)   { panda_tb_chaining = true; }
++
++/* ------------------------------------------------------------------ */
++/* Dispatch                                                            */
++/*                                                                     */
++/* Iteration re-reads ->next each step because a callback may unload    */
++/* its own plugin, which frees list nodes.                              */
++/* ------------------------------------------------------------------ */
++
++#define PANDA_DISPATCH_VOID(TYPE, FIELD, ...)                                 \
++    do {                                                                      \
++        panda_cb_list *_l = panda_cb_list_first(TYPE);                        \
++        while (_l) {                                                          \
++            panda_cb_list *_n = panda_cb_list_next(_l);                       \
++            _l->entry.FIELD(_l->context, __VA_ARGS__);                        \
++            _l = _n;                                                          \
++        }                                                                     \
++    } while (0)
++
++bool panda_callbacks_before_block_exec_invalidate_opt(CPUState *cpu,
++                                                      TranslationBlock *tb)
++{
++    bool invalidate = false;
++    panda_cb_list *l = panda_cb_list_first(PANDA_CB_BEFORE_BLOCK_EXEC_INVALIDATE_OPT);
++    while (l) {
++        panda_cb_list *n = panda_cb_list_next(l);
++        invalidate |= l->entry.before_block_exec_invalidate_opt(l->context, cpu, tb);
++        l = n;
++    }
++    return invalidate;
++}
++
++void panda_callbacks_before_block_exec(CPUState *cpu, TranslationBlock *tb)
++{
++    PANDA_DISPATCH_VOID(PANDA_CB_BEFORE_BLOCK_EXEC, before_block_exec, cpu, tb);
++}
++
++void panda_callbacks_after_block_exec(CPUState *cpu, TranslationBlock *tb,
++                                      uint8_t exit_request)
++{
++    PANDA_DISPATCH_VOID(PANDA_CB_AFTER_BLOCK_EXEC, after_block_exec,
++                        cpu, tb, exit_request);
++}
++
++void panda_callbacks_before_block_translate(CPUState *cpu, target_ptr_t pc)
++{
++    PANDA_DISPATCH_VOID(PANDA_CB_BEFORE_BLOCK_TRANSLATE, before_block_translate,
++                        cpu, pc);
++}
++
++void panda_callbacks_after_block_translate(CPUState *cpu, TranslationBlock *tb)
++{
++    PANDA_DISPATCH_VOID(PANDA_CB_AFTER_BLOCK_TRANSLATE, after_block_translate,
++                        cpu, tb);
++}
++
++void panda_callbacks_after_cpu_exec_enter(CPUState *cpu)
++{
++    PANDA_DISPATCH_VOID(PANDA_CB_AFTER_CPU_EXEC_ENTER, after_cpu_exec_enter, cpu);
++}
++
++void panda_callbacks_before_cpu_exec_exit(CPUState *cpu, bool ranBlock)
++{
++    PANDA_DISPATCH_VOID(PANDA_CB_BEFORE_CPU_EXEC_EXIT, before_cpu_exec_exit,
++                        cpu, ranBlock);
++}
++
++/* Upstream returns bool from both of these; the return is OR-ed, matching the
++ * invalidate_opt convention. */
++bool panda_callbacks_asid_changed(CPUState *cpu, target_ptr_t old,
++                                  target_ptr_t new_asid)
++{
++    bool r = false;
++    panda_cb_list *l = panda_cb_list_first(PANDA_CB_ASID_CHANGED);
++    while (l) {
++        panda_cb_list *n = panda_cb_list_next(l);
++        r |= l->entry.asid_changed(l->context, cpu, old, new_asid);
++        l = n;
++    }
++    return r;
++}
++
++bool panda_callbacks_guest_hypercall(CPUState *cpu)
++{
++    bool r = false;
++    panda_cb_list *l = panda_cb_list_first(PANDA_CB_GUEST_HYPERCALL);
++    while (l) {
++        panda_cb_list *n = panda_cb_list_next(l);
++        r |= l->entry.guest_hypercall(l->context, cpu);
++        l = n;
++    }
++    return r;
++}
++
++void panda_callbacks_phys_mem_before_read(CPUState *cpu, target_ptr_t pc,
++                                          target_ptr_t addr, size_t size)
++{
++    PANDA_DISPATCH_VOID(PANDA_CB_PHYS_MEM_BEFORE_READ, phys_mem_before_read,
++                        cpu, pc, addr, size);
++}
++
++void panda_callbacks_phys_mem_before_write(CPUState *cpu, target_ptr_t pc,
++                                           target_ptr_t addr, size_t size, uint8_t *buf)
++{
++    PANDA_DISPATCH_VOID(PANDA_CB_PHYS_MEM_BEFORE_WRITE, phys_mem_before_write,
++                        cpu, pc, addr, size, buf);
++}
++
++void panda_callbacks_phys_mem_after_read(CPUState *cpu, target_ptr_t pc,
++                                         target_ptr_t addr, size_t size, uint8_t *buf)
++{
++    PANDA_DISPATCH_VOID(PANDA_CB_PHYS_MEM_AFTER_READ, phys_mem_after_read,
++                        cpu, pc, addr, size, buf);
++}
++
++void panda_callbacks_phys_mem_after_write(CPUState *cpu, target_ptr_t pc,
++                                          target_ptr_t addr, size_t size, uint8_t *buf)
++{
++    PANDA_DISPATCH_VOID(PANDA_CB_PHYS_MEM_AFTER_WRITE, phys_mem_after_write,
++                        cpu, pc, addr, size, buf);
++}

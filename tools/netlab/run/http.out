@@ -1,4 +1,0 @@
-18:20:59 ncsi listening on 127.0.0.1:80
-18:20:59 ncsi 127.0.0.1 GET /connecttest.txt HTTP/1.1 host=www.msftconnecttest.com -> 200 22b
-18:21:23 ncsi listening on 127.0.0.1:80
-18:22:10 ncsi listening on 127.0.0.1:80

@@ -15,12 +15,22 @@ expensive:
 The oracle is the clean build, executed concretely through angr. Nothing is
 trusted on a tool's say-so.
 """
-import argparse, logging, os, re, subprocess, sys, time, random, json
+import argparse
+import logging
+import os
+import re
+import subprocess
+import sys
+import time
+import random
+import json
 
 for n in ('angr', 'cle', 'pyvex', 'claripy'):
     logging.getLogger(n).setLevel(logging.CRITICAL)
-import angr, claripy
-sys.path.insert(0, HERE_BOOT := os.path.dirname(os.path.abspath(__file__)))
+import angr
+import claripy
+HERE_BOOT = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE_BOOT)
 from casts import rewrite as rewrite_casts, UnsupportedCast
 from atoms import abstract as abstract_atoms, concretize as concretize_atoms
 sys.path.insert(0, os.path.dirname(HERE_BOOT))
@@ -29,8 +39,8 @@ _sl = importlib.import_module('slice')
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CORPUS = os.path.join(HERE, 'corpus')
-GAMBA = '/home/pgclark/PANopticon/vendor/gamba/src/simplify_general.py'
-SIMBA = '/home/pgclark/PANopticon/vendor/simba/src/simplify.py'
+GAMBA = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), 'vendor/gamba/src/simplify_general.py')
+SIMBA = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), 'vendor/simba/src/simplify.py')
 M = (1 << 64) - 1
 
 FUNCS = {'t_arith': 2, 't_mul': 2, 't_shift': 2, 't_pred': 1, 't_nested': 2,
@@ -44,139 +54,11 @@ class Refused(Exception):
     pass
 
 
-def decompile(proj, cfg, func):
-    f = proj.kb.functions.function(name=func)
-    if f is None:
-        raise Refused('function not found (inlined or renamed by transform)')
-    d = proj.analyses.Decompiler(f, cfg=cfg.model)
-    if not d.codegen:
-        raise Refused('decompiler produced no output')
-    return d.codegen.text
-
-
 RET_WIDTH = {'char': 8, 'short': 16, 'int': 32, 'long': 64, 'long long': 64}
 
 
-def inline(c_text):
-    # If the function's declared return type is narrower than 64 bits, C
-    # promotion of a possibly-negative narrow intermediate into a 64-bit
-    # context is a sign-extension. We evaluate in Python's unbounded integers
-    # and do not model that, so `v2 - 24435 | (a0 >> 32) * 0x10000` silently
-    # smears ones through the high bits. Refuse rather than guess.
-    sig = c_text[:c_text.index('{')]
-    m = re.match(r'\s*(unsigned\s+|signed\s+)?(long long|char|short|int|long)\s+\w+\s*\(',
-                 sig)
-    if m and RET_WIDTH[' '.join(m.group(2).split())] < 64:
-        raise Refused(f'return type {m.group(2)} is narrower than 64 bits; '
-                      'C promotion not modelled')
-
-    body = c_text[c_text.index('{') + 1:c_text.rindex('}')]
-    body = re.sub(r'//[^\n]*', '', body)
-    if CONTROL.search(body):
-        raise Refused('control flow')
-    # A call means the body is not self-contained -- Split in particular moves
-    # the real work into a helper and leaves `return v2;` behind, which inlines
-    # to its initializer and yields a confident wrong answer.
-    kw = {'unsigned', 'signed', 'char', 'short', 'int', 'long', 'void',
-          'return', 'sizeof', 'struct'}
-    for m in re.finditer(r'\b([A-Za-z_]\w*)\s*\(', body):
-        if m.group(1) not in kw:
-            raise Refused(f'calls helper {m.group(1)}()')
-    # A temporary's DECLARED TYPE is a truncation: `unsigned short v2;` means
-    # every store to v2 is masked to 16 bits. Inlining v2's expression without
-    # that mask computes at full width and is wrong -- same class of bug as
-    # deleting an explicit cast.
-    NARROW = {'char': 8, 'short': 16, 'int': 32}
-    widths = {}
-    for m in re.finditer(
-            r'\b(unsigned\s+|signed\s+)?(char|short|int|long long|long)\s+(v\d+)\s*;',
-            body):
-        sign, ty, name = m.group(1), m.group(2), m.group(3)
-        if ty in NARROW:
-            if sign is None or sign.strip() == 'signed':
-                raise Refused(f'{name} is signed {ty}: narrowing is a sign-extension')
-            widths[name] = NARROW[ty]
-
-    assigns, ret = [], None
-    for stmt in body.split(';'):
-        s = ' '.join(stmt.split())
-        if not s:
-            continue
-        m = re.match(r'^return\s+(.*)$', s)
-        if m:
-            ret = m.group(1); continue
-        m = re.match(r'^(?:[\w\s*]*?\b)?(v\d+)\s*=\s*(.*)$', s)
-        if m:
-            assigns.append((m.group(1), m.group(2)))
-    if ret is None:
-        raise Refused('no return statement')
-    for name, val in reversed(assigns):
-        if name in widths:
-            val = f'({val}) & {(1 << widths[name]) - 1}'
-        ret = re.sub(rf'\b{name}\b', f'({val})', ret)
-    if re.search(r'\bv\d+\b', ret):
-        raise Refused('unresolved temporaries')
-    if re.search(r'\b(call|__)', ret):
-        raise Refused('calls into helper functions')
-    return ret
-
-
-def to_expr(e):
-    # Casts are masks, not noise: deleting `(unsigned short)` drops an & 0xffff
-    # and yields a wrong expression that still simplifies cleanly.
-    try:
-        e = rewrite_casts(e)
-    except UnsupportedCast as ex:
-        raise Refused(str(ex))
-    e = re.sub(r'0x([0-9a-fA-F]+)', lambda m: str(int(m.group(1), 16)), e)
-    for suf in ('ULL', 'LL', 'UL', 'U'):
-        e = e.replace(suf, '')
-    return ' '.join(e.split())
-
-
-def run_tool(script, expr, timeout=180):
-    try:
-        r = subprocess.run([sys.executable, script, '-b', '64', expr],
-                           capture_output=True, text=True, timeout=timeout,
-                           cwd=os.path.dirname(os.path.dirname(script)))
-    except subprocess.TimeoutExpired:
-        return None
-    for line in r.stdout.splitlines():
-        if 'simplified to' in line:
-            return line.split('simplified to', 1)[1].strip()
-    return None
-
-
-def oracle(clean_proj, func, vals):
-    sym = clean_proj.loader.find_symbol(func)
-    st = clean_proj.factory.call_state(
-        sym.rebased_addr, *[claripy.BVV(v, 64) for v in vals])
-    smgr = clean_proj.factory.simulation_manager(st)
-    smgr.run()
-    if not smgr.deadended:
-        return None
-    s = smgr.deadended[0]
-    return s.solver.eval(s.regs.rax) & M
-
-
-def verify(expr, clean_proj, func, nargs, samples=25):
-    rng = random.Random(31)
-    for _ in range(samples):
-        vals = [rng.getrandbits(64) for _ in range(nargs)]
-        want = oracle(clean_proj, func, vals)
-        if want is None:
-            return 'error'
-        env = {f'a{i}': v for i, v in enumerate(vals)}
-        env['__builtins__'] = {}
-        try:
-            got = eval(expr, env) & M
-        except Exception:
-            return 'error'
-        if got != want:
-            return 'wrong'
-    return 'recovered'
-
-
+# KEPT as a function despite one call site: eight distinct exits, each a
+# verdict; inlined, they become flag-driven nesting that is harder to follow.
 def try_slice(obj_path, func, clean_proj, why):
     """Path-enumeration fallback. Returns (outcome, note)."""
     nargs = FUNCS[func]
@@ -204,42 +86,48 @@ def try_slice(obj_path, func, clean_proj, why):
             verified += 1          # unsatisfiable guard = dead path, fine
             continue
         for w in ws:
-          want = oracle_vals(clean_proj, func, w)
-          if want is None:
-            return 'error', 'oracle failed'
-          if val.concrete:
-            got = val.concrete_value & M
-          else:
-            try:
-                sol = claripy.Solver()
-                for g in guard:
-                    sol.add(g)
-                for i, v in enumerate(argv):
-                    sol.add(v == w[i])
-                cand = sol.eval(val, 2)
-            except Exception:
-                return 'refused', f'{why}; value not evaluable'
-            if len(cand) != 1:
-                return 'refused', f'{why}; value underdetermined'
-            got = cand[0] & M
-          if got != want:
-            return 'wrong', f'sliced {got:#x} != clean {want:#x}'
+            # what the clean binary returns on this witness
+            sym = clean_proj.loader.find_symbol(func)
+            call_args = []
+            for v in w:
+                call_args.append(claripy.BVV(v, 64))
+            st = clean_proj.factory.call_state(sym.rebased_addr, *call_args)
+            smgr = clean_proj.factory.simulation_manager(st)
+            smgr.run()
+            if not smgr.deadended:
+                want = None
+            else:
+                d = smgr.deadended[0]
+                want = d.solver.eval(d.regs.rax) & M
+            # drop the oracle's angr objects where the original helper frame
+            # ended: claripy recycles solver state, so their lifetime can change
+            # which model a later solver returns
+            st = None
+            smgr = None
+            d = None
+            if want is None:
+                return 'error', 'oracle failed'
+            if val.concrete:
+                got = val.concrete_value & M
+            else:
+                try:
+                    sol = claripy.Solver()
+                    for g in guard:
+                        sol.add(g)
+                    for i, v in enumerate(argv):
+                        sol.add(v == w[i])
+                    cand = sol.eval(val, 2)
+                except Exception:
+                    return 'refused', f'{why}; value not evaluable'
+                if len(cand) != 1:
+                    return 'refused', f'{why}; value underdetermined'
+                got = cand[0] & M
+            if got != want:
+                return 'wrong', f'sliced {got:#x} != clean {want:#x}'
         verified += 1
     if cap:
         return 'partial', f'{len(pairs)} pairs verified but {cap}'
     return 'recovered', f'sliced: {len(pairs)} paths, {verified} verified'
-
-
-def oracle_vals(clean_proj, func, vals):
-    sym = clean_proj.loader.find_symbol(func)
-    st = clean_proj.factory.call_state(
-        sym.rebased_addr, *[claripy.BVV(v, 64) for v in vals])
-    smgr = clean_proj.factory.simulation_manager(st)
-    smgr.run()
-    if not smgr.deadended:
-        return None
-    d = smgr.deadended[0]
-    return d.solver.eval(d.regs.rax) & M
 
 
 def main():
@@ -249,11 +137,22 @@ def main():
     ap.add_argument('--out', default=os.path.join(HERE, 'corpus_results.json'))
     a = ap.parse_args()
 
-    objs = sorted(f for f in os.listdir(CORPUS) if f.startswith('obf_') and f.endswith('.o'))
+    objs = []
+    for f in os.listdir(CORPUS):
+        if f.startswith('obf_') and f.endswith('.o'):
+            objs.append(f)
+    objs.sort()
     if a.recipes:
         want = set(a.recipes.split(','))
-        objs = [o for o in objs if o[4:-2] in want]
-    funcs = [f for f in FUNCS if not a.funcs or f in a.funcs.split(',')]
+        selected = []
+        for o in objs:
+            if o[4:-2] in want:
+                selected.append(o)
+        objs = selected
+    funcs = []
+    for f in FUNCS:
+        if not a.funcs or f in a.funcs.split(','):
+            funcs.append(f)
 
     clean_proj = angr.Project(os.path.join(CORPUS, 'clean.o'), auto_load_libs=False)
     results = {}
@@ -274,33 +173,169 @@ def main():
             t0 = time.time()
             note = ''
             try:
-                c = decompile(proj, cfg, fn)
-                expr = to_expr(inline(c))
+                # decompile
+                f = proj.kb.functions.function(name=fn)
+                if f is None:
+                    raise Refused('function not found (inlined or renamed by transform)')
+                d = proj.analyses.Decompiler(f, cfg=cfg.model)
+                if not d.codegen:
+                    raise Refused('decompiler produced no output')
+                c = d.codegen.text
+
+                # inline straight-line temporaries into the return expression
+                # If the function's declared return type is narrower than 64 bits, C
+                # promotion of a possibly-negative narrow intermediate into a 64-bit
+                # context is a sign-extension. We evaluate in Python's unbounded integers
+                # and do not model that, so `v2 - 24435 | (a0 >> 32) * 0x10000` silently
+                # smears ones through the high bits. Refuse rather than guess.
+                sig = c[:c.index('{')]
+                m = re.match(r'\s*(unsigned\s+|signed\s+)?(long long|char|short|int|long)\s+\w+\s*\(',
+                             sig)
+                if m and RET_WIDTH[' '.join(m.group(2).split())] < 64:
+                    raise Refused(f'return type {m.group(2)} is narrower than 64 bits; '
+                                  'C promotion not modelled')
+
+                body = c[c.index('{') + 1:c.rindex('}')]
+                body = re.sub(r'//[^\n]*', '', body)
+                if CONTROL.search(body):
+                    raise Refused('control flow')
+                # A call means the body is not self-contained -- Split in particular moves
+                # the real work into a helper and leaves `return v2;` behind, which inlines
+                # to its initializer and yields a confident wrong answer.
+                kw = {'unsigned', 'signed', 'char', 'short', 'int', 'long', 'void',
+                      'return', 'sizeof', 'struct'}
+                for m in re.finditer(r'\b([A-Za-z_]\w*)\s*\(', body):
+                    if m.group(1) not in kw:
+                        raise Refused(f'calls helper {m.group(1)}()')
+                # A temporary's DECLARED TYPE is a truncation: `unsigned short v2;` means
+                # every store to v2 is masked to 16 bits. Inlining v2's expression without
+                # that mask computes at full width and is wrong -- same class of bug as
+                # deleting an explicit cast.
+                NARROW = {'char': 8, 'short': 16, 'int': 32}
+                widths = {}
+                for m in re.finditer(
+                        r'\b(unsigned\s+|signed\s+)?(char|short|int|long long|long)\s+(v\d+)\s*;',
+                        body):
+                    sign = m.group(1)
+                    ty = m.group(2)
+                    name = m.group(3)
+                    if ty in NARROW:
+                        if sign is None or sign.strip() == 'signed':
+                            raise Refused(f'{name} is signed {ty}: narrowing is a sign-extension')
+                        widths[name] = NARROW[ty]
+
+                assigns = []
+                ret = None
+                for stmt in body.split(';'):
+                    s = ' '.join(stmt.split())
+                    if not s:
+                        continue
+                    m = re.match(r'^return\s+(.*)$', s)
+                    if m:
+                        ret = m.group(1)
+                        continue
+                    m = re.match(r'^(?:[\w\s*]*?\b)?(v\d+)\s*=\s*(.*)$', s)
+                    if m:
+                        assigns.append((m.group(1), m.group(2)))
+                if ret is None:
+                    raise Refused('no return statement')
+                for name, val in reversed(assigns):
+                    if name in widths:
+                        val = f'({val}) & {(1 << widths[name]) - 1}'
+                    ret = re.sub(rf'\b{name}\b', f'({val})', ret)
+                if re.search(r'\bv\d+\b', ret):
+                    raise Refused('unresolved temporaries')
+                if re.search(r'\b(call|__)', ret):
+                    raise Refused('calls into helper functions')
+
+                # to a GAMBA expression. Casts are masks, not noise: deleting
+                # `(unsigned short)` drops an & 0xffff and yields a wrong
+                # expression that still simplifies cleanly.
+                try:
+                    expr = rewrite_casts(ret)
+                except UnsupportedCast as ex:
+                    raise Refused(str(ex))
+                expr = re.sub(r'0x([0-9a-fA-F]+)', lambda hm: str(int(hm.group(1), 16)), expr)
+                for suf in ('ULL', 'LL', 'UL', 'U'):
+                    expr = expr.replace(suf, '')
+                expr = ' '.join(expr.split())
                 # Abstract operators GAMBA's grammar lacks (>>) into fresh
                 # variables, simplify the surrounding MBA, then substitute back.
                 absexpr, amap = abstract_atoms(expr)
-                out = run_tool(GAMBA, absexpr)
+                out = None
+                try:
+                    r = subprocess.run([sys.executable, GAMBA, '-b', '64', absexpr],
+                                       capture_output=True, text=True, timeout=180,
+                                       cwd=os.path.dirname(os.path.dirname(GAMBA)))
+                    for line in r.stdout.splitlines():
+                        if 'simplified to' in line:
+                            out = line.split('simplified to', 1)[1].strip()
+                            break
+                except subprocess.TimeoutExpired:
+                    out = None
                 if out is None:
-                    outcome, note = 'refused', 'GAMBA could not parse'
+                    outcome = 'refused'
+                    note = 'GAMBA could not parse'
                 else:
                     out = concretize_atoms(out, amap)
-                    outcome = verify(out, clean_proj, fn, FUNCS[fn])
-                    note = (f'{len(expr)}->{len(out)} ch'
-                            + (f', {len(amap)} atom(s)' if amap else ''))
+                    # verify against the clean build on 25 seeded random inputs
+                    rng = random.Random(31)
+                    outcome = 'recovered'
+                    for _ in range(25):
+                        vals = []
+                        for _ in range(FUNCS[fn]):
+                            vals.append(rng.getrandbits(64))
+                        sym = clean_proj.loader.find_symbol(fn)
+                        call_args = []
+                        for v in vals:
+                            call_args.append(claripy.BVV(v, 64))
+                        st = clean_proj.factory.call_state(sym.rebased_addr, *call_args)
+                        smgr = clean_proj.factory.simulation_manager(st)
+                        smgr.run()
+                        if not smgr.deadended:
+                            outcome = 'error'
+                            break
+                        end_state = smgr.deadended[0]
+                        want = end_state.solver.eval(end_state.regs.rax) & M
+                        # drop angr objects where the original helper frame ended
+                        st = None
+                        smgr = None
+                        end_state = None
+                        env = {}
+                        for i, v in enumerate(vals):
+                            env[f'a{i}'] = v
+                        env['__builtins__'] = {}
+                        try:
+                            got = eval(out, env) & M
+                        except Exception:
+                            outcome = 'error'
+                            break
+                        if got != want:
+                            outcome = 'wrong'
+                            break
+                    note = f'{len(expr)}->{len(out)} ch'
+                    if amap:
+                        note += f', {len(amap)} atom(s)'
             except Refused as e:
                 # Route 3: the straight-line bridge cannot express a branching
                 # body, but individual paths are branch-free by construction.
                 outcome, note = try_slice(path, fn, clean_proj, str(e))
             except Exception as e:
-                outcome, note = 'error', f'{type(e).__name__}: {e}'[:44]
+                outcome = 'error'
+                note = f'{type(e).__name__}: {e}'[:44]
             results[f'{recipe}/{fn}'] = (outcome, note)
             print(f'{recipe:16s} {fn:10s} {outcome:10s} {note[:40]} ({time.time()-t0:.0f}s)',
                   flush=True)
 
-    json.dump({k: list(v) for k, v in results.items()}, open(a.out, 'w'), indent=1)
+    as_lists = {}
+    for k, v in results.items():
+        as_lists[k] = list(v)
+    json.dump(as_lists, open(a.out, 'w'), indent=1)
     print('\n=== rates ===')
     from collections import Counter
-    tot = Counter(v[0] for v in results.values())
+    tot = Counter()
+    for v in results.values():
+        tot[v[0]] += 1
     n = sum(tot.values())
     for k in ('recovered', 'partial', 'wrong', 'refused', 'error'):
         print(f'  {k:10s} {tot[k]:3d}/{n}  {100*tot[k]/n:5.1f}%')

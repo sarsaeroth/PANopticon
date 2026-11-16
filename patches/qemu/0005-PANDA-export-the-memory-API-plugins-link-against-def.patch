@@ -1,0 +1,94 @@
+From 9a463f362b871a04afcc32bc3913b7810f9c1887 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Sat, 22 Aug 2026 17:04:54 -0600
+Subject: [PATCH 5/7] PANDA: export the memory API plugins link against, define
+ enter_priv/exit_priv
+
+Platform half of fork commit 8e79a68 (the vgkwatch plugin itself moved to the
+vanguard layer). Original message:
+
+vgkwatch: read the status vgk's DriverEntry decides on
+
+docs/vgk-entry-path.md establishes that vgk's entry stub is unobfuscated and
+that the `ret` after its `test eax, eax` leaves EAX untouched, so that value
+becomes DriverEntry's NTSTATUS. This plugin reads it.
+
+It finds the stub by its 11-byte signature rather than by address, which
+sidesteps KASLR entirely -- vgk's load base is never needed and nothing has to
+be known before the driver is mapped. EAX cannot be read inside the stub's own
+block, since callbacks fire at block entry and the stub runs to its first
+conditional jump as one block, so the read happens at +0x44: the terminal
+`pop rbx ; ret` reached only on the two paths that return directly, which is
+exactly the failing case.
+
+Three things had to be fixed to load it, all in the scaffolding rather than the
+plugin:
+
+enter_priv/exit_priv were declared in panda/common.h and never defined here.
+Upstream implements them only for ARM and MIPS; every other target, x86
+included, gets the no-op pair at the bottom of panda/src/common.c, so they are
+reproduced faithfully rather than stubbed.
+
+The memory helpers common.h compiles into each plugin resolve against the
+emulator at load time, so address_space_memory and its neighbours had to be
+exported. Rather than chase them one failed load at a time, the remaining set
+was derived by diffing the plugin's undefined symbols against the binary's
+symtab and dynsym.
+
+And a comment placed INSIDE the braces of panda.symbols silently dropped every
+symbol after it -- GNU ld's dynamic-list grammar takes one before the brace but
+not within. The symbols were in symtab and absent from dynsym with no error
+anywhere, which is a quiet way to lose an afternoon.
+---
+ panda/panda.symbols   | 14 ++++++++++++++
+ panda/src/callbacks.c | 15 +++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/panda/panda.symbols b/panda/panda.symbols
+index 075463f..6b3e570 100644
+--- a/panda/panda.symbols
++++ b/panda/panda.symbols
+@@ -32,6 +32,20 @@
+     panda_enable_tb_chaining;
+     panda_disable_tb_chaining;
+     panda_target_name;
++    enter_priv;
++    exit_priv;
++    address_space_memory;
++    address_space_rw;
++    address_space_read_full;
++    address_space_write;
++    cpu_get_phys_page_attrs_debug;
++    cpu_get_phys_page_debug;
++    current_machine;
++    qemu_map_ram_ptr;
++    flatview_translate;
++    address_space_to_flatview;
++    memory_region_supports_direct_access;
++    memory_region_is_ram_device;
+     panda_enable_llvm;
+     panda_enable_llvm_no_exec;
+     panda_disable_llvm;
+diff --git a/panda/src/callbacks.c b/panda/src/callbacks.c
+index fd6bcd2..1af4345 100644
+--- a/panda/src/callbacks.c
++++ b/panda/src/callbacks.c
+@@ -484,3 +484,18 @@ const char *panda_target_name(void)
+ {
+     return TARGET_NAME;
+ }
++
++/*
++ * panda/common.h's memory helpers call these around accesses that may need
++ * kernel privilege. Upstream implements them only for ARM and MIPS; every
++ * other target, x86 included, gets the no-op pair at the bottom of
++ * panda/src/common.c. Reproduced faithfully rather than stubbed.
++ */
++bool enter_priv(CPUState *cpu)
++{
++    return false;
++}
++
++void exit_priv(CPUState *cpu)
++{
++}

@@ -133,17 +133,29 @@ def at_dispatch(cpu, tb, h):
             va = rsp + off
             pa = panda.virt_to_phys(cpu, va)
             if pa:
-                hit = any(panda.taint_check_ram(pa + i) for i in range(4))
+                hit = False
+                for i in range(4):
+                    if panda.taint_check_ram(pa + i):
+                        hit = True
+                        break
                 raw = panda.physical_memory_read(pa, 4)
                 enc = int.from_bytes(raw, "little")
                 dec = (enc ^ 0x5bf03a91) - 0x1234 & 0xffffffff
+                if hit:
+                    hit_word = "YES"
+                else:
+                    hit_word = "no"
                 slot = (f"  |  slot[{off:#x}]={enc:#010x} decodes->{dec:#x} "
-                        f"tainted={'YES' if hit else 'no'}")
+                        f"tainted={hit_word}")
         except Exception as e:
             slot = f"  |  slot read failed: {e}"
 
+    if tainted:
+        tainted_text = ", ".join(tainted)
+    else:
+        tainted_text = "(none)"
     state["log"].append(f"dispatch #{state['dispatches']:2d} tainted: "
-                        + (", ".join(tainted) if tainted else "(none)") + slot)
+                        + tainted_text + slot)
 
     # Stop as soon as we have enough. Waiting for the process to exit means
     # waiting for static glibc's printf and exit paths to run under taint, which
@@ -169,7 +181,11 @@ if BW:
             try:
                 t = panda.taint_check_reg(panda.arch.registers[name])
                 v = panda.arch.get_reg(cpu, name)
-                marks.append(f"{name}={v:#x} tainted={'YES' if t else 'no'}")
+                if t:
+                    t_word = "YES"
+                else:
+                    t_word = "no"
+                marks.append(f"{name}={v:#x} tainted={t_word}")
             except Exception as e:
                 marks.append(f"{name}: {e}")
         state["log"].append(f"branch-watch @{BW['addr']:#x} hit "

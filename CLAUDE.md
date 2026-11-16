@@ -60,18 +60,40 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 
 ## Build & Test
 
-_Add your build and test commands here_
-
 ```bash
-# Example:
-# npm install
-# npm test
+# QEMU: upstream submodule pinned at v10.2.0, platform series applied downstream
+scripts/apply-qemu-patches.sh              # platform only
+scripts/apply-qemu-patches.sh vanguard     # platform + targets/vanguard/patches/qemu
 ```
+
+Moving the submodule pin means re-factoring `patches/qemu` against the new base.
 
 ## Architecture Overview
 
-_Add a brief overview of your project architecture_
+This repository is the **generic PANopticon platform**: a kernel-aware,
+deterministically replayable whole-system emulation substrate (QEMU/TCG + PANDA
+plugin layer, TCG->LLVM lifter, taint, TPM record/replay, SVM/CPU fidelity,
+fail-closed lab network, decomp/deobfuscation pipeline).
+
+- `vendor/qemu` -- submodule, upstream QEMU at the pinned hash
+- `patches/qemu` -- the platform's QEMU series (applied by `scripts/apply-qemu-patches.sh`)
+- `harness/`, `tools/` -- platform harness and analysis tools
+- `targets/<name>` -- **not part of this repository.** Each target (vanguard now,
+  falcon later) is its own git repo holding its scripts, QEMU patch series
+  (`targets/<name>/patches/qemu`), data and findings.
+
+**Boundary rule:** platform code never imports or calls anything under `targets/`.
+A target drives the platform; the platform is parameterized (module name, RVA
+window, paths) rather than hardcoded to a target. Docs may cite target findings
+as motivating examples.
 
 ## Conventions & Patterns
 
-_Add your project-specific conventions here_
+- **Flat, explicit code.** All hand-written code (platform and targets) follows
+  the `flatten-code-*` skills for its language (python, bash, c, cpp): large
+  basic blocks, helpers only when called from 2+ places or genuinely large, no
+  dense idioms (comprehensions, ternary chains, walrus, opaque pipelines), sparse
+  phase comments. Rewrites must preserve interfaces and observable behavior.
+- **Not flattened:** generated code (`tools/decomp/eval/corpus/obf_*.c`, `x*.c`,
+  `tools/decomp/eval/scale/*`), upstream-QEMU code inside the patch series (it
+  follows QEMU style), and vendored trees.

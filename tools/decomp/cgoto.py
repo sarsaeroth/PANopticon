@@ -29,7 +29,10 @@ runtime values; what the rewrite buys is that the rest of the function becomes
 checkable. Where the expression folds to something meaningful it is worth
 reading: at 0x143551b48 the same shape reduced to `v8 + 0x14021eb48`.
 """
-import argparse, os, re, sys
+import argparse
+import os
+import re
+import sys
 
 GOTO = re.compile(r'\bgoto\s+([^;]+);')
 LABEL_DEF = re.compile(r'^\s*([A-Za-z_]\w*)\s*:(?!:)', re.M)
@@ -76,7 +79,8 @@ def main():
             continue
         t, k = apply(txt)
         open(os.path.join(a.out, os.path.basename(p)), 'w').write(t)
-        f += 1; n += k
+        f += 1
+        n += k
     print(f'{f} files: {n:,} computed gotos rewritten')
     return 0
 

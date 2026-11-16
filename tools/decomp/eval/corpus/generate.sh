@@ -6,7 +6,8 @@
 # Init* companion carry it here rather than failing mysteriously.
 set -u
 cd "$(dirname "$0")"
-export TIGRESS_HOME=/home/pgclark/PANopticon/tools/tigress/tigress/3.3.3
+# Tigress lives under tools/tigress, three levels above this script
+export TIGRESS_HOME="$(cd "$(dirname "$0")/../../../tigress/tigress/3.3.3" && pwd)"
 export PATH="$TIGRESS_HOME:$PATH"
 ENV=x86_64:Linux:Gcc:4.6
 FUNCS=t_arith,t_mul,t_shift,t_pred,t_nested,t_loop,t_bitops,t_width,t_const

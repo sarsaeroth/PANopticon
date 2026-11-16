@@ -26,31 +26,19 @@ import angr
 import claripy
 
 
-def ret_expr(path, func, args):
-    """Symbolically execute `func` in `path` over `args`; return its rax."""
-    proj = angr.Project(path, auto_load_libs=False)
-    sym = proj.loader.find_symbol(func)
-    if sym is None:
-        raise SystemExit(f"{path}: no symbol {func!r}")
-    state = proj.factory.call_state(sym.rebased_addr, *args)
-    simgr = proj.factory.simulation_manager(state)
-    simgr.run()
-    if not simgr.deadended:
-        raise SystemExit(f"{path}:{func}: no state returned "
-                         f"(active={len(simgr.active)} errored={len(simgr.errored)})")
-    return proj, [st.regs.rax for st in simgr.deadended]
-
-
 def size(ast):
     """Crude AST node count -- a proxy for how much obfuscation survives."""
-    seen, stack, n = set(), [ast], 0
+    seen = set()
+    stack = [ast]
+    n = 0
     while stack:
         a = stack.pop()
         if id(a) in seen:
             continue
         seen.add(id(a))
         n += 1
-        stack.extend(getattr(a, 'args', []) or [])
+        if hasattr(a, 'args') and a.args:
+            stack.extend(a.args)
     return n
 
 
@@ -67,12 +55,27 @@ def main():
     a = ap.parse_args()
 
     # Same symbols on both sides, or the comparison is meaningless.
-    argv = [claripy.BVS(f'a{i}', 64, explicit_name=True) for i in range(a.args)]
+    argv = []
+    for i in range(a.args):
+        argv.append(claripy.BVS(f'a{i}', 64, explicit_name=True))
 
     results = {}
     for label, path in (('clean', a.clean), ('obf', a.obf)):
+        # symbolically execute func over argv; its return values are rax
         t0 = time.time()
-        _, rets = ret_expr(path, a.func, argv)
+        proj = angr.Project(path, auto_load_libs=False)
+        sym = proj.loader.find_symbol(a.func)
+        if sym is None:
+            raise SystemExit(f"{path}: no symbol {a.func!r}")
+        state = proj.factory.call_state(sym.rebased_addr, *argv)
+        simgr = proj.factory.simulation_manager(state)
+        simgr.run()
+        if not simgr.deadended:
+            raise SystemExit(f"{path}:{a.func}: no state returned "
+                             f"(active={len(simgr.active)} errored={len(simgr.errored)})")
+        rets = []
+        for st in simgr.deadended:
+            rets.append(st.regs.rax)
         dt = time.time() - t0
         if len(rets) != 1:
             print(f"{label}: {len(rets)} return states -- comparing state 0 only")
@@ -91,14 +94,19 @@ def main():
     print(f"\nconcrete differential, {a.samples} random inputs ...", flush=True)
     bad = None
     for _ in range(a.samples):
-        vals = {v: rng.getrandbits(64) for v in argv}
-        rc = claripy.Solver(); ro = claripy.Solver()
+        vals = {}
+        for v in argv:
+            vals[v] = rng.getrandbits(64)
+        rc = claripy.Solver()
+        ro = claripy.Solver()
         for v, k in vals.items():
-            rc.add(v == k); ro.add(v == k)
+            rc.add(v == k)
+            ro.add(v == k)
         cv = rc.eval(results['clean'], 1)[0]
         ov = ro.eval(results['obf'], 1)[0]
         if cv != ov:
-            bad = (vals, cv, ov); break
+            bad = (vals, cv, ov)
+            break
     if bad:
         vals, cv, ov = bad
         print("  MISMATCH -- the obfuscated build is not the same function:")

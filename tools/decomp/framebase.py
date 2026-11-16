@@ -27,21 +27,27 @@ This is a retype, not a rewrite of semantics -- the same argument that licensed
 ccprep.retype() on 08-30. It asserts the frame base is an integer address, which
 is what the hardware says it is.
 """
-import argparse, os, re, sys
+import argparse
+import os
+import re
+import sys
 
 FRAME_IDX = re.compile(r'&\(&(\w+)\)\[')
 
 
 def rewrite(txt):
     """`&(&vX)[E]` -> `(__fp + (E))`, matching brackets by scanning."""
-    out, i, n = [], 0, 0
+    out = []
+    i = 0
+    n = 0
     while True:
         m = FRAME_IDX.search(txt, i)
         if not m:
             out.append(txt[i:])
             break
         out.append(txt[i:m.start()])
-        j, depth = m.end(), 1
+        j = m.end()
+        depth = 1
         while j < len(txt) and depth:
             if txt[j] == '[':
                 depth += 1
@@ -56,34 +62,6 @@ def rewrite(txt):
     return s
 
 
-def apply(txt):
-    body, k = rewrite(txt), 0
-    # bare &vX that named the frame base
-    bases = set(FRAME_IDX.findall(txt))
-    for b in bases:
-        body, c = re.subn(r'&' + re.escape(b) + r'\b', '__fp', body)
-        k += c
-    if not bases:
-        return None
-    # drop the declarations of the variables that were only ever a frame base,
-    # and introduce __fp in their place
-    for b in bases:
-        body = re.sub(r'^\s*[\w ]+\**\s*' + re.escape(b) + r'\s*;.*$', '', body,
-                      flags=re.M)
-    # Insert into the FUNCTION body, not the first brace in the file. angr emits
-    # `typedef struct struct_0 { ... };` ahead of the function, so matching the
-    # first `{` declared __fp as a struct field and left 24 `'__fp' undeclared`
-    # errors -- in files where the rewrite had otherwise worked.
-    decl = '    unsigned long long __fp;\n'
-    m = re.search(r'^\w[^;{}]*\bsub_[0-9a-fA-F]+\s*\([^;{}]*\)\s*\n?\{\n',
-                  body, re.M)
-    if m:
-        body = body[:m.end()] + decl + body[m.end():]
-    else:
-        return None
-    return body
-
-
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('src', nargs='+')
@@ -96,10 +74,30 @@ def main():
             txt = open(p).read()
         except OSError:
             continue
-        r = apply(txt)
-        if r is None:
+        body = rewrite(txt)
+        # bare &vX that named the frame base
+        bases = set(FRAME_IDX.findall(txt))
+        for b in bases:
+            body, c = re.subn(r'&' + re.escape(b) + r'\b', '__fp', body)
+        if not bases:
             continue
-        open(os.path.join(a.out, os.path.basename(p)), 'w').write(r)
+        # drop the declarations of the variables that were only ever a frame
+        # base, and introduce __fp in their place
+        for b in bases:
+            body = re.sub(r'^\s*[\w ]+\**\s*' + re.escape(b) + r'\s*;.*$', '', body,
+                          flags=re.M)
+        # Insert into the FUNCTION body, not the first brace in the file. angr
+        # emits `typedef struct struct_0 { ... };` ahead of the function, so
+        # matching the first `{` declared __fp as a struct field and left 24
+        # `'__fp' undeclared` errors -- in files where the rewrite had otherwise
+        # worked.
+        decl = '    unsigned long long __fp;\n'
+        fm = re.search(r'^\w[^;{}]*\bsub_[0-9a-fA-F]+\s*\([^;{}]*\)\s*\n?\{\n',
+                       body, re.M)
+        if not fm:
+            continue
+        body = body[:fm.end()] + decl + body[fm.end():]
+        open(os.path.join(a.out, os.path.basename(p)), 'w').write(body)
         n += 1
     print(f'rewrote {n} files -> {a.out}')
     return 0

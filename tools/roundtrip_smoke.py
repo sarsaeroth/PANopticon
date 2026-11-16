@@ -4,7 +4,7 @@ command. Replay runs in a separate process — pypanda cannot reinitialise
 Panda() twice in one process (QEMU exec_dir global).
 
 Run inside the pandawan:latest container:
-    docker run --rm -v /home/pgclark/PANopticon:/work --entrypoint bash \\
+    docker run --rm -v "$PWD":/work --entrypoint bash \\
         pandawan:latest -c "cd /work && python3 tools/roundtrip_smoke.py"
 """
 from pandare import Panda

@@ -23,7 +23,12 @@ SKIPPED, not silently treated as non-opaque -- otherwise the denominator lies.
 
     foldconst.py <corpus-dir> [--limit N] [--trials N]
 """
-import argparse, ast, os, random, re, sys
+import argparse
+import ast
+import os
+import random
+import re
+import sys
 
 M = (1 << 64) - 1
 TWO64 = 1 << 64
@@ -111,7 +116,8 @@ class Eval(ast.NodeVisitor):
     """
     def __init__(self, env): self.env = env
     def visit_BinOp(self, n):
-        a, b = self.visit(n.left), self.visit(n.right)
+        a = self.visit(n.left)
+        b = self.visit(n.right)
         o = n.op
         if isinstance(o, ast.Add):     return (a + b) & M
         if isinstance(o, ast.Sub):     return (a - b) & M
@@ -141,7 +147,8 @@ class Eval(ast.NodeVisitor):
         nm = n.func.id
         if len(nm) < 4 or not nm.startswith('_c'):
             raise ValueError('call')
-        bits, sign = int(nm[2:-1]), nm[-1] == 's'
+        bits = int(nm[2:-1])
+        sign = nm[-1] == 's'
         v = self.visit(n.args[0]) & ((1 << bits) - 1)
         if sign and v >> (bits - 1):
             v -= 1 << bits
@@ -176,8 +183,9 @@ def is_opaque(expr, trials, rnd):
 
 
 def has_pair(expr):
-    cs = {int(m.group(1) or 0) or int(m.group(2), 16)
-          for m in re.finditer(r'\b(\d{6,20})\b|\b0x([0-9a-fA-F]{8,16})\b', expr)}
+    cs = set()
+    for m in re.finditer(r'\b(\d{6,20})\b|\b0x([0-9a-fA-F]{8,16})\b', expr):
+        cs.add(int(m.group(1) or 0) or int(m.group(2), 16))
     return any(TWO64 - k in cs for k in cs if k < TWO64 - k)
 
 
@@ -197,7 +205,8 @@ def main():
 
     stats = dict(stmts=0, evaluable=0, opaque=0, varies=0, skipped=0,
                  pair_and_opaque=0, pair_not_opaque=0, opaque_no_pair=0)
-    files_with_opaque, out = set(), []
+    files_with_opaque = set()
+    out = []
     for p in files:
         try:
             txt = open(p).read()

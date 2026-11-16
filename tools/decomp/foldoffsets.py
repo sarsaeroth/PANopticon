@@ -18,14 +18,19 @@ result. Both pick their best S from the same set.
 
     foldoffsets.py <opaque-report.tsv> [--ctrl N]
 """
-import argparse, collections, random, re
+import argparse
+import collections
+import random
+import re
 
 M32 = 0xffffffff
 SIZES = (1, 2, 4, 8)
 
 
 def s32(x):
-    return x - (1 << 32) if x >= (1 << 31) else x
+    if x >= (1 << 31):
+        return x - (1 << 32)
+    return x
 
 
 def sane(p):
@@ -34,11 +39,13 @@ def sane(p):
 
 def best(mult, K):
     """Best element size for this constant, and how many multipliers resolve."""
-    bs, bn = 1, -1
+    bs = 1
+    bn = -1
     for S in SIZES:
         n = sum(1 for m in mult if sane((m * K * S) & M32))
         if n > bn:
-            bs, bn = S, n
+            bs = S
+            bn = n
     return bs, bn
 
 
@@ -59,12 +66,15 @@ def main():
     rnd = random.Random(11)
     real_ok = real_n = ctrl_ok = ctrl_n = 0
     sizes = collections.Counter()
-    per, full = [], 0
+    per = []
+    full = 0
     for line in open(a.report):
         p = line.rstrip('\n').split('\t')
         if len(p) < 3:
             continue
-        path, var, K = p[0], p[1], int(p[2], 16) & M32
+        path = p[0]
+        var = p[1]
+        K = int(p[2], 16) & M32
         try:
             txt = open(path).read()
         except OSError:
@@ -94,7 +104,10 @@ def main():
     print(f'  functions resolving 100% (n>=4) : {full}')
     print(f'  element size chosen             : '
           + ', '.join(f'S={k}: {v}' for k, v in sorted(sizes.items())))
-    part = [r for r in per if r[2] < r[1]]
+    part = []
+    for r in per:
+        if r[2] < r[1]:
+            part.append(r)
     if part:
         print(f'\n  {len(part)} function(s) not fully resolved:')
         for nm, n, g, S in sorted(part, key=lambda r: r[2] - r[1])[:8]:

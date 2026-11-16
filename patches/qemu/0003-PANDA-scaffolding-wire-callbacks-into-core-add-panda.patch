@@ -1,0 +1,745 @@
+From b8f6039c0db7b282717031e62a4e0249acf2742b Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Fri, 21 Aug 2026 17:02:55 -0600
+Subject: [PATCH 3/7] PANDA scaffolding: wire callbacks into core, add -panda,
+ prove it end to end
+
+Core hooks in accel/tcg/cpu-exec.c: before/after_block_exec around
+tcg_qemu_tb_exec, invalidate_opt in cpu_loop_exec_tb (before the block is run,
+since acting on its verdict means not running it), and cpu_exec enter/exit.
+
+-panda loads analysis plugins. Requests are queued at parse time and serviced
+after machine init, because init_plugin routines expect live CPUs and a
+populated memory map. Unload runs from qemu_cleanup before teardown so
+uninit_plugin still sees valid guest state.
+
+Three things this port had to solve that upstream solves differently:
+
+Callback arity. Upstream routes context-free callbacks through generated
+trampolines that discard the leading context argument. Calling a two-argument
+function through a three-argument pointer is undefined behaviour, so the
+forward-port stores the unwrapped pointer plus a has_context flag and dispatches
+the matching arity. Same effect, no generated code.
+
+Target-independence. accel/tcg/cpu-exec.c builds once into libsystem, so it
+cannot include panda/types.h, which reaches cpu.h for target_ptr_t. The
+callbacks dispatched from common code all take target-independent types, so
+they are declared in a separate cb-support-common.h; the ones involving
+target_ptr_t stay in cb-support.h and dispatch from target code. TARGET_NAME is
+published by panda_target_name() for the same reason.
+
+Symbol export. QEMU links emulators with --dynamic-list for its own plugin API,
+which hides everything else, so plugins could not resolve panda_register_callback.
+panda/panda.symbols is unioned with it by ld.
+
+Plugins are built per-target with COMPILING_PER_TARGET and that target's
+config-target.h, matching how upstream builds them and why: plugin.h reaches
+cpu.h.
+
+Verified with panda/plugins/blockcount over a SeaBIOS boot under TCG:
+
+  blocks=23942384 ctx_blocks=23942384 cpu_exec_enters=6886 context_ok=yes
+
+Both dispatch arities fire, counts agree exactly, and the registered context
+pointer round-trips.
+---
+ accel/tcg/cpu-exec.c                          | 27 ++++++
+ .../panda/callbacks/cb-support-common.h       | 44 ++++++++++
+ panda/include/panda/panda-load.h              | 33 ++++++++
+ panda/include/panda/plugin.h                  | 11 +++
+ panda/meson.build                             | 48 ++++++++++-
+ panda/panda.symbols                           | 41 +++++++++
+ panda/plugins/blockcount/blockcount.c         | 69 +++++++++++++++
+ panda/src/callbacks.c                         | 77 ++++++++++-------
+ panda/src/panda-load.c                        | 83 +++++++++++++++++++
+ qemu-options.hx                               | 11 +++
+ system/runstate.c                             |  8 ++
+ system/vl.c                                   | 16 ++++
+ 12 files changed, 434 insertions(+), 34 deletions(-)
+ create mode 100644 panda/include/panda/callbacks/cb-support-common.h
+ create mode 100644 panda/include/panda/panda-load.h
+ create mode 100644 panda/panda.symbols
+ create mode 100644 panda/plugins/blockcount/blockcount.c
+ create mode 100644 panda/src/panda-load.c
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 7c20d9d..046118f 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -44,6 +44,7 @@
+ #include "tb-jmp-cache.h"
+ #include "tb-hash.h"
+ #include "tb-context.h"
++#include "panda/callbacks/cb-support-common.h"
+ #include "tb-internal.h"
+ #include "internal-common.h"
+ 
+@@ -436,9 +437,20 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
+     }
+ 
+     qemu_thread_jit_execute();
++
++    /*
++     * PANDA: before_block_exec fires immediately before the block runs, and
++     * after_block_exec once it has. invalidate_opt is dispatched earlier, in
++     * cpu_loop_exec_tb, because acting on its verdict means not running this
++     * block at all.
++     */
++    panda_callbacks_before_block_exec(cpu, itb);
++
+     ret = tcg_qemu_tb_exec(cpu_env(cpu), tb_ptr);
+     cpu->neg.can_do_io = true;
+     qemu_plugin_disable_mem_helpers(cpu);
++
++    panda_callbacks_after_block_exec(cpu, itb, (uint8_t)(ret & TB_EXIT_MASK));
+     /*
+      * TODO: Delay swapping back to the read-write region of the TB
+      * until we actually need to modify the TB.  The read-only copy,
+@@ -498,12 +510,14 @@ static void cpu_exec_enter(CPUState *cpu)
+     if (tcg_ops->cpu_exec_enter) {
+         tcg_ops->cpu_exec_enter(cpu);
+     }
++    panda_callbacks_after_cpu_exec_enter(cpu);
+ }
+ 
+ static void cpu_exec_exit(CPUState *cpu)
+ {
+     const TCGCPUOps *tcg_ops = cpu->cc->tcg_ops;
+ 
++    panda_callbacks_before_cpu_exec_exit(cpu, true);
+     if (tcg_ops->cpu_exec_exit) {
+         tcg_ops->cpu_exec_exit(cpu);
+     }
+@@ -888,6 +902,19 @@ static inline void cpu_loop_exec_tb(CPUState *cpu, TranslationBlock *tb,
+                                     int *tb_exit)
+ {
+     trace_exec_tb(tb, pc);
++
++    /*
++     * PANDA: invalidate_opt runs before the block does and may ask for the TB
++     * to be thrown away and retranslated -- typically because a plugin has
++     * just enabled instrumentation that must be baked in at translate time.
++     * Upstream invalidates and returns without executing; do the same.
++     */
++    if (panda_callbacks_before_block_exec_invalidate_opt(cpu, tb)) {
++        tb_phys_invalidate(tb, -1);
++        *last_tb = NULL;
++        return;
++    }
++
+     tb = cpu_tb_exec(cpu, tb, tb_exit);
+     if (*tb_exit != TB_EXIT_REQUESTED) {
+         *last_tb = tb;
+diff --git a/panda/include/panda/callbacks/cb-support-common.h b/panda/include/panda/callbacks/cb-support-common.h
+new file mode 100644
+index 0000000..41a0587
+--- /dev/null
++++ b/panda/include/panda/callbacks/cb-support-common.h
+@@ -0,0 +1,44 @@
++/*
++ * Dispatch declarations usable from QEMU's target-independent code.
++ *
++ * panda/types.h pulls in cpu.h for target_ptr_t, which is only available in
++ * target-specific compilation units. accel/tcg/cpu-exec.c is built once into
++ * libsystem, so it cannot include the full cb-support.h. Every callback
++ * declared here takes only target-independent types, which is why these
++ * particular ones can be dispatched from common code at all.
++ *
++ * Callbacks whose signatures involve target_ptr_t (block translate, asid
++ * changed, the phys_mem family) are declared in cb-support.h and dispatched
++ * from target-specific code.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++typedef struct CPUState CPUState;
++typedef struct TranslationBlock TranslationBlock;
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++bool panda_callbacks_before_block_exec_invalidate_opt(CPUState *cpu,
++                                                      TranslationBlock *tb);
++void panda_callbacks_before_block_exec(CPUState *cpu, TranslationBlock *tb);
++void panda_callbacks_after_block_exec(CPUState *cpu, TranslationBlock *tb,
++                                      uint8_t exit_request);
++void panda_callbacks_after_block_translate(CPUState *cpu, TranslationBlock *tb);
++void panda_callbacks_after_cpu_exec_enter(CPUState *cpu);
++void panda_callbacks_before_cpu_exec_exit(CPUState *cpu, bool ranBlock);
++bool panda_callbacks_guest_hypercall(CPUState *cpu);
++
++extern bool panda_update_pc;
++extern bool panda_use_memcb;
++extern bool panda_tb_chaining;
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/panda/include/panda/panda-load.h b/panda/include/panda/panda-load.h
+new file mode 100644
+index 0000000..be7f210
+--- /dev/null
++++ b/panda/include/panda/panda-load.h
+@@ -0,0 +1,33 @@
++/*
++ * Deferred plugin loading.
++ *
++ * -panda is parsed early, but a plugin's init_plugin expects a live CPU and a
++ * populated memory map, so requests are queued at parse time and serviced once
++ * the machine is up. Target-independent by design: system/vl.c cannot see
++ * target types.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++#pragma once
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The target this binary emulates ("x86_64"), published from target-specific
++ * code so common code can find the matching plugin build. */
++const char *panda_target_name(void);
++
++/* Queue a -panda argument: "<plugin>[:arg=val,...]". */
++void panda_add_load_request(const char *arg);
++
++/* Load everything queued. Called after machine init. */
++void panda_load_requested_plugins(void);
++
++/* Unload all plugins, running their uninit_plugin. Called from qemu_cleanup
++ * before teardown, while guest state is still valid. */
++void panda_unload_plugins(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/panda/include/panda/plugin.h b/panda/include/panda/plugin.h
+index 50eebb9..845b002 100644
+--- a/panda/include/panda/plugin.h
++++ b/panda/include/panda/plugin.h
+@@ -39,6 +39,17 @@ extern "C" {
+ typedef struct _panda_cb_list panda_cb_list;
+ struct _panda_cb_list {
+     panda_cb_with_context entry;
++    /*
++     * PORT-NOTE: upstream stores only `entry` and routes context-free
++     * callbacks through generated trampolines (cb-trampolines.h) that discard
++     * the leading context argument. The forward-port keeps the unwrapped
++     * pointer and a flag instead: same effect, no generated code, and calling
++     * a two-argument callback through a three-argument pointer -- which is
++     * what dropping the trampolines would do -- is undefined behaviour, not
++     * merely untidy.
++     */
++    panda_cb entry_no_context;
++    bool has_context;
+     void *owner;
+     panda_cb_list *next;
+     panda_cb_list *prev;
+diff --git a/panda/meson.build b/panda/meson.build
+index 4d5604f..9398e1c 100644
+--- a/panda/meson.build
++++ b/panda/meson.build
+@@ -4,7 +4,49 @@
+ # use target_ptr_t, which is target_ulong and therefore target-width dependent.
+ # Upstream PANDA has the same constraint and solves it the same way.
+ 
+-panda_ss = ss.source_set()
+-panda_ss.add(files('src/callbacks.c'))
++# Export the PANDA API from the emulator binary. QEMU links with
++# --dynamic-list for its own plugin API, which hides every other symbol; ld
++# unions multiple --dynamic-list options, so adding ours alongside is enough.
++emulator_link_args += ['-Xlinker',
++                       '--dynamic-list=' + meson.current_source_dir() / 'panda.symbols']
+ 
+-specific_ss.add_all(when: 'CONFIG_SYSTEM_ONLY', if_true: panda_ss)
++# callbacks.c is target-specific: the callback signatures use target_ptr_t.
++panda_specific_ss = ss.source_set()
++panda_specific_ss.add(files('src/callbacks.c'))
++specific_ss.add_all(when: 'CONFIG_SYSTEM_ONLY', if_true: panda_specific_ss)
++
++# panda-load.c is target-independent so system/vl.c can call it.
++system_ss.add(files('src/panda-load.c'))
++
++# Analysis plugins, built as shared modules and dlopened by -panda. Each links
++# against nothing: every symbol it needs is exported by the QEMU binary itself,
++# which is why plugins are loaded RTLD_GLOBAL.
++# Plugins are TARGET-SPECIFIC: panda/plugin.h reaches cpu.h for target_ptr_t,
++# so a plugin is compiled once per target with that target's headers and
++# COMPILING_PER_TARGET, exactly as QEMU builds target code. Upstream PANDA
++# builds its plugins per-target for the same reason.
++panda_plugin_names = ['blockcount']
++
++foreach target : target_dirs
++  if not target.endswith('-softmmu')
++    continue
++  endif
++  target_base = config_target_mak[target]['TARGET_BASE_ARCH']
++  foreach pname : panda_plugin_names
++    shared_module('panda_' + pname + '-' + target.split('-')[0],
++                  files('plugins' / pname / pname + '.c'),
++                  name_prefix: '',
++                  include_directories: [
++                    include_directories('include'),
++                    include_directories('..' / 'target' / target_base),
++                  ],
++                  c_args: [
++                    '-DCOMPILING_PER_TARGET',
++                    '-DCONFIG_TARGET="@0@-config-target.h"'.format(target),
++                    '-DCONFIG_DEVICES="@0@-config-devices.h"'.format(target),
++                  ],
++                  dependencies: [glib],
++                  install: false,
++                  build_by_default: true)
++  endforeach
++endforeach
+diff --git a/panda/panda.symbols b/panda/panda.symbols
+new file mode 100644
+index 0000000..9ba2b8a
+--- /dev/null
++++ b/panda/panda.symbols
+@@ -0,0 +1,41 @@
++/*
++ * Symbols the QEMU binary must export so dlopened PANDA plugins can resolve
++ * them. QEMU links its emulators with --dynamic-list for TCG plugins, which
++ * hides everything not named there; this list is unioned with it.
++ */
++{
++    panda_register_callback;
++    panda_register_callback_with_context;
++    panda_enable_callback;
++    panda_disable_callback;
++    panda_enable_callback_with_context;
++    panda_disable_callback_with_context;
++    panda_unregister_callbacks;
++    panda_cb_list_next;
++    panda_load_plugin;
++    panda_get_plugin_by_name;
++    panda_unload_plugin;
++    panda_unload_plugin_by_name;
++    panda_unload_plugin_idx;
++    panda_unload_plugins;
++    panda_do_unload_plugin;
++    panda_enable_plugin;
++    panda_disable_plugin;
++    panda_do_flush_tb;
++    panda_flush_tb;
++    panda_do_break_exec;
++    panda_break_exec;
++    panda_enable_precise_pc;
++    panda_disable_precise_pc;
++    panda_enable_memcb;
++    panda_disable_memcb;
++    panda_enable_tb_chaining;
++    panda_disable_tb_chaining;
++    panda_target_name;
++    panda_cbs;
++    panda_plugins;
++    nb_panda_plugins;
++    panda_update_pc;
++    panda_use_memcb;
++    panda_tb_chaining;
++};
+diff --git a/panda/plugins/blockcount/blockcount.c b/panda/plugins/blockcount/blockcount.c
+new file mode 100644
+index 0000000..03ffcba
+--- /dev/null
++++ b/panda/plugins/blockcount/blockcount.c
+@@ -0,0 +1,69 @@
++/*
++ * blockcount -- the smallest plugin that proves the scaffolding works.
++ *
++ * Registers a context-free and a contextual callback, counts basic blocks and
++ * CPU-exec entries, and reports at unload. Its job is to show that plugin
++ * loading, callback registration, both dispatch arities and unload all work
++ * end to end, before anything as large as taint2 depends on them.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++#include "panda/plugin.h"
++
++#include <stdio.h>
++#include <inttypes.h>
++
++bool init_plugin(void *self);
++void uninit_plugin(void *self);
++
++static uint64_t n_blocks;
++static uint64_t n_enters;
++static uint64_t n_ctx_blocks;
++static uint64_t ctx_token = 0xC0FFEE;
++static bool ctx_token_ok = true;
++
++/* Context-free: dispatched through entry_no_context. */
++static void bbe(CPUState *cpu, TranslationBlock *tb)
++{
++    n_blocks++;
++}
++
++/* Contextual: dispatched through entry, receives the registered pointer. */
++static void bbe_ctx(void *context, CPUState *cpu, TranslationBlock *tb)
++{
++    n_ctx_blocks++;
++    if (context != &ctx_token || *(uint64_t *)context != 0xC0FFEE) {
++        ctx_token_ok = false;
++    }
++}
++
++static void ace(CPUState *cpu)
++{
++    n_enters++;
++}
++
++bool init_plugin(void *self)
++{
++    panda_cb pcb;
++
++    pcb.before_block_exec = bbe;
++    panda_register_callback(self, PANDA_CB_BEFORE_BLOCK_EXEC, pcb);
++
++    pcb.after_cpu_exec_enter = ace;
++    panda_register_callback(self, PANDA_CB_AFTER_CPU_EXEC_ENTER, pcb);
++
++    panda_cb_with_context pcbc;
++    pcbc.before_block_exec = bbe_ctx;
++    panda_register_callback_with_context(self, PANDA_CB_BEFORE_BLOCK_EXEC,
++                                         pcbc, &ctx_token);
++
++    printf("blockcount: registered\n");
++    return true;
++}
++
++void uninit_plugin(void *self)
++{
++    printf("blockcount: blocks=%" PRIu64 " ctx_blocks=%" PRIu64
++           " cpu_exec_enters=%" PRIu64 " context_ok=%s\n",
++           n_blocks, n_ctx_blocks, n_enters, ctx_token_ok ? "yes" : "NO");
++}
+diff --git a/panda/src/callbacks.c b/panda/src/callbacks.c
+index 4654604..00c9241 100644
+--- a/panda/src/callbacks.c
++++ b/panda/src/callbacks.c
+@@ -68,8 +68,9 @@ static panda_cb_list *panda_cb_list_first(panda_cb_type type)
+ /* Registration                                                        */
+ /* ------------------------------------------------------------------ */
+ 
+-static void panda_register_ctx(void *plugin, panda_cb_type type,
+-                               panda_cb_with_context cb, void *context)
++static void panda_register_common(void *plugin, panda_cb_type type,
++                                  panda_cb_with_context cb, panda_cb cb_nc,
++                                  bool has_context, void *context)
+ {
+     if (type >= PANDA_CB_LAST) {
+         error_report("panda: callback type %d out of range", (int)type);
+@@ -77,6 +78,8 @@ static void panda_register_ctx(void *plugin, panda_cb_type type,
+     }
+     panda_cb_list *n = g_new0(panda_cb_list, 1);
+     n->entry = cb;
++    n->entry_no_context = cb_nc;
++    n->has_context = has_context;
+     n->owner = plugin;
+     n->enabled = true;
+     n->context = context;
+@@ -111,28 +114,27 @@ static void panda_register_ctx(void *plugin, panda_cb_type type,
+ 
+ void panda_register_callback(void *plugin, panda_cb_type type, panda_cb cb)
+ {
+-    panda_cb_with_context ctx_cb;
+-    /*
+-     * A context-free callback is stored in the same slot as a contextual one.
+-     * The trampoline in cb-trampolines.h discards the leading context
+-     * argument; upstream relies on the same union aliasing.
+-     */
+-    memcpy(&ctx_cb, &cb, sizeof(cb));
+-    panda_register_ctx(plugin, type, ctx_cb, NULL);
++    panda_cb_with_context unused;
++    memset(&unused, 0, sizeof(unused));
++    panda_register_common(plugin, type, unused, cb, false, NULL);
+ }
+ 
+ void panda_register_callback_with_context(void *plugin, panda_cb_type type,
+                                           panda_cb_with_context cb,
+                                           void *context)
+ {
+-    panda_register_ctx(plugin, type, cb, context);
++    panda_cb unused;
++    memset(&unused, 0, sizeof(unused));
++    panda_register_common(plugin, type, cb, unused, true, context);
+ }
+ 
+ static void panda_set_cb_enabled(void *plugin, panda_cb_type type,
+                                  void *cb_ptr, bool enabled)
+ {
+     for (panda_cb_list *l = panda_cbs[type]; l != NULL; l = l->next) {
+-        if (l->owner == plugin && memcmp(&l->entry, cb_ptr, sizeof(void *)) == 0) {
++        void *stored = l->has_context ? (void *)&l->entry
++                                      : (void *)&l->entry_no_context;
++        if (l->owner == plugin && memcmp(stored, cb_ptr, sizeof(void *)) == 0) {
+             l->enabled = enabled;
+         }
+     }
+@@ -330,7 +332,25 @@ void panda_enable_tb_chaining(void)   { panda_tb_chaining = true; }
+         panda_cb_list *_l = panda_cb_list_first(TYPE);                        \
+         while (_l) {                                                          \
+             panda_cb_list *_n = panda_cb_list_next(_l);                       \
+-            _l->entry.FIELD(_l->context, __VA_ARGS__);                        \
++            if (_l->has_context) {                                            \
++                _l->entry.FIELD(_l->context, __VA_ARGS__);                    \
++            } else {                                                          \
++                _l->entry_no_context.FIELD(__VA_ARGS__);                      \
++            }                                                                 \
++            _l = _n;                                                          \
++        }                                                                     \
++    } while (0)
++
++#define PANDA_DISPATCH_BOOL(RESULT, TYPE, FIELD, ...)                         \
++    do {                                                                      \
++        panda_cb_list *_l = panda_cb_list_first(TYPE);                        \
++        while (_l) {                                                          \
++            panda_cb_list *_n = panda_cb_list_next(_l);                       \
++            if (_l->has_context) {                                            \
++                RESULT |= _l->entry.FIELD(_l->context, __VA_ARGS__);          \
++            } else {                                                          \
++                RESULT |= _l->entry_no_context.FIELD(__VA_ARGS__);            \
++            }                                                                 \
+             _l = _n;                                                          \
+         }                                                                     \
+     } while (0)
+@@ -339,12 +359,8 @@ bool panda_callbacks_before_block_exec_invalidate_opt(CPUState *cpu,
+                                                       TranslationBlock *tb)
+ {
+     bool invalidate = false;
+-    panda_cb_list *l = panda_cb_list_first(PANDA_CB_BEFORE_BLOCK_EXEC_INVALIDATE_OPT);
+-    while (l) {
+-        panda_cb_list *n = panda_cb_list_next(l);
+-        invalidate |= l->entry.before_block_exec_invalidate_opt(l->context, cpu, tb);
+-        l = n;
+-    }
++    PANDA_DISPATCH_BOOL(invalidate, PANDA_CB_BEFORE_BLOCK_EXEC_INVALIDATE_OPT,
++                        before_block_exec_invalidate_opt, cpu, tb);
+     return invalidate;
+ }
+ 
+@@ -389,24 +405,14 @@ bool panda_callbacks_asid_changed(CPUState *cpu, target_ptr_t old,
+                                   target_ptr_t new_asid)
+ {
+     bool r = false;
+-    panda_cb_list *l = panda_cb_list_first(PANDA_CB_ASID_CHANGED);
+-    while (l) {
+-        panda_cb_list *n = panda_cb_list_next(l);
+-        r |= l->entry.asid_changed(l->context, cpu, old, new_asid);
+-        l = n;
+-    }
++    PANDA_DISPATCH_BOOL(r, PANDA_CB_ASID_CHANGED, asid_changed, cpu, old, new_asid);
+     return r;
+ }
+ 
+ bool panda_callbacks_guest_hypercall(CPUState *cpu)
+ {
+     bool r = false;
+-    panda_cb_list *l = panda_cb_list_first(PANDA_CB_GUEST_HYPERCALL);
+-    while (l) {
+-        panda_cb_list *n = panda_cb_list_next(l);
+-        r |= l->entry.guest_hypercall(l->context, cpu);
+-        l = n;
+-    }
++    PANDA_DISPATCH_BOOL(r, PANDA_CB_GUEST_HYPERCALL, guest_hypercall, cpu);
+     return r;
+ }
+ 
+@@ -437,3 +443,12 @@ void panda_callbacks_phys_mem_after_write(CPUState *cpu, target_ptr_t pc,
+     PANDA_DISPATCH_VOID(PANDA_CB_PHYS_MEM_AFTER_WRITE, phys_mem_after_write,
+                         cpu, pc, addr, size, buf);
+ }
++
++/*
++ * TARGET_NAME is only defined in target-specific compilation units, and plugin
++ * path resolution lives in common code, so it is published from here.
++ */
++const char *panda_target_name(void)
++{
++    return TARGET_NAME;
++}
+diff --git a/panda/src/panda-load.c b/panda/src/panda-load.c
+new file mode 100644
+index 0000000..2b8a338
+--- /dev/null
++++ b/panda/src/panda-load.c
+@@ -0,0 +1,83 @@
++/*
++ * Deferred plugin loading for the -panda option.
++ *
++ * Built into common (non-target) code so system/vl.c can call it. The actual
++ * dlopen and callback registration live in callbacks.c, which is target
++ * specific; the two are linked into the same binary.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "panda/panda-load.h"
++
++/* Defined in panda/src/callbacks.c. Declared here rather than pulled in from
++ * panda/plugin.h, which needs target types. */
++bool panda_load_plugin(const char *filename, const char *plugin_name);
++
++#define MAX_QUEUED 16
++
++static char *queued[MAX_QUEUED];
++static int nb_queued;
++
++void panda_add_load_request(const char *arg)
++{
++    if (nb_queued >= MAX_QUEUED) {
++        error_report("panda: too many -panda options (max %d)", MAX_QUEUED);
++        exit(1);
++    }
++    queued[nb_queued++] = g_strdup(arg);
++}
++
++void panda_load_requested_plugins(void)
++{
++    for (int i = 0; i < nb_queued; i++) {
++        char *spec = queued[i];
++        char *colon = strchr(spec, ':');
++        if (colon) {
++            *colon = '\0';   /* PORT-NOTE: plugin args are parsed but not yet
++                              * forwarded; taint2 takes none we rely on. */
++        }
++
++        g_autofree char *path = NULL;
++        if (g_path_is_absolute(spec) || strchr(spec, '/')) {
++            path = g_strdup(spec);
++        } else {
++            /*
++             * Resolve relative to the real binary, not argv[0] or the cwd:
++             * plugins live beside the emulator they were compiled against, and
++             * a plugin built for another target will load and then misbehave.
++             */
++            g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
++            g_autofree char *dir = g_path_get_dirname(exe ? exe : ".");
++            const char *cands[] = {
++                "%s/panda/panda_%s-%s.so",
++                "%s/panda/plugins/panda_%s.so",
++                "%s/panda_%s.so",
++            };
++            for (unsigned c = 0; c < ARRAY_SIZE(cands); c++) {
++                g_autofree char *try = (c == 0)
++                    ? g_strdup_printf(cands[c], dir, spec, panda_target_name())
++                    : g_strdup_printf(cands[c], dir, spec);
++                if (g_file_test(try, G_FILE_TEST_EXISTS)) {
++                    path = g_steal_pointer(&try);
++                    break;
++                }
++            }
++            if (!path) {
++                error_report("panda: no plugin '%s' found near %s", spec, dir);
++                exit(1);
++            }
++        }
++
++        if (!panda_load_plugin(path, spec)) {
++            error_report("panda: failed to load plugin '%s' (%s)", spec, path);
++            exit(1);
++        }
++        info_report("panda: loaded plugin '%s'", spec);
++        g_free(queued[i]);
++        queued[i] = NULL;
++    }
++    nb_queued = 0;
++}
+diff --git a/qemu-options.hx b/qemu-options.hx
+index fca2b7b..559f689 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -5446,6 +5446,17 @@ SRST
+   .. include:: ../qemu-option-trace.rst.inc
+ 
+ ERST
++DEF("panda", HAS_ARG, QEMU_OPTION_panda,
++    "-panda <plugin>[:<arg>=<val>,...]\n"
++    "                load a PANDA analysis plugin\n",
++    QEMU_ARCH_ALL)
++SRST
++``-panda plugin[:arg=val,...]``
++    Load a PANDA analysis plugin. The plugin is looked up as
++    ``panda/plugins/panda_<plugin>.so`` relative to the QEMU binary unless an
++    absolute path is given.
++ERST
++
+ DEF("plugin", HAS_ARG, QEMU_OPTION_plugin,
+     "-plugin [file=]<file>[,<argname>=<argvalue>]\n"
+     "                load a plugin\n",
+diff --git a/system/runstate.c b/system/runstate.c
+index e3ec16a..c8627c4 100644
+--- a/system/runstate.c
++++ b/system/runstate.c
+@@ -43,6 +43,7 @@
+ #include "qapi/qapi-events-run-state.h"
+ #include "qemu/accel.h"
+ #include "qemu/error-report.h"
++#include "panda/panda-load.h"
+ #include "qemu/job.h"
+ #include "qemu/log.h"
+ #include "qemu/module.h"
+@@ -958,6 +959,13 @@ void qemu_init_subsystems(void)
+ 
+ void qemu_cleanup(int status)
+ {
++    /*
++     * PANDA plugins first: uninit_plugin routines report results and may touch
++     * guest state, which must still be valid. Anything after this point is
++     * teardown they cannot safely observe.
++     */
++    panda_unload_plugins();
++
+     gdb_exit(status);
+ 
+     /*
+diff --git a/system/vl.c b/system/vl.c
+index 5091fe5..5e2ff6b 100644
+--- a/system/vl.c
++++ b/system/vl.c
+@@ -39,6 +39,7 @@
+ #include "qemu-version.h"
+ #include "qemu/cutils.h"
+ #include "qemu/help_option.h"
++#include "panda/panda-load.h"
+ #include "qemu/hw-version.h"
+ #include "qemu/uuid.h"
+ #include "qemu/target-info.h"
+@@ -3580,6 +3581,14 @@ void qemu_init(int argc, char **argv)
+             case QEMU_OPTION_trace:
+                 trace_opt_parse(optarg);
+                 break;
++            case QEMU_OPTION_panda:
++                /*
++                 * PANDA plugins are loaded after machine init, because their
++                 * init_plugin routines expect a live CPU and memory map. Stash
++                 * the request and act on it later.
++                 */
++                panda_add_load_request(optarg);
++                break;
+             case QEMU_OPTION_plugin:
+                 qemu_plugin_opt_parse(optarg, &plugin_list);
+                 break;
+@@ -3851,6 +3860,13 @@ void qemu_init(int argc, char **argv)
+     }
+     qemu_init_displays();
+     accel_setup_post(current_machine);
++
++    /*
++     * PANDA plugins load here: the machine exists, CPUs are created and the
++     * memory map is populated, which is what init_plugin routines expect. Any
++     * earlier and a plugin that walks memory or registers per-CPU state fails.
++     */
++    panda_load_requested_plugins();
+     if (migrate_mode() != MIG_MODE_CPR_EXEC) {
+         os_setup_post();
+     }

@@ -110,6 +110,13 @@
           <Description>Allow OOBE to complete without a network</Description>
           <Path>reg add HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\OOBE /v BypassNRO /t REG_DWORD /d 1 /f</Path>
         </RunSynchronousCommand>
+        <!-- Windows' default 42-day maximum password age expired the analyst
+             password on 2026-10-01; autologon then failed and no capture ran. -->
+        <RunSynchronousCommand wcm:action="add" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+          <Order>2</Order>
+          <Description>Local passwords never expire (keeps autologon working)</Description>
+          <Path>net accounts /maxpwage:unlimited</Path>
+        </RunSynchronousCommand>
       </RunSynchronous>
     </component>
     <component name="Microsoft-Windows-Shell-Setup"

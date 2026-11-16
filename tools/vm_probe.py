@@ -43,81 +43,14 @@ MBA_OPS = {"and", "or", "xor", "not", "imul", "neg", "mul"}
 TABLE_JMP = re.compile(r"\[.*\*\s*[248]\s*\]")
 
 
-def probe_section(img: bytes, base: int, sec, bits: int, chunks: int, csize: int) -> dict:
-    start = sec.VirtualAddress
-    size = max(sec.Misc_VirtualSize, sec.SizeOfRawData)
-    md = Cs(CS_ARCH_X86, CS_MODE_64 if bits == 64 else CS_MODE_32)
-
-    mn = Counter()
-    targets = Counter()
-    total = branches = direct = indirect = tbl = 0
-    empty = 0
-    step = max(1, size // chunks)
-
-    for i in range(chunks):
-        off = start + i * step
-        data = img[off : min(off + csize, start + size)]
-        if not data:
-            empty += 1
-            continue
-        n = 0
-        for insn in md.disasm(data, base + off):
-            total += 1
-            n += 1
-            m = insn.mnemonic
-            mn[m] += 1
-            if m in BRANCH:
-                branches += 1
-            if m == "jmp":
-                op = insn.op_str
-                if op.startswith("0x"):
-                    direct += 1
-                    targets[int(op, 16)] += 1
-                else:
-                    indirect += 1
-                    if TABLE_JMP.search(op):
-                        tbl += 1
-        if n == 0:
-            empty += 1
-
-    mba = sum(mn[o] for o in MBA_OPS)
-    top5 = sum(c for _, c in targets.most_common(5))
-    return {
-        "name": sec.Name.rstrip(b"\x00").decode("utf-8", "replace") or "<unnamed>",
-        "vsize": size,
-        "insns": total,
-        "decode_fail": empty / chunks if chunks else 0.0,
-        "branch_pct": branches / total * 100 if total else 0.0,
-        "direct": direct,
-        "indirect": indirect,
-        "tbl_jmp": tbl,
-        "uniq_ratio": len(targets) / direct if direct else float("nan"),
-        "top5_share": top5 / direct * 100 if direct else 0.0,
-        "mba_pct": mba / total * 100 if total else 0.0,
-    }
-
-
-def verdict(r: dict) -> str:
-    """Coarse label. Evidence is in the numbers; this is a reading aid."""
-    if r["insns"] < 200 or r["decode_fail"] >= 0.6:
-        return "non-code"
-    if r["tbl_jmp"] > 0 and r["top5_share"] > 40:
-        return "VM-DISPATCH"
-    if r["top5_share"] > 40 and r["direct"] > 20:
-        return "flattened"
-    if r["branch_pct"] < 2.0 and r["mba_pct"] > 30:
-        return "MBA-mutation"
-    if r["branch_pct"] < 2.0:
-        return "straight-line"
-    return "native"
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("images", nargs="+", type=Path)
     ap.add_argument("--chunks", type=int, default=12)
     ap.add_argument("--chunk-size", type=int, default=65536)
     args = ap.parse_args()
+    chunks = args.chunks
+    csize = args.chunk_size
 
     hdr = (f"{'section':<12}{'vsize':>12}{'insns':>9}{'fail':>6}{'br%':>7}"
            f"{'djmp':>6}{'ijmp':>6}{'tbl':>5}{'uniq':>6}{'top5%':>7}{'mba%':>7}  verdict")
@@ -127,7 +60,10 @@ def main() -> int:
         except Exception as exc:
             print(f"{path.name}: PARSE FAILED — {exc}", file=sys.stderr)
             continue
-        bits = 64 if pe.FILE_HEADER.Machine == 0x8664 else 32
+        if pe.FILE_HEADER.Machine == 0x8664:
+            bits = 64
+        else:
+            bits = 32
         base = pe.OPTIONAL_HEADER.ImageBase
         img = pe.get_memory_mapped_image()
 
@@ -136,12 +72,96 @@ def main() -> int:
         for sec in pe.sections:
             if not (sec.Characteristics & 0x20000000):  # MEM_EXECUTE
                 continue
-            r = probe_section(img, base, sec, bits, args.chunks, args.chunk_size)
-            u = "  n/a" if r["uniq_ratio"] != r["uniq_ratio"] else f"{r['uniq_ratio']:.2f}"
-            print(f"{r['name']:<12}{r['vsize']:>12,}{r['insns']:>9,}"
-                  f"{r['decode_fail']*100:>5.0f}%{r['branch_pct']:>7.2f}"
-                  f"{r['direct']:>6}{r['indirect']:>6}{r['tbl_jmp']:>5}"
-                  f"{u:>6}{r['top5_share']:>7.1f}{r['mba_pct']:>7.1f}  {verdict(r)}")
+
+            # sample `chunks` evenly spaced windows of the section and disassemble
+            start = sec.VirtualAddress
+            size = max(sec.Misc_VirtualSize, sec.SizeOfRawData)
+            if bits == 64:
+                md = Cs(CS_ARCH_X86, CS_MODE_64)
+            else:
+                md = Cs(CS_ARCH_X86, CS_MODE_32)
+            mn = Counter()
+            targets = Counter()
+            total = 0
+            branches = 0
+            direct = 0
+            indirect = 0
+            tbl = 0
+            empty = 0
+            step = max(1, size // chunks)
+            for i in range(chunks):
+                off = start + i * step
+                data = img[off : min(off + csize, start + size)]
+                if not data:
+                    empty += 1
+                    continue
+                n = 0
+                for insn in md.disasm(data, base + off):
+                    total += 1
+                    n += 1
+                    m = insn.mnemonic
+                    mn[m] += 1
+                    if m in BRANCH:
+                        branches += 1
+                    if m == "jmp":
+                        op = insn.op_str
+                        if op.startswith("0x"):
+                            direct += 1
+                            targets[int(op, 16)] += 1
+                        else:
+                            indirect += 1
+                            if TABLE_JMP.search(op):
+                                tbl += 1
+                if n == 0:
+                    empty += 1
+
+            # section metrics
+            mba = 0
+            for o in MBA_OPS:
+                mba += mn[o]
+            top5 = 0
+            for _, c in targets.most_common(5):
+                top5 += c
+            name = sec.Name.rstrip(b"\x00").decode("utf-8", "replace")
+            if not name:
+                name = "<unnamed>"
+            if chunks:
+                decode_fail = empty / chunks
+            else:
+                decode_fail = 0.0
+            if total:
+                branch_pct = branches / total * 100
+                mba_pct = mba / total * 100
+            else:
+                branch_pct = 0.0
+                mba_pct = 0.0
+            if direct:
+                top5_share = top5 / direct * 100
+            else:
+                top5_share = 0.0
+            if direct:
+                u = f"{len(targets) / direct:.2f}"
+            else:
+                u = "  n/a"
+
+            # coarse label; the evidence is in the numbers
+            if total < 200 or decode_fail >= 0.6:
+                label = "non-code"
+            elif tbl > 0 and top5_share > 40:
+                label = "VM-DISPATCH"
+            elif top5_share > 40 and direct > 20:
+                label = "flattened"
+            elif branch_pct < 2.0 and mba_pct > 30:
+                label = "MBA-mutation"
+            elif branch_pct < 2.0:
+                label = "straight-line"
+            else:
+                label = "native"
+
+            print(f"{name:<12}{size:>12,}{total:>9,}"
+                  f"{decode_fail*100:>5.0f}%{branch_pct:>7.2f}"
+                  f"{direct:>6}{indirect:>6}{tbl:>5}"
+                  f"{u:>6}{top5_share:>7.1f}{mba_pct:>7.1f}  {label}")
         pe.close()
     return 0
 

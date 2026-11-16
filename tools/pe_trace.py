@@ -27,36 +27,47 @@ import pefile
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64
 
 
-def load(path):
-    pe = pefile.PE(path, fast_load=True)
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("image")
+    # argparse needs a callable here; int(x, 0) accepts 0x-prefixed hex
+    ap.add_argument("--rva", type=lambda s: int(s, 0))
+    ap.add_argument("--start-entry", action="store_true")
+    ap.add_argument("--max", type=int, default=40)
+    a = ap.parse_args()
+    pe = pefile.PE(a.image, fast_load=True)
+    if a.start_entry:
+        rva = pe.OPTIONAL_HEADER.AddressOfEntryPoint
+    else:
+        rva = a.rva
+    if rva is None:
+        sys.exit("need --rva or --start-entry")
+
+    # section table: (name, rva, vsize, raw bytes)
     base = pe.OPTIONAL_HEADER.ImageBase
     secs = []
     for s in pe.sections:
         name = s.Name.rstrip(b"\x00").decode("latin-1")
         secs.append((name, s.VirtualAddress, s.Misc_VirtualSize, s.get_data()))
-    return pe, base, secs
 
-
-def read(secs, rva, n):
-    for name, va, vsz, data in secs:
-        if va <= rva < va + vsz:
-            off = rva - va
-            return data[off:off + n], name
-    return b"", "?"
-
-
-def trace(path, start_rva, maxhops):
-    pe, base, secs = load(path)
     md = Cs(CS_ARCH_X86, CS_MODE_64)
     md.detail = False
-    rva = start_rva
     seen = set()
-    for hop in range(maxhops):
+    for hop in range(a.max):
         if rva in seen:
             print(f"  [loop back to {base+rva:#x}]")
             return
         seen.add(rva)
-        buf, sec = read(secs, rva, 64)
+
+        # 64 bytes at rva, and the section holding them
+        buf = b""
+        sec = "?"
+        for name, va, vsz, data in secs:
+            if va <= rva and rva < va + vsz:
+                off = rva - va
+                buf = data[off:off + 64]
+                sec = name
+                break
         if not buf:
             print(f"  [{base+rva:#x} not in any section]")
             return
@@ -84,16 +95,19 @@ def trace(path, start_rva, maxhops):
                 hit = k
                 break
         if hit is not None:
-            i0, i1 = ins[hit], ins[hit + 1]
-            a = int(i0.op_str.split("+")[-1].strip(" ]"), 16)
-            t1 = i0.address + i0.size + a
+            i0 = ins[hit]
+            i1 = ins[hit + 1]
+            disp = int(i0.op_str.split("+")[-1].strip(" ]"), 16)
+            t1 = i0.address + i0.size + disp
             op = i1.op_str
             if "-" in op:
                 tgt = t1 - int(op.split("-")[-1].strip(" ]"), 16)
             else:
                 tgt = t1 + int(op.split("+")[-1].strip(" ]"), 16)
             tgt &= 0xFFFFFFFFFFFFFFFF
-            pre = "".join(f"{ins[j].mnemonic} " for j in range(hit))
+            pre = ""
+            for j in range(hit):
+                pre += f"{ins[j].mnemonic} "
             print(f"{base+rva:#016x} [{sec}]  {pre}lea/lea/jmp -> {tgt:#x}")
             rva = tgt - base
             continue
@@ -110,20 +124,6 @@ def trace(path, start_rva, maxhops):
             print(f"    {i.address:#016x}  {i.mnemonic:<8s} {i.op_str}")
         return
     print("  [hop limit reached]")
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("image")
-    ap.add_argument("--rva", type=lambda s: int(s, 0))
-    ap.add_argument("--start-entry", action="store_true")
-    ap.add_argument("--max", type=int, default=40)
-    a = ap.parse_args()
-    pe = pefile.PE(a.image, fast_load=True)
-    rva = pe.OPTIONAL_HEADER.AddressOfEntryPoint if a.start_entry else a.rva
-    if rva is None:
-        sys.exit("need --rva or --start-entry")
-    trace(a.image, rva, a.max)
 
 
 if __name__ == "__main__":

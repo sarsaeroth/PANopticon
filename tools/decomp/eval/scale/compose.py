@@ -9,9 +9,13 @@ Simplifying each temporary *before* substituting it keeps every call small and
 the growth linear. This is sound because each temporary is a single assignment:
 replacing it with an equivalent expression cannot change the program's meaning.
 """
-import os, re, resource, subprocess, sys
+import os
+import re
+import resource
+import subprocess
+import sys
 
-GAMBA = '/home/pgclark/PANopticon/vendor/gamba/src/simplify_general.py'
+GAMBA = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))), 'vendor/gamba/src/simplify_general.py')
 CONTROL = re.compile(r'\b(if|else|while|for|goto|switch|do)\b')
 
 # GAMBA's memory grows superlinearly with expression size: 8 source operations
@@ -57,14 +61,16 @@ def statements(c_text):
     body = re.sub(r'//[^\n]*', '', body)
     if CONTROL.search(body):
         raise RuntimeError('control flow')
-    assigns, ret = [], None
+    assigns = []
+    ret = None
     for stmt in body.split(';'):
         s = ' '.join(stmt.split())
         if not s:
             continue
         m = re.match(r'^return\s+(.*)$', s)
         if m:
-            ret = m.group(1); continue
+            ret = m.group(1)
+            continue
         m = re.match(r'^(?:[\w\s*]*?\b)?(v\d+)\s*=\s*(.*)$', s)
         if m:
             assigns.append((m.group(1), m.group(2)))
@@ -87,7 +93,8 @@ def simplify_program(c_text, prep, atoms_abstract, atoms_concretize):
     is what we actually want out of a decompiler.
     """
     assigns, ret = statements(c_text)
-    prog, stats = [], {'calls': 0, 'max_in': 0, 'max_out': 0, 'unsimplified': 0}
+    prog = []
+    stats = {'calls': 0, 'max_in': 0, 'max_out': 0, 'unsimplified': 0}
 
     for name, val in assigns + [(None, ret)]:
         e = prep(val)

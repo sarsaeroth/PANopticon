@@ -36,7 +36,11 @@ def driver():
     print(out)
 
     expect = "result=0x59d4c3ff"
-    print(f"--- {'PASS' if expect in out else 'FAIL'} (expected {expect}) ---")
+    if expect in out:
+        verdict = "PASS"
+    else:
+        verdict = "FAIL"
+    print(f"--- {verdict} (expected {expect}) ---")
 
     panda.end_analysis()
 

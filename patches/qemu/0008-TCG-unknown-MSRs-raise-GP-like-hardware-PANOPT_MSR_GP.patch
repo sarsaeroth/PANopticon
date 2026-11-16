@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: PANopticon <panopticon@localhost>
+Date: Fri, 13 Nov 2026 01:16:49 -0700
+Subject: [PATCH] TCG: unknown MSRs raise #GP like hardware (PANOPT_MSR_GP)
+
+Real hardware faults on RDMSR/WRMSR of an unimplemented MSR; TCG has always
+returned 0 / ignored the write. Guest code can probe an MSR under an exception
+handler and treat a quiet 0 as a hypervisor tell (vgk reads 0x4b564d00).
+With PANOPT_MSR_GP set in the environment, unknown MSRs fault like hardware.
+Default behaviour is unchanged.
+---
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index 3698fc4..37dd7d7 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -177,6 +177,22 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+     }
+ }
+ 
++/*
++ * PANopticon: real hardware raises #GP for an MSR the CPU does not implement;
++ * TCG has always returned 0 / ignored the write ("XXX: exception?"). Guest
++ * code can tell the two apart -- vgk reads MSR_KVM_WALL_CLOCK_NEW (0x4b564d00)
++ * under an exception handler and treats a quiet 0 as a hypervisor. With
++ * PANOPT_MSR_GP set, unknown MSRs fault like hardware.
++ */
++static bool panopt_msr_gp(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("PANOPT_MSR_GP") != NULL;
++    }
++    return on;
++}
++
+ void helper_wrmsr(CPUX86State *env)
+ {
+     uint64_t val;
+@@ -403,7 +419,9 @@ void helper_wrmsr(CPUX86State *env)
+             }
+             break;
+         }
+-        /* XXX: exception? */
++        if (panopt_msr_gp()) {
++            goto error;
++        }
+         break;
+     }
+     return;
+@@ -597,7 +615,13 @@ void helper_rdmsr(CPUX86State *env)
+             val = env->mce_banks[offset];
+             break;
+         }
+-        /* XXX: exception? */
++        if (panopt_msr_gp()) {
++            if (panopt_cpu_trace()) {
++                fprintf(stderr, "RDMSR rip=%016" PRIx64 " msr=%08x -> #GP\n",
++                        (uint64_t)env->eip, (uint32_t)env->regs[R_ECX]);
++            }
++            raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++        }
+         val = 0;
+         break;
+     }
+-- 
+2.43.0
+

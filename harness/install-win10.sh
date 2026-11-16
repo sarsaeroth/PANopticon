@@ -28,6 +28,7 @@ mkdir -p "$STATE/shots"
 # running login session still lacks the group until it is recreated; going
 # through sudo picks it up without restarting WSL. -cpu stays pinned either
 # way, so PCRs from a KVM install remain comparable to a TCG run.
+# LAUNCH_PREFIX is deliberately unquoted: it must word-split into a command.
 setsid nohup ${LAUNCH_PREFIX:-} ./harness/t1-qemu.sh \
   --state "$STATE" \
   --disk "$STATE/disk.qcow2" \
@@ -38,8 +39,17 @@ setsid nohup ${LAUNCH_PREFIX:-} ./harness/t1-qemu.sh \
 
 echo "vm launched, state=$STATE"
 
-for _ in $(seq 1 120); do [[ -S "$STATE/qmp.sock" ]] && break; sleep 1; done
-[[ -S "$STATE/qmp.sock" ]] || { echo "qmp socket never appeared" >&2; exit 1; }
+# wait up to 120s for the QMP socket
+for ((i = 1; i <= 120; i++)); do
+  if [[ -S "$STATE/qmp.sock" ]]; then
+    break
+  fi
+  sleep 1
+done
+if [[ ! -S "$STATE/qmp.sock" ]]; then
+  echo "qmp socket never appeared" >&2
+  exit 1
+fi
 echo "qmp up"
 
 # Answer the CD prompt. Poll rather than sleep-and-hope: the window is short and

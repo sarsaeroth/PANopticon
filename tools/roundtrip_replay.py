@@ -3,7 +3,7 @@ Phase 0 smoke test (replay phase): replay the smoke recording with syscalls2
 attached, count syscalls. Validates the record -> replay -> plugin pipeline.
 
 Run inside the pandawan:latest container, after roundtrip_smoke.py:
-    docker run --rm -v /home/pgclark/PANopticon:/work --entrypoint bash \\
+    docker run --rm -v "$PWD":/work --entrypoint bash \\
         pandawan:latest -c "cd /work && python3 tools/roundtrip_replay.py"
 """
 from pandare import Panda

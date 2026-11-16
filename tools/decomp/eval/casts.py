@@ -56,17 +56,24 @@ def rewrite(expr):
         m = CAST_RE.search(expr)
         if not m:
             return expr
-        signed, ty = m.group(1) is None, m.group(2)
+        signed = m.group(1) is None
+        ty = m.group(2)
         width = WIDTH[' '.join(ty.split())]
         operand, end = _operand(expr, m.end())
         if width == 64:
-            repl = operand if operand.startswith('(') else f'({operand})'
+            if operand.startswith('('):
+                repl = operand
+            else:
+                repl = f'({operand})'
         elif signed:
             raise UnsupportedCast(
                 f'signed cast to {ty} is a sign-extension; needs >>')
         else:
             mask = (1 << width) - 1
-            inner = operand if operand.startswith('(') else f'({operand})'
+            if operand.startswith('('):
+                inner = operand
+            else:
+                inner = f'({operand})'
             repl = f'({inner} & {mask})'
         expr = expr[:m.start()] + repl + expr[end:]
     raise UnsupportedCast('too many casts')

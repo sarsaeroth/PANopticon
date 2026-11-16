@@ -12,12 +12,12 @@ not a smaller goal.
 
 ## What makes this hard, specifically
 
-`docs/packer-identification.md` established that `vgk.sys` is MBA-obfuscated
+`targets/vanguard/docs/packer-identification.md` established that `vgk.sys` is MBA-obfuscated
 native code rather than a bytecode VM. That is worse for decompilation, not
 better: there is no interpreter to lift and no bytecode to recover, and a
 decompiler will emit technically-correct unreadable output.
 
-`docs/vgk-entry-path.md` measured the consequence. The status the driver
+`targets/vanguard/docs/vgk-entry-path.md` measured the consequence. The status the driver
 returns, `0xC0000365`, appears **zero times** in the 68 MB file — constants are
 synthesized at runtime. So the decision site cannot be found by grep, and the
 obfuscation is doing what it was built to do.

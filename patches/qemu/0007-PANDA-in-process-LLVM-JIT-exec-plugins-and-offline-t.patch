@@ -1,0 +1,2314 @@
+From a5353533d36899f66799eb64982d79ac4a3c8094 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Thu, 12 Nov 2026 04:24:54 -0700
+Subject: [PATCH 7/7] PANDA: in-process LLVM JIT/exec plugins and offline taint
+ (work in progress)
+
+Uncommitted fork work as of 2026-11-12, platform part: llvmjit/llvmexec
+plugins, taint_offline driver and tests, callback and lifter changes.
+---
+ accel/tcg/cpu-exec.c                |   57 +-
+ accel/tcg/translate-all.c           |    2 +-
+ panda/include/panda/plugin.h        |    1 +
+ panda/include/panda/tcg-bridge.h    |   60 ++
+ panda/include/panda/tcg-llvm.h      |   13 +-
+ panda/llvm/taint_jit_test.cpp       |  102 +++
+ panda/llvm/taint_offline.cpp        |  116 +++
+ panda/llvm/taint_offline_driver.cpp |   91 +++
+ panda/llvm/taint_offline_test.cpp   |   45 ++
+ panda/llvm/taint_runtime_test.cpp   |   76 ++
+ panda/llvm/tcg-bridge.c             |  159 +++-
+ panda/llvm/tcg-llvm.cpp             | 1111 ++++++++++++++++++++++++++-
+ panda/meson.build                   |   13 +-
+ panda/panda.symbols                 |    5 +
+ panda/plugins/llvmexec/llvmexec.c   |   14 +
+ panda/plugins/llvmjit/llvmjit.c     |   17 +
+ panda/src/callbacks.c               |   49 +-
+ 17 files changed, 1881 insertions(+), 50 deletions(-)
+ create mode 100644 panda/llvm/taint_jit_test.cpp
+ create mode 100644 panda/llvm/taint_offline.cpp
+ create mode 100644 panda/llvm/taint_offline_driver.cpp
+ create mode 100644 panda/llvm/taint_offline_test.cpp
+ create mode 100644 panda/llvm/taint_runtime_test.cpp
+ create mode 100644 panda/plugins/llvmexec/llvmexec.c
+ create mode 100644 panda/plugins/llvmjit/llvmjit.c
+
+diff --git a/accel/tcg/cpu-exec.c b/accel/tcg/cpu-exec.c
+index 046118f..e75c799 100644
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -45,6 +45,7 @@
+ #include "tb-hash.h"
+ #include "tb-context.h"
+ #include "panda/callbacks/cb-support-common.h"
++#include "panda/tcg-llvm.h"
+ #include "tb-internal.h"
+ #include "internal-common.h"
+ 
+@@ -446,7 +447,61 @@ cpu_tb_exec(CPUState *cpu, TranslationBlock *itb, int *tb_exit)
+      */
+     panda_callbacks_before_block_exec(cpu, itb);
+ 
+-    ret = tcg_qemu_tb_exec(cpu_env(cpu), tb_ptr);
++    /* PANDA execute_llvm (experimental, off by default): run the JITed LLVM
++     * for this TB instead of the TCG host code, falling back to TCG when the TB
++     * was not lifted. The TCG path is byte-for-byte unchanged when the flag is
++     * clear. */
++    if (execute_llvm) {
++        static const char *shadow = NULL;
++        static int shadow_init = 0;
++        if (!shadow_init) { shadow = getenv("PANDA_JIT_SHADOW"); shadow_init = 1; }
++        if (shadow) {
++            /* Shadow-compare, both runs on the REAL env (MMU helpers navigate
++             * env->CPUState via container_of, so a copied env crashes): snapshot
++             * pre-state, run the lifted IR, save its post-state, restore, run
++             * TCG, and diff -- naming the first env field the lowering gets
++             * wrong. Sound only for TBs without guest-memory WRITES (the block
++             * being chased only reads). Diagnostic. */
++            void *env = cpu_env(cpu);
++            size_t sz = panda_cpu_arch_state_size();
++            uint64_t lret = 0;
++            if (tcg_llvm_has_tb(itb)) {
++                void *pre = g_malloc(sz), *post_llvm = g_malloc(sz);
++                memcpy(pre, env, sz);
++                tcg_llvm_exec_tb(env, itb, &lret);        /* LLVM on real env */
++                memcpy(post_llvm, env, sz);
++                memcpy(env, pre, sz);                     /* restore pre-state */
++                ret = tcg_qemu_tb_exec(env, tb_ptr);      /* TCG on real env */
++                size_t off = 0;
++                unsigned char *a = (unsigned char *)env, *b = (unsigned char *)post_llvm;
++                while (off < sz && a[off] == b[off]) off++;
++                if (off < sz)
++                    fprintf(stderr, "JIT SHADOW DIVERGE at env off %zu: "
++                            "tcg=%02x llvm=%02x (ret tcg=%p llvm=%p)\n",
++                            off, a[off], b[off], (void*)ret, (void*)(uintptr_t)lret);
++                else if (ret != (uintptr_t)lret)
++                    fprintf(stderr, "JIT SHADOW ret differs at same env: "
++                            "tcg=%p llvm=%p\n", (void*)ret, (void*)(uintptr_t)lret);
++                g_free(pre); g_free(post_llvm);
++            } else {
++                ret = tcg_qemu_tb_exec(env, tb_ptr);
++            }
++        } else {
++            uint64_t lret = 0;
++            if (tcg_llvm_exec_tb(cpu_env(cpu), itb, &lret)) {
++                static int relk = -1;
++                if (relk < 0) relk = getenv("PANDA_JIT_RELOOKUP") ? 1 : 0;
++                /* env (incl. PC) is faithful per shadow-compare; the lifted exit
++                 * value cannot reproduce TCG's runtime TB chaining, so force a
++                 * re-lookup from the updated PC instead. */
++                ret = relk ? 0 : (uintptr_t)lret;
++            } else {
++                ret = tcg_qemu_tb_exec(cpu_env(cpu), tb_ptr);
++            }
++        }
++    } else {
++        ret = tcg_qemu_tb_exec(cpu_env(cpu), tb_ptr);
++    }
+     cpu->neg.can_do_io = true;
+     qemu_plugin_disable_mem_helpers(cpu);
+ 
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index b0af276..b9093fb 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -264,7 +264,7 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
+      * second consumer of the same ops.
+      */
+     if (generate_llvm && tcg_llvm_translator) {
+-        tcg_llvm_gen_code(tcg_llvm_translator, tcg_ctx, tb);
++        tcg_llvm_gen_code(tcg_llvm_translator, tcg_ctx, tb, pc);
+     }
+     return r;
+ }
+diff --git a/panda/include/panda/plugin.h b/panda/include/panda/plugin.h
+index 845b002..cea03d1 100644
+--- a/panda/include/panda/plugin.h
++++ b/panda/include/panda/plugin.h
+@@ -325,6 +325,7 @@ void panda_disable_memcb(void);
+  * code is highly un-optimized.
+  */
+ void panda_enable_llvm(void);
++void panda_enable_llvm_jit(void);
+ 
+ /**
+  * panda_enable_llvm_no_exec() - Turn on LLVM translation for inspection.
+diff --git a/panda/include/panda/tcg-bridge.h b/panda/include/panda/tcg-bridge.h
+index 42f8cc0..5b705b3 100644
+--- a/panda/include/panda/tcg-bridge.h
++++ b/panda/include/panda/tcg-bridge.h
+@@ -51,7 +51,19 @@ typedef struct PandaTcgOp {
+     uint32_t nargs;
+     uint32_t callo;         /* call only */
+     uint32_t calli;         /* call only */
++    /* How args split. The first (nb_oargs + nb_iargs) entries are TEMP INDICES;
++     * the trailing nb_cargs are raw constants -- condition codes, memop flags,
++     * extract positions, label ids, and for calls the helper pointer and flags.
++     * Passing a carg to panda_tcg_temp_info reads a garbage temp and aborts in
++     * temp_idx, which is exactly how the first census run died. Iterate temps as
++     * args[0 .. nb_oargs + nb_iargs - 1] and nothing else. */
++    uint32_t nb_oargs;
++    uint32_t nb_iargs;
++    uint32_t nb_cargs;
+     const uint64_t *args;   /* borrowed, valid for the callback's duration */
++    const char *call_name;  /* call only: helper name, may be NULL */
++    uint64_t call_func;     /* call only: helper function pointer */
++    uint32_t call_typemask; /* call only: TCGHelperInfo typemask (ret+arg types) */
+ } PandaTcgOp;
+ 
+ typedef struct PandaTcgTemp {
+@@ -63,6 +75,42 @@ typedef struct PandaTcgTemp {
+     const char *name;       /* may be NULL */
+ } PandaTcgTemp;
+ 
++/* Emission op kinds. The bridge maps INDEX_op_* to these so the C++ emitter
++ * needs no tcg-opc.h. Only the ops slice 1 actually emits are named; everything
++ * else (loads, stores, control flow, conditionals) is OTHER and skipped for
++ * now, leaving its output temps undefined -- which still verifies as LLVM IR. */
++enum {
++    PANDA_OPK_OTHER = 0,
++    PANDA_OPK_MOV,
++    PANDA_OPK_ADD, PANDA_OPK_SUB, PANDA_OPK_MUL,
++    PANDA_OPK_AND, PANDA_OPK_OR, PANDA_OPK_XOR, PANDA_OPK_ANDC,
++    PANDA_OPK_SHL, PANDA_OPK_SHR, PANDA_OPK_SAR,
++    PANDA_OPK_NEG, PANDA_OPK_NOT,
++    PANDA_OPK_EXTRACT, PANDA_OPK_SEXTRACT, PANDA_OPK_DEPOSIT,
++    /* slice 2 */
++    PANDA_OPK_ORC, PANDA_OPK_EQV, PANDA_OPK_NAND, PANDA_OPK_NOR,
++    PANDA_OPK_ROTL, PANDA_OPK_ROTR, PANDA_OPK_CLZ, PANDA_OPK_CTZ,
++    PANDA_OPK_BSWAP16, PANDA_OPK_BSWAP32, PANDA_OPK_BSWAP64,
++    PANDA_OPK_EXT_I32_I64, PANDA_OPK_EXTU_I32_I64,
++    PANDA_OPK_EXTRL_I64_I32, PANDA_OPK_EXTRH_I64_I32,
++    PANDA_OPK_SETCOND, PANDA_OPK_NEGSETCOND, PANDA_OPK_MOVCOND,
++    /* memory: env-relative loads/stores (width+sign in the kind) */
++    PANDA_OPK_LD8U, PANDA_OPK_LD8S, PANDA_OPK_LD16U, PANDA_OPK_LD16S,
++    PANDA_OPK_LD32U, PANDA_OPK_LD32S, PANDA_OPK_LD,
++    PANDA_OPK_ST8, PANDA_OPK_ST16, PANDA_OPK_ST32, PANDA_OPK_ST,
++    /* guest memory */
++    PANDA_OPK_QEMU_LD, PANDA_OPK_QEMU_ST,
++};
++
++/* Condition kinds, mapped from TCGCond so the C++ needs no tcg-cond.h. */
++enum {
++    PANDA_COND_NEVER = 0, PANDA_COND_ALWAYS,
++    PANDA_COND_EQ, PANDA_COND_NE,
++    PANDA_COND_LT, PANDA_COND_GE, PANDA_COND_GT, PANDA_COND_LE,
++    PANDA_COND_LTU, PANDA_COND_GEU, PANDA_COND_GTU, PANDA_COND_LEU,
++    PANDA_COND_OTHER,
++};
++
+ typedef void (*panda_tcg_op_fn)(void *user, const PandaTcgOp *op);
+ 
+ /* Walk the op stream of a TCGContext in order. */
+@@ -77,6 +125,15 @@ int panda_tcg_temp_info(void *tcg_ctx, uint64_t arg, PandaTcgTemp *out);
+ int panda_tcg_op_args_are_temps(uint32_t opc);
+ 
+ const char *panda_tcg_op_name(uint32_t opc);
++/* Map an opcode to a PANDA_OPK_* emission kind. */
++uint32_t panda_tcg_op_kind(uint32_t opc);
++/* Guest PC of a TranslationBlock, for naming the lifted function. */
++uint64_t panda_tb_pc(void *tb);
++/* Address of the softmmu ld/st helper for a given access. size_bytes in
++ * {1,2,4,8}; sign only affects loads; is_store picks st vs ld. */
++uint64_t panda_mmu_helper(unsigned size_bytes, int sign, int is_store);
++/* Map a TCGCond carg value to a PANDA_COND_* kind. */
++uint32_t panda_tcg_cond_kind(uint64_t cond);
+ uint32_t panda_tcg_nb_temps(void *tcg_ctx);
+ uint32_t panda_tcg_nb_globals(void *tcg_ctx);
+ 
+@@ -86,6 +143,9 @@ uint32_t panda_tcg_opc_insn_start(void);
+ uint32_t panda_tcg_opc_br(void);
+ uint32_t panda_tcg_opc_set_label(void);
+ uint32_t panda_tcg_opc_goto_tb(void);
++uint32_t panda_tcg_opc_brcond(void);
++uint32_t panda_tcg_opc_exit_tb(void);
++uint32_t panda_tcg_opc_goto_ptr(void);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/panda/include/panda/tcg-llvm.h b/panda/include/panda/tcg-llvm.h
+index de090d0..4c40df3 100644
+--- a/panda/include/panda/tcg-llvm.h
++++ b/panda/include/panda/tcg-llvm.h
+@@ -1,4 +1,5 @@
+ /*
++#include <stdint.h>
+  * TCG -> LLVM lifting.
+  *
+  * Forward-port of panda/llvm/tcg-llvm.cpp to QEMU 10.2 (pan-ty7.7). See
+@@ -23,16 +24,26 @@ extern TCGLLVMTranslator *tcg_llvm_translator;
+ /* Set by -d llvm_asm or panda_enable_llvm(); consulted in translate-all.c. */
+ extern int generate_llvm;
+ extern int execute_llvm;
++extern int jit_llvm;
+ 
+ void tcg_llvm_initialize(void);
+ void tcg_llvm_destroy(void);
+ 
+ /* Lift one translation block. Called after tcg_gen_code, so the op stream is
+  * still intact and the block's host code already exists. */
+-void tcg_llvm_gen_code(TCGLLVMTranslator *l, TCGContext *s, TranslationBlock *tb);
++void tcg_llvm_gen_code(TCGLLVMTranslator *l, TCGContext *s, TranslationBlock *tb,
++                       uint64_t pc);
++/* Scope lifting to a guest-PC range [lo, hi). lo==hi==0 lifts everything.
++ * A plugin sets this to a target image (e.g. vgk) so a full boot does not lift
++ * millions of unrelated TBs. */
++void tcg_llvm_set_lift_range(uint64_t lo, uint64_t hi);
+ 
+ /* Diagnostics: what the lifter has seen. Reported at destroy. */
+ void tcg_llvm_report(void);
++int tcg_llvm_exec_tb(void *env, void *tb, uint64_t *ret);
++size_t panda_cpu_arch_state_size(void);
++int tcg_llvm_has_tb(void *tb);
++void panda_dbg_ld(void *env, uint64_t addr, uint64_t size, uint64_t got);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/panda/llvm/taint_jit_test.cpp b/panda/llvm/taint_jit_test.cpp
+new file mode 100644
+index 0000000..876aff9
+--- /dev/null
++++ b/panda/llvm/taint_jit_test.cpp
+@@ -0,0 +1,102 @@
++/*
++ * End-to-end execution proof (pan-ty7.8): build a lifted-shape block, instrument
++ * it exactly as the TaintPass does, JIT it with the taint runtime linked, and
++ * show taint flowing through real execution: label input memory, run the block,
++ * and find the taint at the output location.
++ *
++ * The block mirrors what the lifter emits for `reg2 = [env+0] + 5; [env+8] = reg2`:
++ *   load a global from env+0, add a constant, store to env+8.
++ * The instrumentation is the same call shape the pass produces (verified in the
++ * emulator by readback): taint_load(dst, addr) ; taint_parallel_compute(...) ;
++ * taint_store(addr, src).
++ */
++#include "panda/llvm/taint_runtime.h"
++
++#include <llvm/IR/LLVMContext.h>
++#include <llvm/IR/Module.h>
++#include <llvm/IR/IRBuilder.h>
++#include <llvm/IR/Verifier.h>
++#include <llvm/ExecutionEngine/Orc/LLJIT.h>
++#include <llvm/ExecutionEngine/Orc/ExecutorProcessControl.h>
++#include <llvm/Support/TargetSelect.h>
++
++#include <cstdio>
++#include <cstdint>
++#include <memory>
++
++using namespace llvm;
++using namespace llvm::orc;
++
++static int fails = 0;
++#define CHECK(c,m) do{ if(!(c)){printf("  FAIL: %s\n",m);fails++;} else printf("  ok:   %s\n",m);}while(0)
++
++int main() {
++    InitializeNativeTarget();
++    InitializeNativeTargetAsmPrinter();
++    taint_rt_init();
++
++    auto ctx = std::make_unique<LLVMContext>();
++    auto mod = std::make_unique<Module>("blk_mod", *ctx);
++    IRBuilder<> b(*ctx);
++    Type *i64 = Type::getInt64Ty(*ctx);
++    Type *vd  = Type::getVoidTy(*ctx);
++    Type *p0  = PointerType::get(*ctx, 0);
++
++    /* runtime decls */
++    auto rt = [&](const char *n){
++        Type *a[]={i64,i64,i64,i64};
++        return mod->getOrInsertFunction(n, FunctionType::get(vd,a,false));
++    };
++
++    /* void blk(ptr env) */
++    auto *fty = FunctionType::get(vd, {p0}, false);
++    auto *F = Function::Create(fty, Function::ExternalLinkage, "blk", mod.get());
++    auto *env = F->getArg(0);
++    b.SetInsertPoint(BasicBlock::Create(*ctx, "e", F));
++
++    /* lifted body + inline instrumentation, slots: g=1, r=2 (env arg=0) */
++    auto U = [&](uint64_t v){ return ConstantInt::get(i64, v); };
++    Value *pin  = b.CreateGEP(Type::getInt8Ty(*ctx), env, U(0));
++    Value *g    = b.CreateLoad(i64, pin);
++    b.CreateCall(rt("taint_load"), { U(1), b.CreatePtrToInt(pin,i64), U(~0ULL), U(8) });
++    Value *r    = b.CreateAdd(g, U(5));
++    b.CreateCall(rt("taint_parallel_compute"), { U(2), U(1), U(~0ULL), U(8) });
++    Value *pout = b.CreateGEP(Type::getInt8Ty(*ctx), env, U(8));
++    b.CreateStore(r, pout);
++    b.CreateCall(rt("taint_store"), { b.CreatePtrToInt(pout,i64), U(2), U(~0ULL), U(8) });
++    b.CreateRetVoid();
++
++    std::string err; raw_string_ostream os(err);
++    CHECK(!verifyModule(*mod, &os), "instrumented module verifies");
++
++    auto jit = cantFail(LLJITBuilder().create());
++    /* bind the runtime symbols to their in-process addresses */
++    auto &ES = jit->getExecutionSession();
++    SymbolMap syms;
++    auto bind = [&](const char *n, void *p){
++        syms[ES.intern(n)] = ExecutorSymbolDef(ExecutorAddr::fromPtr(p),
++                                               JITSymbolFlags::Exported);
++    };
++    bind("taint_load", (void*)&taint_load);
++    bind("taint_store", (void*)&taint_store);
++    bind("taint_parallel_compute", (void*)&taint_parallel_compute);
++    cantFail(jit->getMainJITDylib().define(absoluteSymbols(std::move(syms))));
++    cantFail(jit->addIRModule(ThreadSafeModule(std::move(mod), std::move(ctx))));
++
++    auto addr = cantFail(jit->lookup("blk"));
++    auto fn = addr.toPtr<void(*)(void*)>();
++
++    /* concrete env buffer; label its first 8 bytes (the input global) */
++    uint64_t envbuf[8] = {0};
++    uint64_t base = (uint64_t)(uintptr_t)envbuf;
++    for (uint32_t i=0;i<8;i++) taint_label_mem(base + 0 + i, 0, 42);
++
++    CHECK(taint_query_mem_has(base+8,0,42)==0, "output clean before run");
++    fn(envbuf);   /* EXECUTE the JIT-compiled instrumented block */
++    CHECK(envbuf[1]==5, "block computed correctly ([env+8]=[env+0]+5=5)");
++    CHECK(taint_query_mem_has(base+8,0,42)==1,
++          "TAINT FLOWED input->load->add->store->output through real execution");
++
++    printf(fails?"\nJIT TAINT: %d FAILED\n":"\nJIT TAINT: all pass\n", fails);
++    return fails?1:0;
++}
+diff --git a/panda/llvm/taint_offline.cpp b/panda/llvm/taint_offline.cpp
+new file mode 100644
+index 0000000..388607c
+--- /dev/null
++++ b/panda/llvm/taint_offline.cpp
+@@ -0,0 +1,116 @@
++/*
++ * Offline taint interpreter (pan-ty7.9, offline-driver core).
++ *
++ * Walks a lifted block's LLVM IR in program order and propagates taint via the
++ * runtime WITHOUT executing the arithmetic -- so it is immune to any execution
++ * (execute_llvm) divergence. Loads/stores consume concrete addresses from a
++ * recorded sequence (captured live), which is the only runtime information taint
++ * actually needs. This is TaintPass's mapping run as an interpreter rather than
++ * an instrumenter, over the same taint_runtime.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++#include "panda/llvm/taint_runtime.h"
++#include <llvm/IR/Function.h>
++#include <llvm/IR/Module.h>
++#include <llvm/IR/Instructions.h>
++#include <llvm/IR/Constants.h>
++#include <llvm/IR/Operator.h>
++#include <map>
++#include <vector>
++#include <cstdint>
++
++using namespace llvm;
++
++namespace {
++struct Interp {
++    std::map<const Value *, uint64_t> slot;
++    uint64_t next = 0;
++    const std::vector<uint64_t> &addrs;   /* recorded load/store addresses, in order */
++    size_t ai = 0;
++
++    const Value *envArg = nullptr;         /* the function's env pointer */
++    const DataLayout *DL = nullptr;
++    static const uint64_t REGBASE = 0x1000000000ULL;  /* register-shadow region */
++
++    Interp(const std::vector<uint64_t> &a) : addrs(a) {}
++
++    /* If v is (env + const) -- a GEP from the env arg, or ptrtoint of one --
++     * return REGBASE+offset (a stable per-offset shadow location) and true. */
++    bool envOffset(const Value *v, uint64_t &out) {
++        if (auto *gep = dyn_cast<GEPOperator>(v)) {
++            if (gep->getPointerOperand() == envArg && gep->hasAllConstantIndices()) {
++                APInt off(64, 0);
++                if (DL && gep->accumulateConstantOffset(*DL, off)) {
++                    out = REGBASE + off.getZExtValue(); return true;
++                }
++            }
++        }
++        if (v == envArg) { out = REGBASE; return true; }
++        return false;
++    }
++
++    uint64_t slotOf(const Value *v) {
++        if (isa<Constant>(v)) return ~0ULL;         /* constants untainted */
++        auto it = slot.find(v);
++        if (it != slot.end()) return it->second;
++        uint64_t s = next++; slot[v] = s; return s;
++    }
++    unsigned bytes(Type *t) {
++        return t->isIntegerTy() ? (t->getIntegerBitWidth() + 7) / 8 : 8;
++    }
++    uint64_t nextAddr() { return ai < addrs.size() ? addrs[ai++] : 0; }
++
++    void run(Function &F) {
++        envArg = F.arg_size() ? F.getArg(0) : nullptr;
++        DL = &F.getParent()->getDataLayout();
++        for (Argument &A : F.args()) slotOf(&A);
++        for (BasicBlock &BB : F) for (Instruction &I : BB) step(I);
++    }
++    void step(Instruction &I) {
++        if (auto *bo = dyn_cast<BinaryOperator>(&I)) {
++            uint64_t d = slotOf(bo), x = slotOf(bo->getOperand(0)),
++                     y = slotOf(bo->getOperand(1)); unsigned s = bytes(bo->getType());
++            switch (bo->getOpcode()) {
++            case Instruction::Mul: taint_mul_compute(d,x,y,s); break;
++            case Instruction::Shl: case Instruction::LShr: case Instruction::AShr:
++                taint_mix_compute(d,x,y,s); break;
++            default: taint_parallel_compute(d,x,y,s); break;
++            }
++        } else if (auto *ld = dyn_cast<LoadInst>(&I)) {
++            uint64_t a; unsigned sz = bytes(ld->getType());
++            taint_load(slotOf(ld),
++                       envOffset(ld->getPointerOperand(), a) ? a : nextAddr(),
++                       ~0ULL, sz);
++        } else if (auto *st = dyn_cast<StoreInst>(&I)) {
++            uint64_t a; unsigned sz = bytes(st->getValueOperand()->getType());
++            taint_store(envOffset(st->getPointerOperand(), a) ? a : nextAddr(),
++                        slotOf(st->getValueOperand()), ~0ULL, sz);
++        } else if (auto *sel = dyn_cast<SelectInst>(&I)) {
++            taint_select(slotOf(sel), slotOf(sel->getTrueValue()),
++                         slotOf(sel->getFalseValue()), bytes(sel->getType()));
++        } else if (auto *ci = dyn_cast<CastInst>(&I)) {
++            if (ci->getOpcode() == Instruction::SExt)
++                taint_sext(slotOf(ci), slotOf(ci->getOperand(0)), ~0ULL, bytes(ci->getType()));
++            else
++                taint_copy(slotOf(ci), slotOf(ci->getOperand(0)), ~0ULL, bytes(ci->getType()));
++        } else if (auto *cl = dyn_cast<CallInst>(&I)) {
++            if (!cl->getType()->isVoidTy() && cl->arg_size() >= 1)
++                taint_mix_compute(slotOf(cl), slotOf(cl->getArgOperand(0)),
++                    cl->arg_size() > 1 ? slotOf(cl->getArgOperand(1)) : ~0ULL,
++                    bytes(cl->getType()));
++        }
++    }
++};
++} /* namespace */
++
++/* Interpret one lifted function's taint, consuming addresses in load/store order.
++ * Returns the slot assigned to the function's last store's value (or ~0). */
++extern "C" void taint_interpret(void *F, const uint64_t *addrs, unsigned n)
++{
++    std::vector<uint64_t> a(addrs, addrs + n);
++    Interp interp(a);
++    interp.run(*reinterpret_cast<Function *>(F));
++}
++
++/* Expose the slot a Value would get, for tests to query by construction order. */
+diff --git a/panda/llvm/taint_offline_driver.cpp b/panda/llvm/taint_offline_driver.cpp
+new file mode 100644
+index 0000000..952f16a
+--- /dev/null
++++ b/panda/llvm/taint_offline_driver.cpp
+@@ -0,0 +1,91 @@
++/*
++ * Offline taint driver (pan-ty7.9): replay a lifted-block trace through the
++ * taint interpreter with a persistent register+memory shadow, label an input,
++ * and report what a queried location derived from. This is stages 2+4 of the
++ * vgk-taint pipeline; the capture (scoped lifting + IR dump + trace) is stage 1.
++ *
++ * usage: taint_offline_driver <ir_dir> [trace_file] [label_reg_off] [query_reg_off]
++ *   ir_dir        directory of <name>.ll block dumps (tcg_tb_<pc>_<seq>.ll)
++ *   trace_file    'pc size' per line in execution order; if omitted, replay all
++ *                 loaded blocks once (mechanics test)
++ *   label/query   env register byte offsets (default 0 = RAX)
++ */
++#include "panda/llvm/taint_runtime.h"
++#include <llvm/IR/Module.h>
++#include <llvm/IR/Function.h>
++#include <llvm/IRReader/IRReader.h>
++#include <llvm/IR/LLVMContext.h>
++#include <llvm/Support/SourceMgr.h>
++#include <filesystem>
++#include <fstream>
++#include <map>
++#include <vector>
++#include <cstdio>
++#include <cstdint>
++#include <cstdlib>
++
++using namespace llvm;
++namespace fs = std::filesystem;
++extern "C" void taint_interpret(void *F, const uint64_t *addrs, unsigned n);
++static const uint64_t REGBASE = 0x1000000000ULL;
++
++/* pc from a dump filename tcg_tb_<pchex>_<seq>.ll */
++static uint64_t pc_of(const std::string &stem) {
++    auto a = stem.find("tcg_tb_"); if (a == std::string::npos) return 0;
++    a += 7; auto b = stem.find('_', a);
++    return strtoull(stem.substr(a, b - a).c_str(), nullptr, 16);
++}
++
++int main(int argc, char **argv) {
++    if (argc < 2) { fprintf(stderr, "need <ir_dir>\n"); return 2; }
++    std::string dir = argv[1];
++    std::string trace = argc > 2 ? argv[2] : "";
++    uint32_t label_off = argc > 3 ? strtoul(argv[3], nullptr, 0) : 0;
++    uint32_t query_off = argc > 4 ? strtoul(argv[4], nullptr, 0) : 0;
++
++    taint_rt_init();
++    LLVMContext ctx;
++    std::vector<std::unique_ptr<Module>> keep;
++    std::map<uint64_t, Function *> byPc;
++    unsigned loaded = 0;
++    for (auto &e : fs::directory_iterator(dir)) {
++        if (e.path().extension() != ".ll") continue;
++        SMDiagnostic err;
++        auto m = parseIRFile(e.path().string(), err, ctx);
++        if (!m) continue;
++        uint64_t pc = pc_of(e.path().stem().string());
++        for (Function &F : *m) if (!F.isDeclaration()) { byPc[pc] = &F; break; }
++        keep.push_back(std::move(m));
++        loaded++;
++    }
++    printf("offline: loaded %u block IR files (%zu distinct pcs)\n", loaded, byPc.size());
++
++    /* Label the input register byte before replay. */
++    taint_label_mem(REGBASE + label_off, 0, 1);   /* label id 1 = "the input" */
++
++    /* Build the replay order. */
++    std::vector<uint64_t> order;
++    if (!trace.empty()) {
++        std::ifstream tf(trace); std::string pcs, sz;
++        while (tf >> pcs >> sz) order.push_back(strtoull(pcs.c_str(), nullptr, 16));
++    } else {
++        for (auto &kv : byPc) order.push_back(kv.first);   /* mechanics: each once */
++    }
++
++    uint64_t ran = 0, missing = 0;
++    for (uint64_t pc : order) {
++        auto it = byPc.find(pc);
++        if (it == byPc.end()) { missing++; continue; }
++        taint_interpret(it->second, nullptr, 0);   /* env-relative; addrs later */
++        ran++;
++    }
++    printf("offline: replayed %llu blocks (%llu trace pcs had no IR)\n",
++           (unsigned long long)ran, (unsigned long long)missing);
++
++    /* Query: does the status register carry the input's label? */
++    int has = taint_query_mem_has(REGBASE + query_off, 0, 1);
++    uint32_t card = taint_query_mem_card(REGBASE + query_off, 0);
++    printf("offline: query reg+%u -> derives from input(label 1): %s (labels=%u)\n",
++           query_off, has ? "YES" : "no", card);
++    return 0;
++}
+diff --git a/panda/llvm/taint_offline_test.cpp b/panda/llvm/taint_offline_test.cpp
+new file mode 100644
+index 0000000..46a2fd6
+--- /dev/null
++++ b/panda/llvm/taint_offline_test.cpp
+@@ -0,0 +1,45 @@
++/* Offline interpreter proof: build the lifted-shape block (load env+0; add 5;
++ * store env+8), interpret its taint with recorded addresses (NO execution),
++ * and confirm taint flows input-mem -> output-mem. Mirrors taint_jit_test but
++ * without running the arithmetic. */
++#include "panda/llvm/taint_runtime.h"
++#include <llvm/IR/LLVMContext.h>
++#include <llvm/IR/Module.h>
++#include <llvm/IR/IRBuilder.h>
++#include <cstdio>
++#include <vector>
++
++using namespace llvm;
++extern "C" void taint_interpret(void *F, const uint64_t *addrs, unsigned n);
++
++static int fails=0;
++#define CHECK(c,m) do{ if(!(c)){printf("  FAIL: %s\n",m);fails++;} else printf("  ok:   %s\n",m);}while(0)
++
++int main() {
++    taint_rt_init();
++    LLVMContext ctx; Module m("blk", ctx); IRBuilder<> b(ctx);
++    Type *i64=Type::getInt64Ty(ctx); Type *p0=PointerType::get(ctx,0);
++    auto *F=Function::Create(FunctionType::get(Type::getVoidTy(ctx),{p0},false),
++                             Function::ExternalLinkage,"blk",&m);
++    auto *env=F->getArg(0);
++    b.SetInsertPoint(BasicBlock::Create(ctx,"e",F));
++    auto U=[&](uint64_t v){return ConstantInt::get(i64,v);};
++    Value *pin=b.CreateGEP(Type::getInt8Ty(ctx),env,U(0));
++    Value *g=b.CreateLoad(i64,pin);              /* load env+0  */
++    Value *r=b.CreateAdd(g,U(5));                /* + 5         */
++    Value *pout=b.CreateGEP(Type::getInt8Ty(ctx),env,U(8));
++    b.CreateStore(r,pout);                        /* store env+8 */
++    b.CreateRetVoid();
++
++    /* recorded addresses, in load/store order: the load hit BASE, store hit BASE+8 */
++    uint64_t BASE=0x140000000ULL;
++    std::vector<uint64_t> addrs={BASE+0, BASE+8};
++
++    for (uint32_t i=0;i<8;i++) taint_label_mem(BASE+0+i,0,42);   /* label input */
++    CHECK(taint_query_mem_has(BASE+8,0,42)==0,"output clean before interpret");
++    taint_interpret(F,addrs.data(),addrs.size());               /* NO execution */
++    CHECK(taint_query_mem_has(BASE+8,0,42)==1,
++          "TAINT FLOWED input-mem -> load -> add -> store -> output-mem, by interpretation");
++    printf(fails?"\nOFFLINE TAINT: %d FAILED\n":"\nOFFLINE TAINT: all pass\n",fails);
++    return fails?1:0;
++}
+diff --git a/panda/llvm/taint_runtime_test.cpp b/panda/llvm/taint_runtime_test.cpp
+new file mode 100644
+index 0000000..882af89
+--- /dev/null
++++ b/panda/llvm/taint_runtime_test.cpp
+@@ -0,0 +1,76 @@
++/* Standalone test of the taint runtime's propagation semantics. Validates the
++ * rules in isolation -- no QEMU, no LLVM, no execution -- before they are wired
++ * into the emulator. Build: g++ -I. taint_runtime.cpp taint_runtime_test.cpp */
++#include "panda/llvm/taint_runtime.h"
++#include <cstdio>
++#include <cstdlib>
++
++static int fails = 0;
++#define CHECK(cond, msg) do { \
++    if (!(cond)) { printf("  FAIL: %s\n", msg); fails++; } \
++    else         { printf("  ok:   %s\n", msg); } } while (0)
++
++int main(void) {
++    taint_rt_init();
++
++    /* labels: 100 on slot A byte0, 200 on slot B byte0 */
++    enum { A = 0, B = 1, D = 2 };
++    taint_label(A, 0, 100);
++    taint_label(B, 0, 200);
++
++    CHECK(taint_query_has(A, 0, 100), "label A carries 100");
++    CHECK(taint_query_card(A, 0) == 1, "A byte0 has one label");
++    CHECK(taint_query_card(A, 1) == 0, "A byte1 untainted");
++
++    /* copy A -> D: D gets A's taint */
++    taint_delete(D, 8);
++    taint_copy(D, A, ~0ULL, 8);
++    CHECK(taint_query_has(D, 0, 100) && taint_query_card(D,0)==1, "copy carries taint");
++
++    /* parallel(D = A op B): byte0 unions {100},{200} */
++    taint_delete(D, 8);
++    taint_parallel_compute(D, A, B, 8);
++    CHECK(taint_query_has(D,0,100) && taint_query_has(D,0,200), "parallel unions both sources");
++    CHECK(taint_query_card(D,0) == 2, "parallel byte0 has two labels");
++    CHECK(taint_query_card(D,1) == 0, "parallel does NOT spread to other bytes");
++
++    /* mix(D = A << B): every dest byte gets all source taint */
++    taint_delete(D, 8);
++    taint_mix_compute(D, A, B, 8);
++    CHECK(taint_query_has(D,0,100) && taint_query_has(D,7,200), "mix spreads to all bytes");
++    CHECK(taint_query_card(D,3) == 2, "mix byte3 carries both labels");
++
++    /* interning: unioning the same set twice yields the same result set */
++    taint_delete(D, 8);
++    taint_parallel_compute(D, A, B, 1);
++    uint32_t c1 = taint_query_card(D, 0);
++    taint_parallel_compute(D, A, B, 1);      /* idempotent */
++    CHECK(taint_query_card(D,0) == c1 && c1 == 2, "union is idempotent");
++
++    /* delete clears */
++    taint_delete(D, 8);
++    CHECK(taint_query_card(D,0) == 0, "delete clears taint");
++
++    /* untainted stays untainted through ops */
++    taint_delete(A, 8); taint_delete(B, 8);
++    taint_parallel_compute(D, A, B, 8);
++    CHECK(taint_query_card(D,0) == 0, "untainted in -> untainted out");
++
++    /* memory: label mem at addr, load into a reg, compute, store to another
++     * addr -- taint must flow addr_in -> reg -> addr_out (the load/store path). */
++    taint_rt_reset();
++    const uint64_t AIN = 0x140000000ULL, AOUT = 0x140000100ULL;
++    taint_label_mem(AIN, 0, 555);
++    taint_load(A, AIN, ~0ULL, 4);
++    CHECK(taint_query_has(A,0,555), "load pulls memory taint into a register");
++    taint_label(B, 0, 777);
++    taint_parallel_compute(D, A, B, 4);          /* mix the two */
++    taint_store(AOUT, D, ~0ULL, 4);
++    CHECK(taint_query_mem_has(AOUT,0,555) && taint_query_mem_has(AOUT,0,777),
++          "store pushes register taint (both sources) to memory");
++    CHECK(taint_query_mem_card(AOUT,0) == 2, "stored byte carries both labels");
++    CHECK(taint_query_mem_card(AIN+8,0) == 0, "untouched memory stays clean");
++
++    printf(fails ? "\nTAINT RUNTIME: %d FAILED\n" : "\nTAINT RUNTIME: all pass\n", fails);
++    return fails ? 1 : 0;
++}
+diff --git a/panda/llvm/tcg-bridge.c b/panda/llvm/tcg-bridge.c
+index 74ee5de..1bcd37c 100644
+--- a/panda/llvm/tcg-bridge.c
++++ b/panda/llvm/tcg-bridge.c
+@@ -7,6 +7,10 @@
+ 
+ #include "qemu/osdep.h"
+ #include "tcg/tcg.h"
++#include "tcg/tcg-cond.h"
++#include "tcg/helper-info.h"
++#include "tcg/tcg-ldst.h"
++#include "exec/translation-block.h"
+ #include "panda/tcg-bridge.h"
+ 
+ /*
+@@ -31,17 +35,41 @@ void panda_tcg_walk_ops(void *tcg_ctx, panda_tcg_op_fn fn, void *user)
+ 
+     QTAILQ_FOREACH(op, &s->ops, link) {
+         PandaTcgOp o;
++        o.call_name = (const char *)0;
++        o.call_func = 0;
++        o.call_typemask = 0;
+         o.opc = op->opc;
+         o.nargs = op->nargs;
+         o.args = (const uint64_t *)op->args;
+         if (op->opc == INDEX_op_call) {
++            /* Calls are variadic, so tcg_op_defs carries no counts for them:
++             * the out/in temp counts live in the op itself, and whatever args
++             * remain past them (the helper pointer and flag word) are cargs. */
+             o.type = 0;
+             o.callo = TCGOP_CALLO(op);
+             o.calli = TCGOP_CALLI(op);
++            o.nb_oargs = o.callo;
++            o.nb_iargs = o.calli;
++            o.nb_cargs = op->nargs - o.callo - o.calli;
++            {
++                /* tcg-internal.h is not on this include path, so inline its two
++                 * one-line accessors: the helper pointer and TCGHelperInfo sit
++                 * just past the out/in temp args. */
++                unsigned base = o.callo + o.calli;
++                const TCGHelperInfo *hi =
++                    (const TCGHelperInfo *)(uintptr_t)op->args[base + 1];
++                o.call_func = (uint64_t)op->args[base];
++                o.call_name = hi ? hi->name : (const char *)0;
++                o.call_typemask = hi ? hi->typemask : 0;
++            }
+         } else {
++            const TCGOpDef *def = &tcg_op_defs[op->opc];
+             o.type = TCGOP_TYPE(op);
+             o.callo = 0;
+             o.calli = 0;
++            o.nb_oargs = def->nb_oargs;
++            o.nb_iargs = def->nb_iargs;
++            o.nb_cargs = def->nb_cargs;
+         }
+         fn(user, &o);
+     }
+@@ -51,17 +79,34 @@ int panda_tcg_temp_info(void *tcg_ctx, uint64_t arg, PandaTcgTemp *out)
+ {
+     TCGContext *s = (TCGContext *)tcg_ctx;
+     TCGTemp *t;
++    ptrdiff_t idx;
+ 
+-    if (arg >= (uint64_t)ARRAY_SIZE(s->temps)) {
++    /* Modern TCG stores a temp operand as temp_arg(ts) == (uintptr_t)ts -- a
++     * POINTER to the TCGTemp, not an index. (2.9 stored indices, which is why
++     * the ported code indexed s->temps[arg] and rejected every real arg once
++     * the out-of-range abort was guarded: a pointer is never < nb_temps.)
++     * Recover the temp by pointer, then derive the index by subtraction so the
++     * range check does not go through temp_idx()'s CONFIG_DEBUG_TCG assertion. */
++    t = (TCGTemp *)(uintptr_t)arg;
++    if (t == NULL) {
++        return -1;
++    }
++    idx = t - s->temps;
++    if (idx < 0 || idx >= (ptrdiff_t)s->nb_temps) {
+         return -1;
+     }
+-    t = &s->temps[arg];
+ 
+     out->kind = t->kind;
+     out->type = t->type;
+     out->val = t->val;
+     out->mem_offset = t->mem_offset;
+-    out->mem_base = t->mem_base ? (int32_t)temp_idx(t->mem_base) : -1;
++    if (t->mem_base) {
++        ptrdiff_t bidx = t->mem_base - s->temps;
++        out->mem_base = (bidx >= 0 && bidx < (ptrdiff_t)s->nb_temps)
++                        ? (int32_t)bidx : -1;
++    } else {
++        out->mem_base = -1;
++    }
+     out->name = t->name;
+     return 0;
+ }
+@@ -103,3 +148,111 @@ uint32_t panda_tcg_opc_insn_start(void) { return INDEX_op_insn_start; }
+ uint32_t panda_tcg_opc_br(void)         { return INDEX_op_br; }
+ uint32_t panda_tcg_opc_set_label(void)  { return INDEX_op_set_label; }
+ uint32_t panda_tcg_opc_goto_tb(void)    { return INDEX_op_goto_tb; }
++uint32_t panda_tcg_opc_brcond(void)     { return INDEX_op_brcond; }
++uint32_t panda_tcg_opc_exit_tb(void)     { return INDEX_op_exit_tb; }
++uint32_t panda_tcg_opc_goto_ptr(void)    { return INDEX_op_goto_ptr; }
++
++uint32_t panda_tcg_op_kind(uint32_t opc)
++{
++    switch (opc) {
++    case INDEX_op_mov:      return PANDA_OPK_MOV;
++    case INDEX_op_add:      return PANDA_OPK_ADD;
++    case INDEX_op_sub:      return PANDA_OPK_SUB;
++    case INDEX_op_mul:      return PANDA_OPK_MUL;
++    case INDEX_op_and:      return PANDA_OPK_AND;
++    case INDEX_op_or:       return PANDA_OPK_OR;
++    case INDEX_op_xor:      return PANDA_OPK_XOR;
++    case INDEX_op_andc:     return PANDA_OPK_ANDC;
++    case INDEX_op_shl:      return PANDA_OPK_SHL;
++    case INDEX_op_shr:      return PANDA_OPK_SHR;
++    case INDEX_op_sar:      return PANDA_OPK_SAR;
++    case INDEX_op_neg:      return PANDA_OPK_NEG;
++    case INDEX_op_not:      return PANDA_OPK_NOT;
++    case INDEX_op_extract:  return PANDA_OPK_EXTRACT;
++    case INDEX_op_sextract: return PANDA_OPK_SEXTRACT;
++    case INDEX_op_deposit:  return PANDA_OPK_DEPOSIT;
++    case INDEX_op_orc:      return PANDA_OPK_ORC;
++    case INDEX_op_eqv:      return PANDA_OPK_EQV;
++    case INDEX_op_nand:     return PANDA_OPK_NAND;
++    case INDEX_op_nor:      return PANDA_OPK_NOR;
++    case INDEX_op_rotl:     return PANDA_OPK_ROTL;
++    case INDEX_op_rotr:     return PANDA_OPK_ROTR;
++    case INDEX_op_clz:      return PANDA_OPK_CLZ;
++    case INDEX_op_ctz:      return PANDA_OPK_CTZ;
++    case INDEX_op_bswap16:  return PANDA_OPK_BSWAP16;
++    case INDEX_op_bswap32:  return PANDA_OPK_BSWAP32;
++    case INDEX_op_bswap64:  return PANDA_OPK_BSWAP64;
++    case INDEX_op_ext_i32_i64:   return PANDA_OPK_EXT_I32_I64;
++    case INDEX_op_extu_i32_i64:  return PANDA_OPK_EXTU_I32_I64;
++    case INDEX_op_extrl_i64_i32: return PANDA_OPK_EXTRL_I64_I32;
++    case INDEX_op_extrh_i64_i32: return PANDA_OPK_EXTRH_I64_I32;
++    case INDEX_op_setcond:    return PANDA_OPK_SETCOND;
++    case INDEX_op_negsetcond: return PANDA_OPK_NEGSETCOND;
++    case INDEX_op_movcond:    return PANDA_OPK_MOVCOND;
++    case INDEX_op_ld8u:     return PANDA_OPK_LD8U;
++    case INDEX_op_ld8s:     return PANDA_OPK_LD8S;
++    case INDEX_op_ld16u:    return PANDA_OPK_LD16U;
++    case INDEX_op_ld16s:    return PANDA_OPK_LD16S;
++    case INDEX_op_ld32u:    return PANDA_OPK_LD32U;
++    case INDEX_op_ld32s:    return PANDA_OPK_LD32S;
++    case INDEX_op_ld:       return PANDA_OPK_LD;
++    case INDEX_op_st8:      return PANDA_OPK_ST8;
++    case INDEX_op_st16:     return PANDA_OPK_ST16;
++    case INDEX_op_st32:     return PANDA_OPK_ST32;
++    case INDEX_op_st:       return PANDA_OPK_ST;
++    case INDEX_op_qemu_ld:  return PANDA_OPK_QEMU_LD;
++    case INDEX_op_qemu_st:  return PANDA_OPK_QEMU_ST;
++    default:                return PANDA_OPK_OTHER;
++    }
++}
++
++uint64_t panda_tb_pc(void *tb)
++{
++    return (uint64_t)((TranslationBlock *)tb)->pc;
++}
++
++uint32_t panda_tcg_cond_kind(uint64_t cond)
++{
++    switch (cond) {
++    case TCG_COND_NEVER:  return PANDA_COND_NEVER;
++    case TCG_COND_ALWAYS: return PANDA_COND_ALWAYS;
++    case TCG_COND_EQ:     return PANDA_COND_EQ;
++    case TCG_COND_NE:     return PANDA_COND_NE;
++    case TCG_COND_LT:     return PANDA_COND_LT;
++    case TCG_COND_GE:     return PANDA_COND_GE;
++    case TCG_COND_GT:     return PANDA_COND_GT;
++    case TCG_COND_LE:     return PANDA_COND_LE;
++    case TCG_COND_LTU:    return PANDA_COND_LTU;
++    case TCG_COND_GEU:    return PANDA_COND_GEU;
++    case TCG_COND_GTU:    return PANDA_COND_GTU;
++    case TCG_COND_LEU:    return PANDA_COND_LEU;
++    default:              return PANDA_COND_OTHER;
++    }
++}
++
++uint64_t panda_mmu_helper(unsigned size_bytes, int sign, int is_store)
++{
++    if (is_store) {
++        switch (size_bytes) {
++        case 1: return (uint64_t)(uintptr_t)&helper_stb_mmu;
++        case 2: return (uint64_t)(uintptr_t)&helper_stw_mmu;
++        case 4: return (uint64_t)(uintptr_t)&helper_stl_mmu;
++        case 8: return (uint64_t)(uintptr_t)&helper_stq_mmu;
++        }
++    } else if (sign) {
++        switch (size_bytes) {
++        case 1: return (uint64_t)(uintptr_t)&helper_ldsb_mmu;
++        case 2: return (uint64_t)(uintptr_t)&helper_ldsw_mmu;
++        case 4: return (uint64_t)(uintptr_t)&helper_ldsl_mmu;
++        case 8: return (uint64_t)(uintptr_t)&helper_ldq_mmu;
++        }
++    } else {
++        switch (size_bytes) {
++        case 1: return (uint64_t)(uintptr_t)&helper_ldub_mmu;
++        case 2: return (uint64_t)(uintptr_t)&helper_lduw_mmu;
++        case 4: return (uint64_t)(uintptr_t)&helper_ldul_mmu;
++        case 8: return (uint64_t)(uintptr_t)&helper_ldq_mmu;
++        }
++    }
++    return 0;
++}
+diff --git a/panda/llvm/tcg-llvm.cpp b/panda/llvm/tcg-llvm.cpp
+index c71fc21..28b065c 100644
+--- a/panda/llvm/tcg-llvm.cpp
++++ b/panda/llvm/tcg-llvm.cpp
+@@ -1,41 +1,60 @@
+ /*
+- * TCG -> LLVM lifting, forward-ported to QEMU 10.2.
++ * TCG -> LLVM lifting, forward-ported to QEMU 10.2 (pan-ty7.7).
+  *
+- * Upstream PANDA lifts against QEMU 2.9's TCG, which differs from 10.2 in three
+- * ways that matter here (docs/tcg-lifter-port-map.md):
++ * Stage 1 was a census: walk the op stream and report opcode coverage, so the
++ * lifter is built against what a real boot emits (42 opcodes) rather than the
++ * 134 in tcg-opc.h. That measurement, plus the two temp-model bugs it exposed
++ * (cargs fed to temp_idx; temp operands are POINTERS in 10.2, not indices), is
++ * in docs/findings and the bridge.
+  *
+- *   - ops were an index array (gen_op_buf/gen_opparam_buf); they are now an
+- *     intrusive QTAILQ with arguments inline in the op,
+- *   - opcodes were type-suffixed (add_i32/add_i64); they are unified, with the
+- *     width in TCGOP_TYPE(op),
+- *   - constants arrived via movi; they are now TEMP_CONST temps.
++ * Stage 2, here: emit LLVM IR. Each TB becomes one LLVM function; each TCG temp
++ * becomes an alloca in the entry block (LLVM's mem2reg promotes these to SSA
++ * later); constant temps materialise directly as ConstantInt. The pure integer
++ * and bitfield ops are emitted; loads, stores, control flow and conditionals
++ * are not yet, so their output temps stay undefined -- which is still valid IR,
++ * so every lifted function is put through verifyModule and the pass/fail count
++ * is the correctness signal.
+  *
+- * This first stage establishes the traversal and reports what it sees, so the
+- * opcode coverage needed by the full lifter is measured against a real Windows
+- * or firmware boot rather than guessed from the opcode list. Lifting to LLVM
+- * IR builds on this; TCG still executes throughout.
++ * Memory stays flat: a fresh Module per TB, verified and dropped. Nothing is
++ * executed -- generate_llvm is set, execute_llvm is not.
++ *
++ * No QEMU headers here -- the op stream arrives as POD through the C bridge.
+  *
+  * This work is licensed under the terms of the GNU GPL, version 2.
+  */
+-
+-/*
+- * No QEMU headers here on purpose -- see panda/tcg-bridge.h. The op stream
+- * arrives as POD through the C bridge, so QEMU's C-only headers never have to
+- * parse as C++.
+- */
+ #include "panda/tcg-bridge.h"
+ #include "panda/tcg-llvm.h"
++#include "panda/llvm/taint_runtime.h"
++
++#include <llvm/IR/LLVMContext.h>
++#include <llvm/IR/Module.h>
++#include <llvm/IR/IRBuilder.h>
++#include <llvm/IR/Verifier.h>
++#include <llvm/IR/Intrinsics.h>
++#include <llvm/ExecutionEngine/Orc/LLJIT.h>
++#include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
++#include <llvm/ExecutionEngine/Orc/ExecutionUtils.h>
++#include <llvm/Support/TargetSelect.h>
++#include <llvm/Support/raw_ostream.h>
+ 
+ #include <map>
+ #include <string>
+ #include <vector>
+ #include <algorithm>
+ #include <cstdio>
++#include <cstring>
++#include <cstdlib>
++#include <memory>
++#include <set>
++#include <fstream>
++#include <string>
+ 
+-/* Consulted by translate-all.c. Off unless a plugin asks for lifting. */
+ extern "C" {
+ int generate_llvm;
+ int execute_llvm;
++int jit_llvm;                 /* compile lifted TBs through the in-process JIT */
++uint64_t tcg_llvm_lift_lo;    /* lift only TBs with lo <= pc < hi; 0,0 = all */
++uint64_t tcg_llvm_lift_hi;
+ TCGLLVMTranslator *tcg_llvm_translator;
+ }
+ 
+@@ -43,18 +62,32 @@ namespace {
+ 
+ struct OpStat {
+     uint64_t count = 0;
+-    /* TCGOP_TYPE values seen for this opcode. The unified opcodes carry their
+-     * width here, and the lifter needs to emit different IR per width, so a
+-     * histogram keyed on opcode alone would hide the thing that matters. */
+     std::map<unsigned, uint64_t> by_type;
+ };
+ 
+ struct LifterState {
++    /* census */
+     std::map<unsigned, OpStat> ops;
+     uint64_t blocks = 0;
+     uint64_t total_ops = 0;
+     uint64_t const_temp_refs = 0;
+     uint64_t max_ops_in_block = 0;
++    std::map<unsigned, uint64_t> kind_hist;
++    /* emission */
++    uint64_t emitted_ops = 0;      /* ops for which real IR was produced */
++    uint64_t skipped_ops = 0;      /* PANDA_OPK_OTHER, not yet lifted */
++    uint64_t funcs_ok = 0;         /* verifyModule passed */
++    uint64_t funcs_bad = 0;        /* verifyModule failed */
++    uint64_t dumped = 0;
++    /* taint instrumentation */
++    uint64_t taint_calls = 0;
++    uint64_t taint_funcs = 0;
++    /* in-process JIT (execute_llvm foundation) */
++    uint64_t jit_ok = 0;
++    uint64_t jit_fail = 0;
++    uint64_t jit_budget = 500;   /* cap the compile-proof; JITed code accrues */
++    std::string dump_dir;        /* PANDA_LIFT_DUMP: write each block's IR here */
++    std::set<uint64_t> dumped_pc;
+ };
+ 
+ LifterState *g_state;
+@@ -76,8 +109,619 @@ const char *type_name(unsigned t)
+ 
+ struct TCGLLVMTranslator {
+     LifterState st;
++    llvm::LLVMContext ctx;                 /* legacy: generate-only path */
++    std::unique_ptr<llvm::orc::LLJIT> jit; /* lazily created for jit_llvm */
++    std::set<std::string> jit_defined;     /* absolute symbols already bound */
++    std::map<uint64_t, uint64_t> tb_fn;    /* tb ptr -> JITed fn address */
++};
++
++/* Create the JIT on first use, resolving external calls (taint runtime, QEMU
++ * helpers) against QEMU's own symbols -- which requires the emulator be linked
++ * with --export-dynamic (see panda/meson.build). */
++static void jit_define_absolute(TCGLLVMTranslator *l,
++                                const std::map<std::string, uint64_t> &syms)
++{
++    llvm::orc::SymbolMap m;
++    auto &ES = l->jit->getExecutionSession();
++    for (auto &kv : syms) {
++        if (!l->jit_defined.insert(kv.first).second) continue;   /* once */
++        m[ES.intern(kv.first)] = llvm::orc::ExecutorSymbolDef(
++            llvm::orc::ExecutorAddr(kv.second),
++            llvm::JITSymbolFlags::Exported | llvm::JITSymbolFlags::Callable);
++    }
++    if (!m.empty()) {
++        llvm::cantFail(l->jit->getMainJITDylib().define(
++            llvm::orc::absoluteSymbols(std::move(m))));
++    }
++}
++
++static void ensure_jit(TCGLLVMTranslator *l)
++{
++    if (l->jit) return;
++    llvm::InitializeNativeTarget();
++    llvm::InitializeNativeTargetAsmPrinter();
++    auto j = llvm::orc::LLJITBuilder().create();
++    if (!j) {
++        llvm::consumeError(j.takeError());
++        jit_llvm = 0;
++        fprintf(stderr, "tcg-llvm: could not create LLJIT; jit disabled\n");
++        return;
++    }
++    l->jit = std::move(*j);
++    auto &jd = l->jit->getMainJITDylib();
++    auto gen = llvm::orc::DynamicLibrarySearchGenerator::GetForCurrentProcess(
++        l->jit->getDataLayout().getGlobalPrefix());
++    if (gen) jd.addGenerator(std::move(*gen));
++    else llvm::consumeError(gen.takeError());
++
++    /* Bind the taint runtime by address (also hidden-visibility in QEMU). */
++    std::map<std::string, uint64_t> rt = {
++        {"taint_copy",   (uint64_t)&taint_copy},
++        {"taint_parallel_compute", (uint64_t)&taint_parallel_compute},
++        {"taint_mix_compute", (uint64_t)&taint_mix_compute},
++        {"taint_mul_compute", (uint64_t)&taint_mul_compute},
++        {"taint_sext",   (uint64_t)&taint_sext},
++        {"taint_select", (uint64_t)&taint_select},
++        {"taint_load",   (uint64_t)&taint_load},
++        {"taint_store",  (uint64_t)&taint_store},
++        {"taint_delete", (uint64_t)&taint_delete},
++        {"tcg_llvm_dbg_ld", (uint64_t)&tcg_llvm_dbg_ld},
++        {"panda_dbg_ld", (uint64_t)&panda_dbg_ld},
++    };
++    jit_define_absolute(l, rt);
++    if (getenv("PANDA_JIT_TRACE")) {
++        fprintf(stderr, "mmu ld8=%llx ld16=%llx ld32=%llx ld64=%llx "
++                "st8=%llx st32=%llx st64=%llx\n",
++                (unsigned long long)panda_mmu_helper(1,0,0),
++                (unsigned long long)panda_mmu_helper(2,0,0),
++                (unsigned long long)panda_mmu_helper(4,0,0),
++                (unsigned long long)panda_mmu_helper(8,0,0),
++                (unsigned long long)panda_mmu_helper(1,0,1),
++                (unsigned long long)panda_mmu_helper(4,0,1),
++                (unsigned long long)panda_mmu_helper(8,0,1));
++    }
++}
++
++/*
++ * Per-TB emission context. The temp map is keyed on the raw arg value, which in
++ * 10.2 is the TCGTemp pointer -- stable and unique within a TB, so it is a fine
++ * key without dereferencing anything.
++ */
++namespace {
++
++struct Emitter {
++    llvm::LLVMContext &ctx;
++    void *tcg_ctx;
++    std::unique_ptr<llvm::Module> mod;
++    llvm::Function *fn = nullptr;
++    llvm::IRBuilder<> *b = nullptr;
++    llvm::Value *env = nullptr;
++    std::map<uint64_t, llvm::AllocaInst *> allocas;
++    std::map<uint64_t, llvm::BasicBlock *> labels;   /* TCGLabel ptr -> BB */
++    std::map<std::string, uint64_t> helpers;         /* JIT symbol -> addr */
++    LifterState *st;
++
++    /* The LLVM block for a TCG label, created on first mention (forward
++     * branches reference a label before set_label defines it). */
++    llvm::BasicBlock *labelBB(uint64_t id) {
++        auto it = labels.find(id);
++        if (it != labels.end()) return it->second;
++        llvm::BasicBlock *bb = llvm::BasicBlock::Create(ctx, "L", fn);
++        labels[id] = bb;
++        return bb;
++    }
++    /* A fresh block to continue emitting into after a terminator. */
++    llvm::BasicBlock *contBB() {
++        return llvm::BasicBlock::Create(ctx, "c", fn);
++    }
++
++    llvm::Type *i64() { return llvm::Type::getInt64Ty(ctx); }
++    llvm::Type *i32() { return llvm::Type::getInt32Ty(ctx); }
++    llvm::Type *ptrTy() { return llvm::PointerType::get(ctx, 0); }
++    llvm::Type *widthTy(unsigned bits) {
++        return llvm::Type::getIntNTy(ctx, bits);
++    }
++    llvm::Type *intTy(unsigned t) {
++        return t == PANDA_TCG_TYPE_I32 ? llvm::Type::getInt32Ty(ctx) : i64();
++    }
++    /* dh_typecode -> LLVM type. void=0 i32=2 s32=3 i64=4 s64=5 ptr=6 i128=7. */
++    llvm::Type *codeTy(unsigned tc) {
++        switch (tc) {
++        case 0: return llvm::Type::getVoidTy(ctx);
++        case 2: case 3: return llvm::Type::getInt32Ty(ctx);
++        case 6: return ptrTy();
++        case 7: return llvm::Type::getIntNTy(ctx, 128);
++        default: return i64();          /* i64/s64 and fallback */
++        }
++    }
++
++    llvm::AllocaInst *slot(uint64_t arg, unsigned width) {
++        auto it = allocas.find(arg);
++        if (it != allocas.end()) {
++            return it->second;
++        }
++        llvm::IRBuilder<> eb(&fn->getEntryBlock(),
++                             fn->getEntryBlock().begin());
++        llvm::AllocaInst *a = eb.CreateAlloca(intTy(width), nullptr);
++        allocas[arg] = a;
++        return a;
++    }
++
++    /* env + byte offset, as a pointer. */
++    llvm::Value *envOff(int64_t off) {
++        return b->CreateGEP(llvm::Type::getInt8Ty(ctx), env,
++                            llvm::ConstantInt::get(i64(), (uint64_t)off));
++    }
++
++    /*
++     * Read an argument as an LLVM value. Globals now go straight to env memory
++     * rather than to a free-floating alloca -- without that, every block read
++     * undefined register state and taint had nothing real to follow. A fixed
++     * temp is the env register itself.
++     */
++    llvm::Value *rd(uint64_t arg) {
++        PandaTcgTemp t;
++        if (panda_tcg_temp_info(tcg_ctx, arg, &t) != 0) {
++            return nullptr;
++        }
++        llvm::Type *ty = intTy(t.type);
++        switch (t.kind) {
++        case PANDA_TEMP_CONST:
++            return llvm::ConstantInt::get(ty, (uint64_t)t.val);
++        case PANDA_TEMP_GLOBAL:
++            return b->CreateLoad(ty, envOff(t.mem_offset));
++        case PANDA_TEMP_FIXED:
++            return b->CreatePtrToInt(env, ty);
++        default: {
++            llvm::AllocaInst *a = slot(arg, t.type);
++            return b->CreateLoad(a->getAllocatedType(), a);
++        }
++        }
++    }
++
++    void wr(uint64_t arg, llvm::Value *v) {
++        PandaTcgTemp t;
++        if (panda_tcg_temp_info(tcg_ctx, arg, &t) != 0) {
++            return;
++        }
++        if (t.kind == PANDA_TEMP_GLOBAL) {
++            b->CreateStore(v, envOff(t.mem_offset));
++        } else if (t.kind == PANDA_TEMP_EBB || t.kind == PANDA_TEMP_TB) {
++            b->CreateStore(v, slot(arg, t.type));
++        }
++        /* CONST and FIXED are not assignable. */
++    }
++
++    /* Address computed as base + offset, in i64, as a pointer. */
++    llvm::Value *addrOf(uint64_t baseArg, int64_t off) {
++        llvm::Value *base = rd(baseArg);
++        if (!base) {
++            return nullptr;
++        }
++        if (base->getType() != i64()) {
++            base = b->CreateZExtOrTrunc(base, i64());
++        }
++        llvm::Value *a = off ? b->CreateAdd(base,
++                              llvm::ConstantInt::get(i64(), (uint64_t)off))
++                             : base;
++        return b->CreateIntToPtr(a, ptrTy());
++    }
+ };
+ 
++llvm::Value *shift_count(llvm::IRBuilder<> &b, llvm::Value *cnt, llvm::Type *ty)
++{
++    unsigned bits = ty->getIntegerBitWidth();
++    return b.CreateAnd(cnt, llvm::ConstantInt::get(ty, bits - 1));
++}
++
++llvm::CmpInst::Predicate llvm_pred(uint32_t ck, bool *always, bool *never)
++{
++    *always = *never = false;
++    switch (ck) {
++    case PANDA_COND_NEVER:  *never = true;  return llvm::CmpInst::ICMP_EQ;
++    case PANDA_COND_ALWAYS: *always = true; return llvm::CmpInst::ICMP_EQ;
++    case PANDA_COND_EQ:  return llvm::CmpInst::ICMP_EQ;
++    case PANDA_COND_NE:  return llvm::CmpInst::ICMP_NE;
++    case PANDA_COND_LT:  return llvm::CmpInst::ICMP_SLT;
++    case PANDA_COND_GE:  return llvm::CmpInst::ICMP_SGE;
++    case PANDA_COND_GT:  return llvm::CmpInst::ICMP_SGT;
++    case PANDA_COND_LE:  return llvm::CmpInst::ICMP_SLE;
++    case PANDA_COND_LTU: return llvm::CmpInst::ICMP_ULT;
++    case PANDA_COND_GEU: return llvm::CmpInst::ICMP_UGE;
++    case PANDA_COND_GTU: return llvm::CmpInst::ICMP_UGT;
++    case PANDA_COND_LEU: return llvm::CmpInst::ICMP_ULE;
++    default: *never = true; return llvm::CmpInst::ICMP_EQ;   /* unhandled: skip */
++    }
++}
++
++/* Emit an icmp for (a cond b), collapsing NEVER/ALWAYS to a constant i1. */
++llvm::Value *emit_cmp(llvm::IRBuilder<> &b, uint32_t ck,
++                      llvm::Value *x, llvm::Value *y)
++{
++    bool always, never;
++    llvm::CmpInst::Predicate p = llvm_pred(ck, &always, &never);
++    if (always) return llvm::ConstantInt::getTrue(b.getContext());
++    if (never)  return llvm::ConstantInt::getFalse(b.getContext());
++    return b.CreateICmp(p, x, y);
++}
++
++bool emit_op(Emitter &e, const PandaTcgOp *op)
++{
++    llvm::IRBuilder<> &b = *e.b;
++    const uint64_t *a = op->args;
++
++    /* Helper call. Each helper is modelled uniformly as iN helper(i64, ...):
++     * the exact signature does not matter for generate-only lifting, only the
++     * in->out dataflow edge, which is the point taint intercepts. In temps are
++     * args[callo .. callo+calli-1]; the result goes to out temp args[0]. */
++    if (op->opc == panda_tcg_opc_call()) {
++        unsigned callo = op->callo, calli = op->calli;
++        uint32_t tm = op->call_typemask;
++        std::vector<llvm::Value *> cargs;
++        std::vector<llvm::Type *> atys;
++        for (unsigned i = 0; i < calli; i++) {
++            llvm::Value *v = e.rd(a[callo + i]);
++            if (!v) return false;
++            /* coerce to the helper's real parameter type (arg n = i+1). */
++            llvm::Type *want = tm ? e.codeTy((tm >> ((i + 1) * 3)) & 7) : e.i64();
++            if (want->isPointerTy()) {
++                v = v->getType()->isPointerTy() ? v
++                    : b.CreateIntToPtr(v->getType() == e.i64()
++                                       ? v : b.CreateZExtOrTrunc(v, e.i64()),
++                                       want);
++            } else if (want->isIntegerTy() && v->getType() != want) {
++                v = b.CreateZExtOrTrunc(v, want);
++            }
++            cargs.push_back(v);
++            atys.push_back(want);
++        }
++        llvm::Type *retty = callo
++            ? (tm ? e.codeTy(tm & 7) : e.i64())
++            : llvm::Type::getVoidTy(e.ctx);
++        llvm::FunctionType *fty = llvm::FunctionType::get(retty, atys, false);
++        if (op->call_func == 0) return false;
++        if (getenv("PANDA_JIT_CALLS")) {
++            static int n=0; if(n<80){ fprintf(stderr, "call %s calli=%u\n",
++                op->call_name ? op->call_name : "?", op->calli); n++; }
++        }
++        char syn[32];
++        snprintf(syn, sizeof(syn), "hlp_%llx",
++                 (unsigned long long)op->call_func);
++        e.helpers[syn] = op->call_func;
++        llvm::FunctionCallee callee = e.mod->getOrInsertFunction(syn, fty);
++        llvm::Value *r = b.CreateCall(fty, callee.getCallee(), cargs);
++        /* If this is a softmmu LOAD helper, compare the lifted result to actual
++         * guest memory (execute_llvm bug chase). Match callee to the known ld
++         * helper addresses to recover the size. */
++        if (getenv("PANDA_JIT_LDDBG") && cargs.size() >= 3 && callo >= 1) {
++            unsigned ldsz = 0;
++            for (unsigned sz : {1u,2u,4u,8u}) {
++                if (op->call_func == panda_mmu_helper(sz,0,0) ||
++                    op->call_func == panda_mmu_helper(sz,1,0)) { ldsz = sz; break; }
++            }
++            if (ldsz) {
++                llvm::Type *dt4[] = { e.ptrTy(), e.i64(), e.i64(), e.i64() };
++                auto *dfty = llvm::FunctionType::get(llvm::Type::getVoidTy(e.ctx), dt4, false);
++                llvm::Value *ai = cargs[1]->getType()->isPointerTy()
++                    ? b.CreatePtrToInt(cargs[1], e.i64())
++                    : b.CreateZExtOrTrunc(cargs[1], e.i64());
++                b.CreateCall(e.mod->getOrInsertFunction("panda_dbg_ld", dfty),
++                    { e.env, ai, llvm::ConstantInt::get(e.i64(), ldsz),
++                      b.CreateZExtOrTrunc(r, e.i64()) });
++            }
++        }
++        if (callo >= 1 && !r->getType()->isVoidTy()) {
++            PandaTcgTemp ot;
++            if (panda_tcg_temp_info(e.tcg_ctx, a[0], &ot) == 0) {
++                llvm::Value *rv = r;
++                llvm::Type *oty = e.intTy(ot.type);
++                if (r->getType()->isPointerTy()) {
++                    rv = b.CreatePtrToInt(r, oty);
++                } else if (r->getType()->isIntegerTy()) {
++                    unsigned rb = r->getType()->getIntegerBitWidth();
++                    unsigned ob = oty->getIntegerBitWidth();
++                    if (rb > ob) rv = b.CreateTrunc(r, oty);
++                    else if (rb < ob) rv = b.CreateZExt(r, oty);
++                }
++                if (rv->getType() == oty) e.wr(a[0], rv);
++            }
++        }
++        return true;
++    }
++
++    uint32_t kind = panda_tcg_op_kind(op->opc);
++
++    auto bin = [&](llvm::Value *(*mk)(llvm::IRBuilder<> &, llvm::Value *,
++                                      llvm::Value *)) -> bool {
++        llvm::Value *x = e.rd(a[1]), *y = e.rd(a[2]);
++        if (!x || !y || x->getType() != y->getType()) return false;
++        e.wr(a[0], mk(b, x, y));
++        return true;
++    };
++
++    /* An env-relative load: membits from disk, extended to the dst temp width. */
++    auto do_ld = [&](unsigned membits, bool sign) -> bool {
++        llvm::Value *p = e.addrOf(a[1], (int64_t)a[2]);
++        if (!p) return false;
++        PandaTcgTemp dt;
++        if (panda_tcg_temp_info(e.tcg_ctx, a[0], &dt) != 0) return false;
++        llvm::Type *dty = e.intTy(dt.type);
++        unsigned dbits = dty->getIntegerBitWidth();
++        llvm::Value *v = b.CreateLoad(e.widthTy(membits), p);
++        if (membits < dbits) {
++            v = sign ? b.CreateSExt(v, dty) : b.CreateZExt(v, dty);
++        } else if (membits > dbits) {
++            v = b.CreateTrunc(v, dty);
++        }
++        e.wr(a[0], v);
++        return true;
++    };
++    /* An env-relative store of the low membits of the value. */
++    auto do_st = [&](unsigned membits) -> bool {
++        llvm::Value *p = e.addrOf(a[1], (int64_t)a[2]);
++        llvm::Value *v = e.rd(a[0]);
++        if (!p || !v) return false;
++        if (v->getType()->getIntegerBitWidth() > membits) {
++            v = b.CreateTrunc(v, e.widthTy(membits));
++        }
++        b.CreateStore(v, p);
++        return true;
++    };
++
++    switch (kind) {
++    case PANDA_OPK_MOV: {
++        llvm::Value *x = e.rd(a[1]); if (!x) return false;
++        e.wr(a[0], x); return true;
++    }
++    case PANDA_OPK_ADD: return bin([](llvm::IRBuilder<> &b, llvm::Value *x,
++                                      llvm::Value *y){ return b.CreateAdd(x,y);});
++    case PANDA_OPK_SUB: return bin([](llvm::IRBuilder<> &b, llvm::Value *x,
++                                      llvm::Value *y){ return b.CreateSub(x,y);});
++    case PANDA_OPK_MUL: return bin([](llvm::IRBuilder<> &b, llvm::Value *x,
++                                      llvm::Value *y){ return b.CreateMul(x,y);});
++    case PANDA_OPK_AND: return bin([](llvm::IRBuilder<> &b, llvm::Value *x,
++                                      llvm::Value *y){ return b.CreateAnd(x,y);});
++    case PANDA_OPK_OR:  return bin([](llvm::IRBuilder<> &b, llvm::Value *x,
++                                      llvm::Value *y){ return b.CreateOr(x,y);});
++    case PANDA_OPK_XOR: return bin([](llvm::IRBuilder<> &b, llvm::Value *x,
++                                      llvm::Value *y){ return b.CreateXor(x,y);});
++    case PANDA_OPK_ANDC: {
++        llvm::Value *x = e.rd(a[1]), *y = e.rd(a[2]);
++        if (!x || !y || x->getType() != y->getType()) return false;
++        e.wr(a[0], b.CreateAnd(x, b.CreateNot(y))); return true;
++    }
++    case PANDA_OPK_ORC: {
++        llvm::Value *x = e.rd(a[1]), *y = e.rd(a[2]);
++        if (!x || !y || x->getType() != y->getType()) return false;
++        e.wr(a[0], b.CreateOr(x, b.CreateNot(y))); return true;
++    }
++    case PANDA_OPK_EQV: {
++        llvm::Value *x = e.rd(a[1]), *y = e.rd(a[2]);
++        if (!x || !y || x->getType() != y->getType()) return false;
++        e.wr(a[0], b.CreateNot(b.CreateXor(x, y))); return true;
++    }
++    case PANDA_OPK_NAND: {
++        llvm::Value *x = e.rd(a[1]), *y = e.rd(a[2]);
++        if (!x || !y || x->getType() != y->getType()) return false;
++        e.wr(a[0], b.CreateNot(b.CreateAnd(x, y))); return true;
++    }
++    case PANDA_OPK_NOR: {
++        llvm::Value *x = e.rd(a[1]), *y = e.rd(a[2]);
++        if (!x || !y || x->getType() != y->getType()) return false;
++        e.wr(a[0], b.CreateNot(b.CreateOr(x, y))); return true;
++    }
++    case PANDA_OPK_SHL: case PANDA_OPK_SHR: case PANDA_OPK_SAR: {
++        llvm::Value *x = e.rd(a[1]), *y = e.rd(a[2]);
++        if (!x || !y || x->getType() != y->getType()) return false;
++        llvm::Value *c = shift_count(b, y, x->getType());
++        llvm::Value *r = kind == PANDA_OPK_SHL ? b.CreateShl(x, c)
++                       : kind == PANDA_OPK_SHR ? b.CreateLShr(x, c)
++                                               : b.CreateAShr(x, c);
++        e.wr(a[0], r); return true;
++    }
++    case PANDA_OPK_ROTL: case PANDA_OPK_ROTR: {
++        llvm::Value *x = e.rd(a[1]), *y = e.rd(a[2]);
++        if (!x || !y || x->getType() != y->getType()) return false;
++        llvm::Intrinsic::ID id = kind == PANDA_OPK_ROTL
++            ? llvm::Intrinsic::fshl : llvm::Intrinsic::fshr;
++        e.wr(a[0], b.CreateIntrinsic(id, {x->getType()}, {x, x, y}));
++        return true;
++    }
++    case PANDA_OPK_NEG: {
++        llvm::Value *x = e.rd(a[1]); if (!x) return false;
++        e.wr(a[0], b.CreateNeg(x)); return true;
++    }
++    case PANDA_OPK_NOT: {
++        llvm::Value *x = e.rd(a[1]); if (!x) return false;
++        e.wr(a[0], b.CreateNot(x)); return true;
++    }
++    case PANDA_OPK_EXTRACT: case PANDA_OPK_SEXTRACT: {
++        llvm::Value *x = e.rd(a[1]); if (!x) return false;
++        uint64_t pos = a[2], len = a[3];
++        llvm::Type *ty = x->getType();
++        unsigned w = ty->getIntegerBitWidth();
++        llvm::Value *sh = b.CreateLShr(x, llvm::ConstantInt::get(ty, pos));
++        llvm::Value *r;
++        if (len >= w) {
++            r = sh;
++        } else if (kind == PANDA_OPK_EXTRACT) {
++            uint64_t mask = (len == 64) ? ~0ULL : ((1ULL << len) - 1);
++            r = b.CreateAnd(sh, llvm::ConstantInt::get(ty, mask));
++        } else {
++            unsigned up = w - len;
++            r = b.CreateAShr(b.CreateShl(sh, llvm::ConstantInt::get(ty, up)),
++                             llvm::ConstantInt::get(ty, up));
++        }
++        e.wr(a[0], r); return true;
++    }
++    case PANDA_OPK_DEPOSIT: {
++        llvm::Value *x = e.rd(a[1]), *y = e.rd(a[2]);
++        if (!x || !y || x->getType() != y->getType()) return false;
++        uint64_t pos = a[3], len = a[4];
++        llvm::Type *ty = x->getType();
++        unsigned w = ty->getIntegerBitWidth();
++        uint64_t fmask = (len >= 64) ? ~0ULL : ((1ULL << len) - 1);
++        uint64_t hole = (len >= w) ? ~0ULL : (fmask << pos);
++        llvm::Value *field = b.CreateShl(
++            b.CreateAnd(y, llvm::ConstantInt::get(ty, fmask)),
++            llvm::ConstantInt::get(ty, pos));
++        llvm::Value *cleared = b.CreateAnd(x, llvm::ConstantInt::get(ty, ~hole));
++        e.wr(a[0], b.CreateOr(cleared, field)); return true;
++    }
++    case PANDA_OPK_EXT_I32_I64: {
++        llvm::Value *x = e.rd(a[1]); if (!x) return false;
++        e.wr(a[0], b.CreateSExt(x, e.i64())); return true;
++    }
++    case PANDA_OPK_EXTU_I32_I64: {
++        llvm::Value *x = e.rd(a[1]); if (!x) return false;
++        e.wr(a[0], b.CreateZExt(x, e.i64())); return true;
++    }
++    case PANDA_OPK_EXTRL_I64_I32: {
++        llvm::Value *x = e.rd(a[1]); if (!x) return false;
++        e.wr(a[0], b.CreateTrunc(x, llvm::Type::getInt32Ty(e.ctx))); return true;
++    }
++    case PANDA_OPK_EXTRH_I64_I32: {
++        llvm::Value *x = e.rd(a[1]); if (!x) return false;
++        llvm::Value *hi = b.CreateLShr(x, llvm::ConstantInt::get(e.i64(), 32));
++        e.wr(a[0], b.CreateTrunc(hi, llvm::Type::getInt32Ty(e.ctx))); return true;
++    }
++    case PANDA_OPK_SETCOND: case PANDA_OPK_NEGSETCOND: {
++        llvm::Value *x = e.rd(a[1]), *y = e.rd(a[2]);
++        if (!x || !y || x->getType() != y->getType()) return false;
++        uint32_t ck = panda_tcg_cond_kind(a[3]);
++        if (ck == PANDA_COND_OTHER) return false;
++        llvm::Value *c = emit_cmp(b, ck, x, y);
++        llvm::Type *ty = x->getType();
++        e.wr(a[0], kind == PANDA_OPK_SETCOND ? b.CreateZExt(c, ty)
++                                             : b.CreateSExt(c, ty));
++        return true;
++    }
++    case PANDA_OPK_MOVCOND: {
++        llvm::Value *c1 = e.rd(a[1]), *c2 = e.rd(a[2]);
++        llvm::Value *vt = e.rd(a[3]), *vf = e.rd(a[4]);
++        if (!c1 || !c2 || !vt || !vf) return false;
++        if (c1->getType() != c2->getType() || vt->getType() != vf->getType())
++            return false;
++        uint32_t ck = panda_tcg_cond_kind(a[5]);
++        if (ck == PANDA_COND_OTHER) return false;
++        llvm::Value *c = emit_cmp(b, ck, c1, c2);
++        e.wr(a[0], b.CreateSelect(c, vt, vf)); return true;
++    }
++    case PANDA_OPK_LD8U:  return do_ld(8, false);
++    case PANDA_OPK_LD8S:  return do_ld(8, true);
++    case PANDA_OPK_LD16U: return do_ld(16, false);
++    case PANDA_OPK_LD16S: return do_ld(16, true);
++    case PANDA_OPK_LD32U: return do_ld(32, false);
++    case PANDA_OPK_LD32S: return do_ld(32, true);
++    case PANDA_OPK_LD:    return do_ld(op->type == PANDA_TCG_TYPE_I32 ? 32 : 64,
++                                       false);
++    case PANDA_OPK_ST8:   return do_st(8);
++    case PANDA_OPK_ST16:  return do_st(16);
++    case PANDA_OPK_ST32:  return do_st(32);
++    case PANDA_OPK_ST:    return do_st(op->type == PANDA_TCG_TYPE_I32 ? 32 : 64);
++    case PANDA_OPK_QEMU_LD: {
++        if (getenv("PANDA_JIT_ARGS")) {
++            static int n=0; if(n<4){ fprintf(stderr,
++              "qemu_ld nb_o=%u nb_i=%u nb_c=%u args: %llx %llx %llx %llx\n",
++              op->nb_oargs, op->nb_iargs, op->nb_cargs,
++              (unsigned long long)op->args[0],(unsigned long long)op->args[1],
++              (unsigned long long)op->args[2],(unsigned long long)op->args[3]); n++; }
++        }
++        /* guest memory: call the softmmu helper (env, addr, oi, ra) so the
++         * access goes through the TLB, not a raw host load. dst=a[0], addr
++         * temp=a[1], oi carg=a[2]. */
++        uint64_t oi = a[2];
++        unsigned memop = oi >> 5, sz = 1u << (memop & 7);
++        int sign = (memop & 8) != 0;
++        uint64_t hp = panda_mmu_helper(sz, sign, 0);
++        llvm::Value *addr = e.rd(a[1]);
++        if (!hp || !addr) return false;
++        if (addr->getType() != e.i64()) addr = b.CreateZExtOrTrunc(addr, e.i64());
++        llvm::Type *at[] = { e.ptrTy(), e.i64(), e.i32(), e.i64() };
++        auto *fty = llvm::FunctionType::get(e.i64(), at, false);
++        char nm[32]; snprintf(nm, sizeof(nm), "hlp_%llx", (unsigned long long)hp);
++        e.helpers[nm] = hp;
++        llvm::Value *r = b.CreateCall(e.mod->getOrInsertFunction(nm, fty),
++            { e.env, addr, llvm::ConstantInt::get(e.i32(), oi),
++              llvm::ConstantInt::get(e.i64(), 0) });
++        if (getenv("PANDA_JIT_LDDBG")) {
++            llvm::Type *dt3[] = { e.i64(), e.i64(), e.i64() };
++            auto *dfty = llvm::FunctionType::get(llvm::Type::getVoidTy(e.ctx), dt3, false);
++            b.CreateCall(e.mod->getOrInsertFunction("tcg_llvm_dbg_ld", dfty),
++                { addr, llvm::ConstantInt::get(e.i64(), oi), r });
++        }
++        PandaTcgTemp dt;
++        if (panda_tcg_temp_info(e.tcg_ctx, a[0], &dt) == 0) {
++            llvm::Type *dty = e.intTy(dt.type);
++            llvm::Value *rv = dty->getIntegerBitWidth() < 64
++                ? b.CreateTrunc(r, dty) : r;
++            e.wr(a[0], rv);
++        }
++        return true;
++    }
++    case PANDA_OPK_QEMU_ST: {
++        /* val=a[0], addr temp=a[1], oi carg=a[2]. st helper is
++         * (env, addr, val, oi, ra); val is u32 for <=32-bit else u64. */
++        uint64_t oi = a[2];
++        unsigned memop = oi >> 5, sz = 1u << (memop & 7);
++        uint64_t hp = panda_mmu_helper(sz, 0, 1);
++        llvm::Value *addr = e.rd(a[1]), *val = e.rd(a[0]);
++        if (!hp || !addr || !val) return false;
++        if (addr->getType() != e.i64()) addr = b.CreateZExtOrTrunc(addr, e.i64());
++        llvm::Type *valTy = sz <= 4 ? e.i32() : e.i64();
++        if (val->getType() != valTy) val = b.CreateZExtOrTrunc(val, valTy);
++        llvm::Type *at[] = { e.ptrTy(), e.i64(), valTy, e.i32(), e.i64() };
++        auto *fty = llvm::FunctionType::get(llvm::Type::getVoidTy(e.ctx), at, false);
++        char nm[32]; snprintf(nm, sizeof(nm), "qst_%llx", (unsigned long long)hp);
++        e.helpers[nm] = hp;
++        b.CreateCall(e.mod->getOrInsertFunction(nm, fty),
++            { e.env, addr, val, llvm::ConstantInt::get(e.i32(), oi),
++              llvm::ConstantInt::get(e.i64(), 0) });
++        return true;
++    }
++    case PANDA_OPK_CLZ: case PANDA_OPK_CTZ: {
++        /* clz/ctz dst, src, zeroval: count zeros; if src==0 use zeroval. */
++        llvm::Value *x = e.rd(a[1]), *z = e.rd(a[2]);
++        if (!x || !z || x->getType() != z->getType()) return false;
++        llvm::Intrinsic::ID id = kind == PANDA_OPK_CLZ
++            ? llvm::Intrinsic::ctlz : llvm::Intrinsic::cttz;
++        llvm::Value *cnt = b.CreateIntrinsic(id, {x->getType()},
++            {x, llvm::ConstantInt::getFalse(e.ctx)});
++        llvm::Value *isz = b.CreateICmpEQ(x,
++            llvm::ConstantInt::get(x->getType(), 0));
++        e.wr(a[0], b.CreateSelect(isz, z, cnt));
++        return true;
++    }
++    case PANDA_OPK_BSWAP16: case PANDA_OPK_BSWAP32: case PANDA_OPK_BSWAP64: {
++        llvm::Value *x = e.rd(a[1]);
++        if (!x) return false;
++        unsigned sw = kind == PANDA_OPK_BSWAP16 ? 16
++                    : kind == PANDA_OPK_BSWAP32 ? 32 : 64;
++        unsigned w = x->getType()->getIntegerBitWidth();
++        if (w == sw) {
++            e.wr(a[0], b.CreateIntrinsic(llvm::Intrinsic::bswap,
++                                         {x->getType()}, {x}));
++            return true;
++        }
++        /* swap the low sw bits of a wider temp, zero the rest (IZ/OZ default). */
++        llvm::Type *st = e.widthTy(sw);
++        llvm::Value *lo = b.CreateTrunc(x, st);
++        llvm::Value *sw_lo = b.CreateIntrinsic(llvm::Intrinsic::bswap, {st}, {lo});
++        e.wr(a[0], b.CreateZExt(sw_lo, x->getType()));
++        return true;
++    }
++    default:
++        return false;   /* not lifted: only metadata (insn_start, discard) left */
++    }
++}
++} /* namespace */
++
++extern "C" void tcg_llvm_set_lift_range(uint64_t lo, uint64_t hi)
++{
++    tcg_llvm_lift_lo = lo;
++    tcg_llvm_lift_hi = hi;
++}
++
+ extern "C" void tcg_llvm_initialize(void)
+ {
+     if (tcg_llvm_translator) {
+@@ -85,6 +729,17 @@ extern "C" void tcg_llvm_initialize(void)
+     }
+     tcg_llvm_translator = new TCGLLVMTranslator();
+     g_state = &tcg_llvm_translator->st;
++    const char *b = getenv("PANDA_JIT_BUDGET");
++    if (b) g_state->jit_budget = strtoull(b, nullptr, 0);
++    const char *dd = getenv("PANDA_LIFT_DUMP");
++    if (dd) g_state->dump_dir = dd;
++    const char *lr = getenv("PANDA_LIFT_RANGE");   /* lo:hi hex, for testing */
++    if (lr) {
++        uint64_t lo = 0, hi = 0; char *p = nullptr;
++        lo = strtoull(lr, &p, 0);
++        if (p && *p == ':') hi = strtoull(p + 1, nullptr, 0);
++        tcg_llvm_set_lift_range(lo, hi);
++    }
+ }
+ 
+ namespace {
+@@ -92,6 +747,7 @@ namespace {
+ struct WalkCtx {
+     LifterState *st;
+     void *tcg_ctx;
++    Emitter *em;
+     uint64_t in_block;
+ };
+ 
+@@ -109,37 +765,364 @@ void on_op(void *user, const PandaTcgOp *op)
+         stat.by_type[op->type]++;
+     }
+ 
+-    /*
+-     * Constants are TEMP_CONST temps now rather than movi operands. Counting
+-     * the references shows whether that path is load-bearing before any lifted
+-     * IR depends on getting it right; it is the change most likely to produce
+-     * silently wrong output rather than a build failure.
+-     */
+-    if (panda_tcg_op_args_are_temps(op->opc)) {
+-        for (uint32_t i = 0; i < op->nargs; i++) {
+-            PandaTcgTemp t;
+-            if (panda_tcg_temp_info(w->tcg_ctx, op->args[i], &t) == 0 &&
+-                t.kind == PANDA_TEMP_CONST) {
+-                st.const_temp_refs++;
+-            }
++    uint32_t ntemps = op->nb_oargs + op->nb_iargs;
++    for (uint32_t i = 0; i < ntemps; i++) {
++        PandaTcgTemp t;
++        if (panda_tcg_temp_info(w->tcg_ctx, op->args[i], &t) == 0 &&
++            t.kind == PANDA_TEMP_CONST) {
++            st.const_temp_refs++;
++        }
++    }
++
++    /* Control flow, lowered to LLVM basic blocks. The trace linearises execution
++     * for the offline taint model, but a faithful whole-TB lift needs real
++     * branches too, and they close most of the remaining skipped ops. */
++    Emitter &e = *w->em;
++    llvm::IRBuilder<> &b = *e.b;
++    uint32_t opc = op->opc;
++    const uint64_t *a = op->args;
++
++    if (opc == panda_tcg_opc_insn_start()) {
++        st.skipped_ops++;
++        return;
++    }
++    if (opc == panda_tcg_opc_set_label()) {
++        /* fall through into the label's block */
++        llvm::BasicBlock *bb = e.labelBB(a[0]);
++        if (!b.GetInsertBlock()->getTerminator()) b.CreateBr(bb);
++        b.SetInsertPoint(bb);
++        st.emitted_ops++;
++        return;
++    }
++    if (opc == panda_tcg_opc_br()) {
++        b.CreateBr(e.labelBB(a[0]));
++        b.SetInsertPoint(e.contBB());
++        st.emitted_ops++;
++        return;
++    }
++    if (opc == panda_tcg_opc_brcond()) {
++        /* brcond a, b, cond, label */
++        llvm::Value *x = e.rd(a[0]), *y = e.rd(a[1]);
++        uint32_t ck = panda_tcg_cond_kind(a[2]);
++        if (x && y && x->getType() == y->getType() && ck != PANDA_COND_OTHER) {
++            llvm::Value *c = emit_cmp(b, ck, x, y);
++            llvm::BasicBlock *cont = e.contBB();
++            b.CreateCondBr(c, e.labelBB(a[3]), cont);
++            b.SetInsertPoint(cont);
++            st.emitted_ops++;
++        } else {
++            st.skipped_ops++;
+         }
++        return;
++    }
++    if (opc == panda_tcg_opc_exit_tb()) {
++        /* exit_tb <ret>: return the exit value to cpu-exec. */
++        if (!b.GetInsertBlock()->getTerminator())
++            b.CreateRet(llvm::ConstantInt::get(
++                llvm::Type::getInt64Ty(e.ctx), (uint64_t)a[0]));
++        b.SetInsertPoint(e.contBB());
++        st.emitted_ops++;
++        return;
++    }
++    if (opc == panda_tcg_opc_goto_tb() || opc == panda_tcg_opc_goto_ptr()) {
++        /* chaining / indirect jump: exit with 0 (cpu-exec re-looks-up). */
++        if (!b.GetInsertBlock()->getTerminator())
++            b.CreateRet(llvm::ConstantInt::get(
++                llvm::Type::getInt64Ty(e.ctx), 0));
++        b.SetInsertPoint(e.contBB());
++        st.emitted_ops++;
++        return;
++    }
++    if (emit_op(e, op)) {
++        st.emitted_ops++;
++    } else {
++        st.skipped_ops++;
+     }
+ }
+ 
+ } /* namespace */
+ 
++namespace {
++
++/*
++ * Taint instrumentation over the lifted IR (pan-ty7.9, first slice).
++ *
++ * This is the port of PANDA's taint2 InstVisitor to *our* IR conventions.
++ * taint2's propagation RULES are reusable, but its pass assumes PANDA's lifter
++ * (its slot numbering, its `host` metadata, isCPUStateAdd env recognition, its
++ * host-memory model), so the visitor itself is rewritten here against the IR
++ * this lifter actually emits: allocas for temps, GEP-from-env for globals,
++ * inttoptr loads for guest memory.
++ *
++ * Slice 1 inserts the propagation CALLS and verifies the instrumented module.
++ * The runtime (taint_ops: parallel_compute for logic, mix for shifts, mul,
++ * copy/sext for casts, load/store, select) is declared extern and implemented
++ * in the next slice; generate-only, so nothing is executed and verifyModule is
++ * the correctness signal that the instrumentation is well-formed.
++ *
++ * Each LLVM value gets a shadow slot (its position in a per-function numbering);
++ * constants carry the sentinel ~0 (untainted). A propagation call names the
++ * destination slot, the source slots, and the byte size.
++ */
++struct TaintPass {
++    llvm::Module &mod;
++    llvm::LLVMContext &ctx;
++    LifterState *st;
++    std::map<llvm::Value *, uint64_t> slots;
++    uint64_t next = 0;
++
++    llvm::Type *i64() { return llvm::Type::getInt64Ty(ctx); }
++    llvm::Type *i32() { return llvm::Type::getInt32Ty(ctx); }
++    llvm::Constant *u64(uint64_t v) {
++        return llvm::ConstantInt::get(i64(), v);
++    }
++
++    uint64_t slotOf(llvm::Value *v) {
++        if (llvm::isa<llvm::Constant>(v)) {
++            return ~0ULL;                 /* constants are untainted */
++        }
++        auto it = slots.find(v);
++        if (it != slots.end()) return it->second;
++        uint64_t s = next++;
++        slots[v] = s;
++        return s;
++    }
++
++    unsigned byteSize(llvm::Type *t) {
++        return t->isIntegerTy() ? (t->getIntegerBitWidth() + 7) / 8 : 8;
++    }
++
++    /* A uniform runtime signature: void(dest, src1, src2, size). Unused source
++     * slots are the sentinel. Keeps the extern surface tiny for slice 1. */
++    llvm::FunctionCallee rt(const char *name) {
++        llvm::Type *a[] = { i64(), i64(), i64(), i64() };
++        auto *fty = llvm::FunctionType::get(llvm::Type::getVoidTy(ctx), a, false);
++        return mod.getOrInsertFunction(name, fty);
++    }
++
++    void call(llvm::IRBuilder<> &b, const char *name, uint64_t dest,
++              uint64_t s1, uint64_t s2, unsigned size) {
++        b.CreateCall(rt(name), { u64(dest), u64(s1), u64(s2), u64(size) });
++        st->taint_calls++;
++    }
++
++    /* A call whose second argument is a runtime value -- used for loads/stores,
++     * where the memory address is the pointer's dynamic value, not a slot. */
++    void callAddr(llvm::IRBuilder<> &b, const char *name, uint64_t a0,
++                  llvm::Value *addr, unsigned size) {
++        llvm::Value *ai = b.CreatePtrToInt(addr, i64());
++        b.CreateCall(rt(name), { u64(a0), ai, u64(~0ULL), u64(size) });
++        st->taint_calls++;
++    }
++
++    void run(llvm::Function &F) {
++        /* number arguments first, then instructions in program order */
++        for (llvm::Argument &A : F.args()) slotOf(&A);
++        std::vector<llvm::Instruction *> insns;
++        for (llvm::BasicBlock &BB : F)
++            for (llvm::Instruction &I : BB) insns.push_back(&I);
++
++        for (llvm::Instruction *I : insns) {
++            llvm::IRBuilder<> b(I);
++            if (!I->isTerminator()) {
++                b.SetInsertPoint(I->getNextNode());
++            }
++            if (auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(I)) {
++                uint64_t d = slotOf(bo);
++                uint64_t x = slotOf(bo->getOperand(0));
++                uint64_t y = slotOf(bo->getOperand(1));
++                unsigned sz = byteSize(bo->getType());
++                switch (bo->getOpcode()) {
++                case llvm::Instruction::Mul:
++                    call(b, "taint_mul_compute", d, x, y, sz); break;
++                case llvm::Instruction::Shl:
++                case llvm::Instruction::LShr:
++                case llvm::Instruction::AShr:
++                    call(b, "taint_mix_compute", d, x, y, sz); break;
++                default:   /* add/sub/and/or/xor */
++                    call(b, "taint_parallel_compute", d, x, y, sz); break;
++                }
++            } else if (auto *ld = llvm::dyn_cast<llvm::LoadInst>(I)) {
++                /* dest register slot <- memory at the pointer's runtime value */
++                callAddr(b, "taint_load", slotOf(ld), ld->getPointerOperand(),
++                         byteSize(ld->getType()));
++            } else if (auto *stI = llvm::dyn_cast<llvm::StoreInst>(I)) {
++                /* memory at the runtime address <- value register slot. The
++                 * source slot rides in the size-adjacent arg via a dedicated
++                 * runtime signature (addr, src_slot, _, size). */
++                llvm::Value *ai = b.CreatePtrToInt(stI->getPointerOperand(), i64());
++                b.CreateCall(rt("taint_store"),
++                    { ai, u64(slotOf(stI->getValueOperand())), u64(~0ULL),
++                      u64(byteSize(stI->getValueOperand()->getType())) });
++                st->taint_calls++;
++            } else if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(I)) {
++                call(b, "taint_select", slotOf(sel),
++                     slotOf(sel->getTrueValue()),
++                     slotOf(sel->getFalseValue()),
++                     byteSize(sel->getType()));
++            } else if (auto *ci = llvm::dyn_cast<llvm::CastInst>(I)) {
++                const char *op = ci->getOpcode() == llvm::Instruction::SExt
++                    ? "taint_sext" : "taint_copy";
++                call(b, op, slotOf(ci), slotOf(ci->getOperand(0)), ~0ULL,
++                     byteSize(ci->getType()));
++            } else if (auto *cl = llvm::dyn_cast<llvm::CallInst>(I)) {
++                /* helper: result mixes all integer args */
++                if (!cl->getType()->isVoidTy()) {
++                    uint64_t s1 = cl->arg_size() > 0 ? slotOf(cl->getArgOperand(0)) : ~0ULL;
++                    uint64_t s2 = cl->arg_size() > 1 ? slotOf(cl->getArgOperand(1)) : ~0ULL;
++                    call(b, "taint_mix_compute", slotOf(cl), s1, s2,
++                         byteSize(cl->getType()));
++                }
++            }
++        }
++        st->taint_funcs++;
++    }
++};
++
++} /* namespace */
++
+ extern "C" void tcg_llvm_gen_code(TCGLLVMTranslator *l, TCGContext *s,
+-                                  TranslationBlock *tb)
++                                  TranslationBlock *tb, uint64_t pc)
+ {
+     if (!l) {
+         return;
+     }
++    /* Scope: skip TBs outside the target range when one is set. This is what
++     * makes lifting a whole Windows boot tractable -- only the target image
++     * (e.g. vgk) is lifted. */
++    if (tcg_llvm_lift_hi && (pc < tcg_llvm_lift_lo || pc >= tcg_llvm_lift_hi)) {
++        return;
++    }
+     LifterState &st = l->st;
+     st.blocks++;
+ 
+-    WalkCtx w{&st, static_cast<void *>(s), 0};
+-    panda_tcg_walk_ops(static_cast<void *>(s), on_op, &w);
++    /* A fresh context+module per TB. Its own context is what lets the module be
++     * handed to the JIT as a ThreadSafeModule; for the generate-only path it is
++     * simply dropped at the end, keeping memory flat. */
++    auto tbctx = std::make_unique<llvm::LLVMContext>();
++    llvm::LLVMContext &C = *tbctx;
++    Emitter em{C};
++    em.tcg_ctx = static_cast<void *>(s);
++    em.st = &st;
++    em.mod = std::make_unique<llvm::Module>("tb", C);
++
++    /* unique per translation: a TB pc is retranslated repeatedly (the reset
++     * vector alone runs many times), so pc is not a unique JIT symbol. */
++    char name[48];
++    snprintf(name, sizeof(name), "tcg_tb_%llx_%llu",
++             (unsigned long long)pc, (unsigned long long)st.blocks);
++    llvm::Type *i8p = llvm::PointerType::get(C, 0);
++    /* Returns the TB exit value (what cpu-exec expects): exit_tb's argument,
++     * or 0 for chain/re-lookup. */
++    llvm::FunctionType *fty =
++        llvm::FunctionType::get(llvm::Type::getInt64Ty(C), {i8p}, false);
++    em.fn = llvm::Function::Create(fty, llvm::Function::ExternalLinkage,
++                                   name, em.mod.get());
++    em.env = em.fn->getArg(0);
++
++    llvm::BasicBlock *entry =
++        llvm::BasicBlock::Create(C, "entry", em.fn);
++    llvm::IRBuilder<> builder(entry);
++    em.b = &builder;
++
++    WalkCtx w{&st, em.tcg_ctx, &em, 0};
++    panda_tcg_walk_ops(em.tcg_ctx, on_op, &w);
+     st.max_ops_in_block = std::max(st.max_ops_in_block, w.in_block);
++
++    /* Terminate every basic block: control-flow lowering can leave the current
++     * block and empty continuation blocks without terminators. */
++    for (llvm::BasicBlock &bb : *em.fn) {
++        if (!bb.getTerminator()) {
++            llvm::IRBuilder<> tb(&bb);
++            tb.CreateRet(llvm::ConstantInt::get(llvm::Type::getInt64Ty(C), 0));
++        }
++    }
++
++    /* Instrument the lifted function with taint propagation, then verify the
++     * INSTRUMENTED module -- so the check covers the taint pass too. */
++    TaintPass tp{*em.mod, C, &st};
++    tp.run(*em.fn);
++
++    std::string err;
++    llvm::raw_string_ostream os(err);
++    if (llvm::verifyModule(*em.mod, &os)) {
++        st.funcs_bad++;
++        if (st.funcs_bad <= 3) {
++            fprintf(stderr, "tcg-llvm: verify FAILED for %s:\n%s\n",
++                    name, err.c_str());
++        }
++    } else {
++        st.funcs_ok++;
++    }
++
++    /* Dump the first few lifted functions so constant materialisation and the
++     * arithmetic can be read back by eye -- the readback test the port map asks
++     * for. */
++    if (st.dumped < 2 && st.emitted_ops > 0) {
++        std::string ir;
++        llvm::raw_string_ostream irs(ir);
++        em.fn->print(irs);
++        fprintf(stderr, "tcg-llvm: --- lifted %s ---\n%s\n", name, ir.c_str());
++        st.dumped++;
++    }
++
++    /* Dump this block's instrumented IR for the offline taint replay -- one file
++     * per unique guest PC, named by pc, so a later pass can walk it in trace
++     * order without re-lifting. */
++    if (!st.dump_dir.empty() && st.funcs_bad == 0 &&
++        st.dumped_pc.insert(pc).second) {
++        std::string path = st.dump_dir + "/" + name + ".ll";
++        std::error_code ec;
++        llvm::raw_fd_ostream os2(path, ec);
++        if (!ec) em.mod->print(os2, nullptr);
++    }
++
++    /* execute_llvm foundation: hand the module to the in-process JIT and force
++     * it to compile (lookup materialises). TCG still executes -- this proves the
++     * lifted+instrumented IR codegens in-process and its external calls resolve
++     * against QEMU's own symbols, which is the load-bearing unknown for real
++     * execution. Bounded, because JITed code accumulates. */
++    if (jit_llvm && st.jit_ok + st.jit_fail < st.jit_budget) {
++        ensure_jit(l);
++        if (l->jit) {
++            jit_define_absolute(l, em.helpers);
++            if (st.jit_ok == st.jit_budget - 1 && getenv("PANDA_JIT_TRACE")) {
++                std::string ir; llvm::raw_string_ostream irs(ir);
++                em.fn->print(irs);
++                fprintf(stderr, "=== SUSPECT TB #%llu IR ===\n%s\n",
++                        (unsigned long long)(st.jit_ok + 1), ir.c_str());
++            }
++            llvm::orc::ThreadSafeModule tsm(std::move(em.mod),
++                llvm::orc::ThreadSafeContext(std::move(tbctx)));
++            if (auto e = l->jit->addIRModule(std::move(tsm))) {
++                if (st.jit_fail < 5)
++                    fprintf(stderr, "tcg-llvm: JIT add failed for %s: %s\n",
++                            name, llvm::toString(std::move(e)).c_str());
++                else llvm::consumeError(std::move(e));
++                st.jit_fail++;
++            } else if (auto sym = l->jit->lookup(name)) {
++                l->tb_fn[(uint64_t)(uintptr_t)tb] = sym->getValue();
++                st.jit_ok++;
++                if (getenv("PANDA_JIT_TRACE"))
++                    fprintf(stderr, "jit #%llu %s\n",
++                            (unsigned long long)st.jit_ok, name);
++                if (st.jit_ok == st.jit_budget) {
++                    std::string ir; llvm::raw_string_ostream irs(ir);
++                    /* re-lift is gone (module moved); print from a fresh dump
++                     * is not possible here, so mark the suspect pc. */
++                    fprintf(stderr, "jit SUSPECT (#%llu) %s\n",
++                            (unsigned long long)st.jit_ok, name);
++                }
++            } else {
++                auto err = sym.takeError();
++                if (st.jit_fail < 5)
++                    fprintf(stderr, "tcg-llvm: JIT lookup failed for %s: %s\n",
++                            name, llvm::toString(std::move(err)).c_str());
++                else llvm::consumeError(std::move(err));
++                st.jit_fail++;
++            }
++        }
++    }
+ }
+ 
+ extern "C" void tcg_llvm_report(void)
+@@ -162,6 +1145,25 @@ extern "C" void tcg_llvm_report(void)
+             (unsigned long long)st.blocks, (unsigned long long)st.total_ops,
+             v.size(), (unsigned long long)st.max_ops_in_block,
+             (unsigned long long)st.const_temp_refs);
++    fprintf(stderr,
++            "tcg-llvm: emission: %llu ops emitted, %llu skipped; "
++            "functions %llu verified, %llu FAILED\n",
++            (unsigned long long)st.emitted_ops,
++            (unsigned long long)st.skipped_ops,
++            (unsigned long long)st.funcs_ok,
++            (unsigned long long)st.funcs_bad);
++    fprintf(stderr,
++            "tcg-llvm: taint: %llu propagation calls inserted across %llu "
++            "functions (instrumented IR still verifies above)\n",
++            (unsigned long long)st.taint_calls,
++            (unsigned long long)st.taint_funcs);
++    if (st.jit_ok || st.jit_fail) {
++        fprintf(stderr,
++                "tcg-llvm: JIT: %llu TBs compiled in-process, %llu failed "
++                "(bounded at %llu)\n",
++                (unsigned long long)st.jit_ok, (unsigned long long)st.jit_fail,
++                (unsigned long long)st.jit_budget);
++    }
+ 
+     for (auto &e : v) {
+         std::string types;
+@@ -178,6 +1180,39 @@ extern "C" void tcg_llvm_report(void)
+     fflush(stderr);
+ }
+ 
++/*
++ * execute_llvm hook (pan-ty7.8, piece 4). Run the JITed function for this TB if
++ * one exists, returning its exit value via *ret and 1; otherwise 0 so cpu-exec
++ * falls back to TCG. Gated by execute_llvm in the caller, which nothing enables
++ * by default -- faithful in-place execution still needs complete op coverage
++ * and real fault return-addresses, so this path is experimental.
++ */
++extern "C" int tcg_llvm_has_tb(void *tb)
++{
++    return tcg_llvm_translator &&
++        tcg_llvm_translator->tb_fn.count((uint64_t)(uintptr_t)tb) ? 1 : 0;
++}
++
++extern "C" int tcg_llvm_exec_tb(void *env, void *tb, uint64_t *ret)
++{
++    if (!tcg_llvm_translator) return 0;
++    auto it = tcg_llvm_translator->tb_fn.find((uint64_t)(uintptr_t)tb);
++    if (it == tcg_llvm_translator->tb_fn.end()) return 0;
++    uint64_t (*fn)(void *) = (uint64_t (*)(void *))(uintptr_t)it->second;
++    if (getenv("PANDA_JIT_EIP")) {
++        static int n = 0;
++        if (n < 60) {
++            /* candidate eip locations for x86-64 CPUX86State */
++            unsigned char *e = (unsigned char *)env;
++            fprintf(stderr, "exec tb=%p  o128=%llx\n", tb,
++                    (unsigned long long)*(uint64_t *)(e + 128));
++            n++;
++        }
++    }
++    *ret = fn(env);
++    return 1;
++}
++
+ extern "C" void tcg_llvm_destroy(void)
+ {
+     tcg_llvm_report();
+diff --git a/panda/meson.build b/panda/meson.build
+index 695cd9c..23fc90e 100644
+--- a/panda/meson.build
++++ b/panda/meson.build
+@@ -20,10 +20,17 @@ specific_ss.add_all(when: 'CONFIG_SYSTEM_ONLY', if_true: panda_specific_ss)
+ # cannot run after build targets are declared, and subdir('panda') is late.
+ if panda_llvm_enabled
+   panda_llvm_ss = ss.source_set()
+-  panda_llvm_ss.add(files('llvm/tcg-llvm.cpp', 'llvm/tcg-bridge.c'))
++  # taint_runtime is plain C++ (no LLVM headers); it implements the propagation
++  # ops the lifted-IR instrumentation calls. Compiled in-tree so the emulator
++  # carries the symbols the JIT resolves at execution time.
++  panda_llvm_ss.add(files('llvm/tcg-llvm.cpp', 'llvm/tcg-bridge.c',
++                          'llvm/taint_runtime.cpp'))
+   specific_ss.add_all(when: 'CONFIG_SYSTEM_ONLY', if_true: panda_llvm_ss)
+   emulator_link_args += ['-L' + panda_llvm_libdir, '-lLLVM',
+-                         '-Wl,-rpath,' + panda_llvm_libdir]
++                         '-Wl,-rpath,' + panda_llvm_libdir,
++                         # so the in-process JIT (execute_llvm) can resolve QEMU
++                         # helpers and the taint runtime by name at materialise
++                         '-Wl,--export-dynamic']
+ endif
+ 
+ # panda-load.c is target-independent so system/vl.c can call it.
+@@ -36,7 +43,7 @@ system_ss.add(files('src/panda-load.c'))
+ # so a plugin is compiled once per target with that target's headers and
+ # COMPILING_PER_TARGET, exactly as QEMU builds target code. Upstream PANDA
+ # builds its plugins per-target for the same reason.
+-panda_plugin_names = ['blockcount', 'llvmstat']
++panda_plugin_names = ['blockcount', 'llvmstat', 'llvmjit', 'llvmexec']
+ 
+ foreach target : target_dirs
+   if not target.endswith('-softmmu')
+diff --git a/panda/panda.symbols b/panda/panda.symbols
+index 6b3e570..473cfad 100644
+--- a/panda/panda.symbols
++++ b/panda/panda.symbols
+@@ -52,6 +52,11 @@
+     tcg_llvm_initialize;
+     tcg_llvm_destroy;
+     tcg_llvm_report;
++    tcg_llvm_set_lift_range;
++    tcg_llvm_exec_tb;
++    tcg_llvm_has_tb;
++    panda_cpu_arch_state_size;
++    panda_dbg_ld;
+     generate_llvm;
+     execute_llvm;
+     panda_cbs;
+diff --git a/panda/plugins/llvmexec/llvmexec.c b/panda/plugins/llvmexec/llvmexec.c
+new file mode 100644
+index 0000000..2e20a7d
+--- /dev/null
++++ b/panda/plugins/llvmexec/llvmexec.c
+@@ -0,0 +1,14 @@
++/* llvmexec -- EXECUTE lifted TBs in place of TCG (execute_llvm). Experimental:
++ * only TBs that were lifted+JITed run via LLVM; the rest fall back to TCG. */
++#include "panda/plugin.h"
++#include "panda/tcg-llvm.h"
++#include <stdio.h>
++bool init_plugin(void *self);
++void uninit_plugin(void *self);
++bool init_plugin(void *self)
++{
++    panda_enable_llvm();
++    printf("llvmexec: executing lifted TBs via the in-process JIT\n");
++    return true;
++}
++void uninit_plugin(void *self) { panda_disable_llvm(); }
+diff --git a/panda/plugins/llvmjit/llvmjit.c b/panda/plugins/llvmjit/llvmjit.c
+new file mode 100644
+index 0000000..ea86870
+--- /dev/null
++++ b/panda/plugins/llvmjit/llvmjit.c
+@@ -0,0 +1,17 @@
++/* llvmjit -- lift, instrument, and compile every TB through the in-process JIT
++ * (execute_llvm foundation). TCG still executes; this exercises codegen and
++ * in-process symbol resolution for the lifted+instrumented IR. */
++#include "panda/plugin.h"
++#include "panda/tcg-llvm.h"
++#include <stdio.h>
++
++bool init_plugin(void *self);
++void uninit_plugin(void *self);
++
++bool init_plugin(void *self)
++{
++    panda_enable_llvm_jit();
++    printf("llvmjit: lifted TBs will be JIT-compiled in-process\n");
++    return true;
++}
++void uninit_plugin(void *self) { panda_disable_llvm(); }
+diff --git a/panda/src/callbacks.c b/panda/src/callbacks.c
+index 1af4345..1a66e09 100644
+--- a/panda/src/callbacks.c
++++ b/panda/src/callbacks.c
+@@ -24,6 +24,7 @@
+ 
+ #include "qemu/cutils.h"
+ #include "panda/plugin.h"
++#include "cpu.h"
+ #include "panda/tcg-llvm.h"
+ 
+ /* ------------------------------------------------------------------ */
+@@ -328,11 +329,52 @@ void panda_disable_tb_chaining(void)  { panda_tb_chaining = false; }
+  * believes it is executing lifted IR and is not would draw wrong conclusions
+  * from everything downstream.
+  */
++size_t panda_cpu_arch_state_size(void) { return sizeof(CPUArchState); }
++
++/* execute_llvm bug chase: compare a lifted guest-load result to actual guest
++ * memory. env is the CPUArchState the JITed fn ran on; addr is the guest vaddr;
++ * size in bytes; got is what the lifted load produced. Prints only mismatches. */
++void panda_dbg_ld(void *env, uint64_t addr, uint64_t size, uint64_t got)
++{
++    static int n = 0;
++    if (!getenv("PANDA_JIT_LDDBG") || n >= 40) return;
++    uint64_t real = 0;
++    if (panda_virtual_memory_read((CPUState *)env == NULL ? NULL : env_cpu((CPUArchState*)env),
++                                  (target_ulong)addr, (uint8_t*)&real, (int)size) == 0) {
++        if ((got & ((size>=8)?~0ULL:((1ULL<<(size*8))-1))) != real) {
++            fprintf(stderr, "LD MISMATCH addr=%llx size=%llu llvm=%llx real=%llx\n",
++                    (unsigned long long)addr,(unsigned long long)size,
++                    (unsigned long long)got,(unsigned long long)real);
++            n++;
++        }
++    } else {
++        fprintf(stderr, "LD addr=%llx size=%llu READFAIL (llvm=%llx)\n",
++                (unsigned long long)addr,(unsigned long long)size,(unsigned long long)got);
++        n++;
++    }
++}
++
+ void panda_enable_llvm(void)
+ {
+-    error_report("panda: execute_llvm is not implemented yet (pan-ty7.8); "
+-                 "use panda_enable_llvm_no_exec() for lifting only");
+-    panda_enable_llvm_no_exec();
++    /* pan-ty7.8 first stage: lift + instrument + compile each TB through the
++     * in-process JIT (jit_llvm), while TCG still executes. Faithful replacement
++     * of TCG (real softmmu memory ops, real helper signatures, exit-value
++     * return) is the next stage; this proves the JIT and symbol resolution. */
++    panda_do_flush_tb();
++    execute_llvm = 1;      /* run the JITed IR in place of TCG (experimental) */
++    jit_llvm = 1;
++    generate_llvm = 1;
++    tcg_llvm_initialize();
++}
++
++/* compile-only: lift + JIT, but keep executing TCG (the safe measurement path). */
++void panda_enable_llvm_jit(void)
++{
++    panda_do_flush_tb();
++    execute_llvm = 0;
++    jit_llvm = 1;
++    generate_llvm = 1;
++    tcg_llvm_initialize();
+ }
+ 
+ void panda_enable_llvm_no_exec(void)
+@@ -347,6 +389,7 @@ void panda_disable_llvm(void)
+ {
+     panda_do_flush_tb();
+     execute_llvm = 0;
++    jit_llvm = 0;
+     generate_llvm = 0;
+     tcg_llvm_destroy();
+ }

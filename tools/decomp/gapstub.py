@@ -21,7 +21,10 @@ it is void. That is why the counts are reported separately: `clean` and
 `clean with no stub in it`. The second is the recovery rate; the first is only
 how much of the corpus is type-correct.
 """
-import argparse, os, re, sys
+import argparse
+import os
+import re
+import sys
 
 GAP = re.compile(r'(?<![.\w])\.\.\.(?![.\w])')
 
@@ -44,7 +47,9 @@ def main():
             continue
         t, k = apply(txt)
         open(os.path.join(a.out, os.path.basename(p)), 'w').write(t)
-        f += 1; n += k; touched += (k > 0)
+        f += 1
+        n += k
+        touched += (k > 0)
     print(f'{f} files: {n:,} decompilation gaps stubbed in {touched} files')
     return 0
 

@@ -20,34 +20,12 @@ import pefile
 from capstone import Cs, CS_ARCH_X86, CS_MODE_64, CS_MODE_32
 
 
-def resolve(pe, args) -> tuple:
-    """Return (rva, size, label) for the requested region."""
-    if args.entry:
-        rva = pe.OPTIONAL_HEADER.AddressOfEntryPoint
-        return rva, args.count * 16, "entrypoint"
-    if args.section:
-        for s in pe.sections:
-            name = s.Name.rstrip(b"\x00").decode("utf-8", "replace")
-            if name == args.section:
-                return s.VirtualAddress, s.Misc_VirtualSize, f"section {name}"
-        raise SystemExit(f"no section named {args.section!r}")
-    if args.rva is not None:
-        return args.rva, args.count * 16, f"rva 0x{args.rva:x}"
-    raise SystemExit("specify --entry, --section, or --rva")
-
-
-def which_section(pe, rva: int) -> str:
-    for s in pe.sections:
-        if s.VirtualAddress <= rva < s.VirtualAddress + max(s.Misc_VirtualSize, s.SizeOfRawData):
-            return s.Name.rstrip(b"\x00").decode("utf-8", "replace") or "<unnamed>"
-    return "?"
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("image", type=Path)
     ap.add_argument("--entry", action="store_true", help="start at AddressOfEntryPoint")
     ap.add_argument("--section", help="start at the named section")
+    # argparse needs a callable here; int(x, 0) accepts 0x-prefixed hex
     ap.add_argument("--rva", type=lambda x: int(x, 0))
     ap.add_argument("--skip", type=lambda x: int(x, 0), default=0,
                     help="bytes to skip from the region start")
@@ -58,28 +36,75 @@ def main() -> int:
 
     pe = pefile.PE(str(args.image), fast_load=True)
     base = pe.OPTIONAL_HEADER.ImageBase
-    bits = 64 if pe.FILE_HEADER.Machine == 0x8664 else 32
+    if pe.FILE_HEADER.Machine == 0x8664:
+        bits = 64
+    else:
+        bits = 32
 
-    rva, size, label = resolve(pe, args)
+    # resolve the requested region to (rva, size, label)
+    if args.entry:
+        rva = pe.OPTIONAL_HEADER.AddressOfEntryPoint
+        size = args.count * 16
+        label = "entrypoint"
+    elif args.section:
+        found = None
+        for s in pe.sections:
+            name = s.Name.rstrip(b"\x00").decode("utf-8", "replace")
+            if name == args.section:
+                found = s
+                break
+        if found is None:
+            raise SystemExit(f"no section named {args.section!r}")
+        rva = found.VirtualAddress
+        size = found.Misc_VirtualSize
+        label = f"section {args.section}"
+    elif args.rva is not None:
+        rva = args.rva
+        size = args.count * 16
+        label = f"rva 0x{args.rva:x}"
+    else:
+        raise SystemExit("specify --entry, --section, or --rva")
     rva += args.skip
 
     data = pe.get_memory_mapped_image()[rva : rva + min(size, args.count * 16 + 64)]
     if not data:
         raise SystemExit(f"no data at rva 0x{rva:x}")
 
-    print(f"{args.image.name}: {label}  rva=0x{rva:x}  va=0x{base + rva:x}  "
-          f"in={which_section(pe, rva)}  bits={bits}")
+    # which section the start lands in
+    where = "?"
+    for s in pe.sections:
+        extent = max(s.Misc_VirtualSize, s.SizeOfRawData)
+        if s.VirtualAddress <= rva and rva < s.VirtualAddress + extent:
+            where = s.Name.rstrip(b"\x00").decode("utf-8", "replace")
+            if not where:
+                where = "<unnamed>"
+            break
 
+    print(f"{args.image.name}: {label}  rva=0x{rva:x}  va=0x{base + rva:x}  "
+          f"in={where}  bits={bits}")
+
+    # hexdump
     if args.hex:
         data = data[: args.count]
         for off in range(0, len(data), 16):
             chunk = data[off : off + 16]
-            hexs = " ".join(f"{b:02x}" for b in chunk)
-            text = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+            hex_parts = []
+            text = ""
+            for b in chunk:
+                hex_parts.append(f"{b:02x}")
+                if 32 <= b and b < 127:
+                    text += chr(b)
+                else:
+                    text += "."
+            hexs = " ".join(hex_parts)
             print(f"  {base + rva + off:016x}  {hexs:<47}  |{text}|")
         return 0
 
-    md = Cs(CS_ARCH_X86, CS_MODE_64 if bits == 64 else CS_MODE_32)
+    # disassembly
+    if bits == 64:
+        md = Cs(CS_ARCH_X86, CS_MODE_64)
+    else:
+        md = Cs(CS_ARCH_X86, CS_MODE_32)
     md.detail = False
     n = 0
     for insn in md.disasm(data, base + rva):

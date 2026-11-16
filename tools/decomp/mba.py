@@ -2,7 +2,7 @@
 """
 Symbolic simplification of vgk's obfuscated code, via angr.
 
-docs/vgk-entry-path.md establishes the problem: the body is MBA-obfuscated
+targets/vanguard/docs/vgk-entry-path.md establishes the problem: the body is MBA-obfuscated
 native code, and the status it returns (0xC0000365) appears nowhere in the file
 -- constants are synthesized at runtime rather than stored. So the decision
 cannot be found by reading the disassembly or grepping for values; the
@@ -36,13 +36,6 @@ REGS = ['rax', 'rbx', 'rcx', 'rdx', 'rsi', 'rdi', 'rbp', 'r8', 'r9',
         'r10', 'r11', 'r12', 'r13', 'r14', 'r15']
 
 
-def load(path):
-    # A 68 MB driver with no dependencies we care about: skip libraries, and do
-    # not let angr try to resolve kernel imports it cannot have.
-    return angr.Project(path, auto_load_libs=False,
-                        main_opts={'base_addr': 0x140000000})
-
-
 def run(proj, rva, steps, quiet=False):
     addr = 0x140000000 + rva
     state = proj.factory.blank_state(
@@ -68,7 +61,11 @@ def show(simgr, label, quiet=False):
                 print(f"    {r:4s} = {s.concrete_value:#x}")
             elif not quiet:
                 txt = str(s)
-                print(f"    {r:4s} = {txt[:110]}{'...' if len(txt) > 110 else ''}")
+                if len(txt) > 110:
+                    ellipsis = '...'
+                else:
+                    ellipsis = ''
+                print(f"    {r:4s} = {txt[:110]}{ellipsis}")
 
 
 def main():
@@ -80,7 +77,10 @@ def main():
     ap.add_argument('--quiet', action='store_true')
     a = ap.parse_args()
 
-    proj = load(a.image)
+    # A 68 MB driver with no dependencies we care about: skip libraries, and do
+    # not let angr try to resolve kernel imports it cannot have.
+    proj = angr.Project(a.image, auto_load_libs=False,
+                        main_opts={'base_addr': 0x140000000})
     print(f"loaded {a.image}: arch={proj.arch.name} base={proj.loader.main_object.mapped_base:#x}")
 
     if a.verify:

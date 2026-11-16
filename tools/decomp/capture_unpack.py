@@ -13,7 +13,9 @@ same defeat rehearsed against ground truth we generated.
 
     capture_unpack.py packed --expect plaintext.bin --symbol blob
 """
-import argparse, logging, sys
+import argparse
+import logging
+import sys
 
 for n in ('angr', 'cle', 'pyvex', 'claripy'):
     logging.getLogger(n).setLevel(logging.CRITICAL)
@@ -71,7 +73,9 @@ def main():
                     ok = data == want
                     print(f'    ground truth: {want[:16].hex()} ...')
                     print(f'    MATCH: {ok}')
-                    return 0 if ok else 1
+                    if ok:
+                        return 0
+                    return 1
                 return 0
         smgr.step()
         steps += 1

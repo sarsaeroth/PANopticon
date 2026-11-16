@@ -12,6 +12,11 @@
 # nfqpkt.accept() and its blacklists forward to the real destination -- so the
 # boundary has to live outside the responder.
 #
+# Each run gets its own PID namespace too (--pid --fork --kill-child): the
+# payload is PID 1 there, so when it exits, or unshare is killed, the
+# responders die with it instead of outliving the VM. unshare forwards
+# SIGTERM/SIGINT to the payload, so `timeout` still stops QEMU cleanly.
+#
 # No root is required. `unshare -rn` maps the caller to root inside its own
 # user namespace, which is enough to bring up loopback and bind ports 53 and
 # 80; neither is possible on the host without privilege.
@@ -70,11 +75,11 @@ if [[ "${NETLAB_INSIDE:-0}" == 1 ]]; then
 
   python3 "$HERE/dnsd.py"  --bind 127.0.0.1 --port 53 \
       --zone "$HERE/zone.json" --log "$RUN/dns.log"  >>"$RUN/dns.out"  2>&1 &
-  DNSPID=$!
   python3 "$HERE/ncsid.py" --bind 127.0.0.1 --port 80 \
       --log "$RUN/http.log" >>"$RUN/http.out" 2>&1 &
-  HTTPPID=$!
-  trap 'kill $DNSPID $HTTPPID 2>/dev/null || true' EXIT
+  # No EXIT trap: the exec below replaces this shell, so a trap would never
+  # run. The daemons are reaped instead by the PID namespace set up outside:
+  # when the payload (PID 1 there) exits, the kernel kills everything left.
   # Let the listeners bind before anything depends on them.
   for _ in $(seq 1 50); do
     ss -lntu 2>/dev/null | grep -q ':53 ' && break
@@ -90,13 +95,13 @@ case "${1:-}" in
   exec)
     shift
     [[ "${1:-}" == "--" ]] && shift
-    NETLAB_INSIDE=1 NETLAB_RUN="$RUN" exec unshare -rnm -- "$0" "$@"
+    NETLAB_INSIDE=1 NETLAB_RUN="$RUN" exec unshare -rnm --pid --fork --kill-child -- "$0" "$@"
     ;;
   selftest)
-    NETLAB_INSIDE=1 NETLAB_RUN="$RUN" exec unshare -rnm -- "$0" bash "$HERE/selftest.sh"
+    NETLAB_INSIDE=1 NETLAB_RUN="$RUN" exec unshare -rnm --pid --fork --kill-child -- "$0" bash "$HERE/selftest.sh"
     ;;
   *)
-    sed -n '2,25p' "$0" | sed 's/^# \?//'
+    sed -n '2,29p' "$0" | sed 's/^# \?//'
     exit 2
     ;;
 esac

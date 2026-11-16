@@ -36,7 +36,10 @@ ALONE so they become subscript-on-an-integer errors and the file fails to
 compile. A file that comes out clean is one with no scaling-sensitive site in
 it -- the opposite of quietly rewriting them into something that looks right.
 """
-import argparse, os, re, sys
+import argparse
+import os
+import re
+import sys
 
 # `struct <tag>` needs the keyword AND the tag; without the first alternative
 # here, `struct struct_0 *v84;` matched only from `struct_0` onward, the leading
@@ -59,7 +62,9 @@ CAST_AT_START = re.compile(r'\s*\(\s*' + TYPEWORDS + r'\s*\*+\s*\)')
 
 def wrap_derefs(txt):
     """Cast every dereference whose operand is not already cast."""
-    out, i, n = [], 0, 0
+    out = []
+    i = 0
+    n = 0
     while True:
         j = txt.find('*(', i)
         if j < 0:
@@ -73,7 +78,8 @@ def wrap_derefs(txt):
             out.append(txt[i:j + 2])
             i = j + 2
             continue
-        depth, e = 1, j + 2
+        depth = 1
+        e = j + 2
         while e < len(txt) and depth:
             if txt[e] == '(':
                 depth += 1
@@ -113,7 +119,10 @@ def main():
             continue
         t, n1, n2, n3 = apply(txt)
         open(os.path.join(a.out, os.path.basename(path)), 'w').write(t)
-        f += 1; p += n1; r += n2; d += n3
+        f += 1
+        p += n1
+        r += n2
+        d += n3
     print(f'{f} files: {p:,} pointer decls, {r:,} qword arrays, '
           f'{d:,} dereferences cast')
     return 0

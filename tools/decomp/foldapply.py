@@ -15,14 +15,19 @@ index, so the byte offset is (N*v*S) mod 2^32 and the index is that over S.
 
     foldapply.py <report.tsv> --out <dir>
 """
-import argparse, os, re, sys
+import argparse
+import os
+import re
+import sys
 
 M32 = 0xffffffff
 SIZES = (1, 2, 4, 8)
 
 
 def s32(x):
-    return x - (1 << 32) if x >= (1 << 31) else x
+    if x >= (1 << 31):
+        return x - (1 << 32)
+    return x
 
 
 def sane(p):
@@ -30,17 +35,21 @@ def sane(p):
 
 
 def pick_size(mult, K):
-    bs, bn = 1, -1
+    bs = 1
+    bn = -1
     for S in SIZES:
         n = sum(1 for m in mult if sane((m * K * S) & M32))
         if n > bn:
-            bs, bn = S, n
+            bs = S
+            bn = n
     return bs, bn
 
 
 def apply(txt, var, K, verbose=False):
     pat = re.compile(r'\b(\d{6,12}|0x[0-9a-fA-F]{6,8})\s*\*\s*' + re.escape(var) + r'\b')
-    mult = [int(m.group(1), 0) for m in pat.finditer(txt)]
+    mult = []
+    for m in pat.finditer(txt):
+        mult.append(int(m.group(1), 0))
     if not mult:
         return txt, 0, 1
     S, _ = pick_size(mult, K)

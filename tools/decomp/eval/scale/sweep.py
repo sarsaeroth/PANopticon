@@ -1,20 +1,30 @@
 #!/usr/bin/env python3
 """Measure the pipeline against target size, with per-stage timings."""
-import json, logging, os, re, resource, subprocess, sys, time, random
+import json
+import logging
+import os
+import re
+import resource
+import subprocess
+import sys
+import time
+import random
 
 for n in ('angr', 'cle', 'pyvex', 'claripy'):
     logging.getLogger(n).setLevel(logging.CRITICAL)
-import angr, claripy
+import angr
+import claripy
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 EVAL = os.path.dirname(HERE)
-sys.path.insert(0, EVAL); sys.path.insert(0, HERE)
+sys.path.insert(0, EVAL)
+sys.path.insert(0, HERE)
 from casts import rewrite as rewrite_casts, UnsupportedCast
 from atoms import abstract as abstract_atoms, concretize as concretize_atoms
 from oracle_scale import ORACLES
 from compose import simplify_program, evaluate, save_program
 
-GAMBA = '/home/pgclark/PANopticon/vendor/gamba/src/simplify_general.py'
+GAMBA = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))), 'vendor/gamba/src/simplify_general.py')
 M = (1 << 64) - 1
 CONTROL = re.compile(r'\b(if|else|while|for|goto|switch|do)\b')
 
@@ -24,14 +34,16 @@ def inline(c):
     body = re.sub(r'//[^\n]*', '', body)
     if CONTROL.search(body):
         raise RuntimeError('control flow')
-    assigns, ret = [], None
+    assigns = []
+    ret = None
     for stmt in body.split(';'):
         s = ' '.join(stmt.split())
         if not s:
             continue
         m = re.match(r'^return\s+(.*)$', s)
         if m:
-            ret = m.group(1); continue
+            ret = m.group(1)
+            continue
         m = re.match(r'^(?:[\w\s*]*?\b)?(v\d+)\s*=\s*(.*)$', s)
         if m:
             assigns.append((m.group(1), m.group(2)))
@@ -83,7 +95,8 @@ def main():
             d = proj.analyses.Decompiler(f, cfg=cfg.model)
             row['decomp'] = f'{time.time()-t:.1f}s'
             if not d.codegen:
-                print(f'{name:8s} {row["decomp"]:>8s} {"":>9s} {"":>8s} {"":>8s}  no codegen'); continue
+                print(f'{name:8s} {row["decomp"]:>8s} {"":>9s} {"":>8s} {"":>8s}  no codegen')
+                continue
             def prep(e):
                 # Tigress introduces globals and the decompiler renders their
                 # ADDRESS (`&g_56921f`). That is a runtime constant, not an MBA
@@ -125,9 +138,11 @@ def main():
             row['stmts'] = len(prog)
             row['unsimplified'] = stt['unsimplified']
             save_program(prog, os.path.join(HERE, f'prog_{name}.txt'))
-            rng = random.Random(5); bad = 0
+            rng = random.Random(5)
+            bad = 0
             for _ in range(200):
-                x, y = rng.getrandbits(64), rng.getrandbits(64)
+                x = rng.getrandbits(64)
+                y = rng.getrandbits(64)
                 try:
                     got = evaluate(prog, {'a0': x, 'a1': y})
                 except Exception as ex:
@@ -140,18 +155,22 @@ def main():
                  (f'eval: {row.get("eval_error","?")}' if bad < 0
                   else f'WRONG {bad}/200'))
             row['verdict'] = v
-            done[name] = row; save(done)
+            done[name] = row
+            save(done)
             print(f'{name:8s} {row["decomp"]:>8s} {row["expr"]:>9s} '
                   f'{row["gamba"]:>9s} {row["out"]:>8s} '
                   f'{row.get("peak_child_mb","?"):>7} MB  {v}', flush=True)
         except subprocess.TimeoutExpired:
-            row['gamba'] = 'timeout'; row['verdict'] = 'GAMBA timeout'
-            done[name] = row; save(done)
+            row['gamba'] = 'timeout'
+            row['verdict'] = 'GAMBA timeout'
+            done[name] = row
+            save(done)
             print(f'{name:8s} {row["decomp"]:>8s} {row["expr"]:>9s} '
                   f'{"timeout":>9s} {"":>8s}  GAMBA timeout', flush=True)
         except Exception as e:
             row['verdict'] = f'{type(e).__name__}: {str(e)[:28]}'
-            done[name] = row; save(done)
+            done[name] = row
+            save(done)
             print(f'{name:8s} {row["decomp"]:>8s} {row["expr"]:>9s} '
                   f'{"":>9s} {"":>8s}  {row["verdict"]}', flush=True)
 

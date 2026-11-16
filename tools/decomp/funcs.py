@@ -15,33 +15,13 @@ function happened to reach them.
 
     funcs.py vgk.sys --coverage cov.bin
 """
-import argparse, collections, sys, os
+import argparse
+import collections
+import sys
+import os
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cfg as cfgmod
-
-
-def group(blocks):
-    entries = {b['callee'] for b in blocks.values()
-               if b.get('callee') is not None and b['callee'] in blocks}
-    owner, bodies = {}, {}
-    for e in sorted(entries):
-        body, work = set(), [e]
-        while work:
-            a = work.pop()
-            if a in body or a not in blocks:
-                continue
-            body.add(a)
-            blk = blocks[a]
-            if blk['term'] in ('ret', 'retf', 'iret', 'iretd', 'iretq'):
-                continue
-            for t in blk['targets']:
-                if t in blocks and t not in entries:
-                    work.append(t)
-        bodies[e] = body
-        for b in body:
-            owner.setdefault(b, e)
-    return entries, bodies, owner
 
 
 def main():
@@ -54,11 +34,40 @@ def main():
     ib, secs = cfgmod.load_image(a.image)
     leaders = cfgmod.leaders_from(open(a.coverage, 'rb').read())
     blocks = cfgmod.build(secs, ib, leaders)
-    merged, _ = cfgmod.collapse(blocks)
+    merged, _, _ = cfgmod.collapse(blocks)
     print(f'{len(merged):,} collapsed blocks from {len(leaders):,} leaders')
 
-    entries, bodies, owner = group(merged)
-    sizes = sorted((len(v) for v in bodies.values()), reverse=True)
+    # function entries are direct call targets; a body is everything reachable
+    # from its entry without passing another entry or a return
+    entries = set()
+    for b in merged.values():
+        if b.get('callee') is not None and b['callee'] in merged:
+            entries.add(b['callee'])
+    owner = {}
+    bodies = {}
+    for e in sorted(entries):
+        body = set()
+        work = [e]
+        while work:
+            blk_rva = work.pop()
+            if blk_rva in body or blk_rva not in merged:
+                continue
+            body.add(blk_rva)
+            blk = merged[blk_rva]
+            if blk['term'] in ('ret', 'retf', 'iret', 'iretd', 'iretq'):
+                continue
+            for t in blk['targets']:
+                if t in merged and t not in entries:
+                    work.append(t)
+        bodies[e] = body
+        for b in body:
+            if b not in owner:
+                owner[b] = e
+
+    sizes = []
+    for v in bodies.values():
+        sizes.append(len(v))
+    sizes.sort(reverse=True)
     assigned = len(owner)
     print(f'\nfunction entries (direct call targets) : {len(entries):,}')
     print(f'blocks assigned to a function          : {assigned:,} '
@@ -71,15 +80,24 @@ def main():
         for p in (50, 75, 90, 99):
             print(f'   p{p:<3} {sizes[int(len(sizes)*p/100)-1]:,}')
 
-    insns = {e: sum(len(merged[b]['insns']) for b in body)
-             for e, body in bodies.items()}
-    top = sorted(insns.items(), key=lambda kv: -kv[1])[:8]
+    insns = {}
+    for e, body in bodies.items():
+        total = 0
+        for b in body:
+            total += len(merged[b]['insns'])
+        insns[e] = total
+    ranked = list(insns.items())
+    ranked.sort(key=lambda kv: -kv[1])
+    top = ranked[:8]
     print('\nlargest functions by instruction count:')
     for e, n in top:
         print(f'   {e:#09x}  {len(bodies[e]):4d} blocks  {n:6,} insns  '
               f'[{merged[e]["sec"]}]')
 
-    small = [e for e, b in bodies.items() if len(b) >= a.min_blocks]
+    small = []
+    for e, b in bodies.items():
+        if len(b) >= a.min_blocks:
+            small.append(e)
     print(f'\nfunctions with >= {a.min_blocks} blocks: {len(small):,} '
           f'-- these are what slice.py can be pointed at')
     return 0

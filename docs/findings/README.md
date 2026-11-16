@@ -12,18 +12,16 @@ results it keeps.
 | Day | Headline |
 |---|---|
 | [2026-08-17](2026-08-17.md) | Plan recovered; the "non-PANDA" decision has no documentary record anywhere |
-| [2026-08-18](2026-08-18.md) | Vanguard is MBA-obfuscated native code, not VM bytecode; T1 measured boot up under TCG |
 | [2026-08-19](2026-08-19.md) | Upstream PANDA cannot run the harness; T1 deterministic replay closed, TPM in the journal |
 | [2026-08-20](2026-08-20.md) | TCG implements 3 of 15 SVM features — Hyper-V's pre-flight check rejects it; L2 execution works |
 | [2026-08-21](2026-08-21.md) | PANDA settled: forward-port onto modern QEMU. Anti-taint detected and defeated, 17/24 vs 0/24 |
-| [2026-08-22](2026-08-22.md) | Lab network indistinguishable from real; Vanguard log format leaks equality between records |
-| [2026-08-23](2026-08-23.md) | `vgk` traced to `DriverEntry` returning `0xC0000365`, a value stored nowhere in the file |
 | [2026-08-24](2026-08-24.md) | Decomp pipeline stood up, then calibrated against Tigress — and found aimed wrong |
-| [2026-08-25](2026-08-25.md) | `.riot1` is one shared 6.16 MB runtime across all three binaries; tier-3 `vgc` plaintext carved from a frozen guest |
-| [2026-08-28](2026-08-28.md) | Vanguard's logs broken — a many-time XOR pad, cracked from a memory dump after cryptanalysis was *proved* impossible |
-| [2026-08-29](2026-08-29.md) | Real-install logs decrypted: `vgk` logs handle operations and process events with EPROCESS pointers and image names |
-| [2026-08-30](2026-08-30.md) | HVCI and machine.cfg eliminated; nine candidates down, the `vgk` refusal still unexplained |
-| [2026-08-31](2026-08-31.md) | CFG collapses 51.7% — and the measurement that set the project's priorities was seeing 28.6% of the executed code |
+| [2026-09-01](2026-09-01.md) | PANDA forward-port: a TCG→LLVM lifter emitting verifiable IR for a whole boot, taint over it, and taint proven flowing through JIT-executed IR |
+| [2026-09-02](2026-09-02.md) | execute_llvm: lifted+instrumented TBs JIT-compile in-process (500/500), and the four faithful-execution pieces built (3 verified, cpu-exec hook dormant) |
+
+Target-specific days (Vanguard: vgk tracing, log crypto, corpus decomp, the
+refusal hunt) live with the target, in `targets/vanguard/docs/findings/`,
+which is its own repository.
 
 ## Wins
 

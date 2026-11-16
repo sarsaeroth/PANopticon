@@ -24,7 +24,9 @@ that get executed. Nothing here is hand-derived.
 
 Usage: run.sh taint_seed.py <target>
 """
-import json, os, sys
+import json
+import os
+import sys
 from pandare import Panda
 
 TARGET = sys.argv[1] if len(sys.argv) > 1 else "at_none"
@@ -59,8 +61,17 @@ def at_main(cpu, tb, h):
                         f"(at main, before compute is translated)")
 
 
-COMPUTE_LO = S.get("count_lo", S["compute"])
-COMPUTE_HI = S.get("count_hi", S["compute"] + S.get("compute_size", 0))
+# block-count window: symmap's count range, else compute() alone
+if "count_lo" in S:
+    COMPUTE_LO = S["count_lo"]
+else:
+    COMPUTE_LO = S["compute"]
+if "count_hi" in S:
+    COMPUTE_HI = S["count_hi"]
+elif "compute_size" in S:
+    COMPUTE_HI = S["compute"] + S["compute_size"]
+else:
+    COMPUTE_HI = S["compute"]
 
 
 @panda.cb_before_block_exec
@@ -70,7 +81,7 @@ def count_blocks(cpu, tb):
     Counting every block in the system instead gave ~4M and was dominated by
     the guest, which says nothing about the transform.
     """
-    if state["labelled"] and not state["done"] and COMPUTE_LO <= tb.pc < COMPUTE_HI:
+    if state["labelled"] and not state["done"] and COMPUTE_LO <= tb.pc and tb.pc < COMPUTE_HI:
         state["blocks"] += 1
 
 
@@ -88,12 +99,17 @@ def at_result(cpu, tb, h):
     print(f"=== {TARGET} ===")
     for line in state["log"]:
         print(" ", line)
-    print(f"  RESULT   value={val:#010x} correct={val == 0x59d4c3ff}")
-    print(f"  TAINTED  {'YES' if hit else 'NO'}")
+    correct = val == 0x59d4c3ff
+    if hit:
+        hit_word = "YES"
+    else:
+        hit_word = "NO"
+    print(f"  RESULT   value={val:#010x} correct={correct}")
+    print(f"  TAINTED  {hit_word}")
     print(f"  BLOCKS   {state['blocks']} basic blocks in "
           f"[{COMPUTE_LO:#x},{COMPUTE_HI:#x})")
-    print(f"  MACHINE  {TARGET},{val:#010x},{val == 0x59d4c3ff},"
-          f"{'YES' if hit else 'NO'},{state['blocks']}")
+    print(f"  MACHINE  {TARGET},{val:#010x},{correct},"
+          f"{hit_word},{state['blocks']}")
     panda.end_analysis()
 
 

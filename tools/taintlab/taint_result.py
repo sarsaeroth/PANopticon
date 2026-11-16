@@ -78,7 +78,10 @@ def at_compute_entry(cpu, tb, h):
     if not panda.taint_enabled():
         panda.taint_enable()
     if MODE == "consts":
-        offs = [b + i for b in S["const_offsets"] for i in range(4)]
+        offs = []
+        for b in S["const_offsets"]:
+            for i in range(4):
+                offs.append(b + i)
     else:
         offs = list(range(S["prog_len"]))
     n = 0
@@ -91,9 +94,12 @@ def at_compute_entry(cpu, tb, h):
         except Exception:
             pass
     state["labelled"] = n
+    if MODE == "consts":
+        offsets_note = f" (constants at offsets {S['const_offsets']})"
+    else:
+        offsets_note = ""
     state["log"].append(f"mode={MODE}: labelled {n}/{len(offs)} bytes at {S['prog']:#x}"
-                        + (f" (constants at offsets {S['const_offsets']})"
-                           if MODE == "consts" else ""))
+                        + offsets_note)
 
 
 @panda.hook(S["dispatch"], kernel=False)
@@ -131,7 +137,11 @@ def at_result(cpu, tb, h):
           f"with a tainted register={state['dispatch_tainted']}")
     if state["result"]:
         val, hit = state["result"]
-        print(f"  RESULT   value={val:#010x}  tainted={'YES' if hit else 'NO'}")
+        if hit:
+            hit_word = "YES"
+        else:
+            hit_word = "NO"
+        print(f"  RESULT   value={val:#010x}  tainted={hit_word}")
         # In "all" mode the dispatch site is tainted by construction wherever
         # labelling worked, so it gates validity. In "consts" mode the opcodes
         # are NOT labelled, so an untainted dispatch site is expected and says

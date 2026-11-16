@@ -75,8 +75,13 @@ class QMP:
             if "event" in r:
                 continue
             if "error" in r:
-                raise RuntimeError(r["error"].get("desc", str(r["error"])))
-            return r.get("return", {})
+                err = r["error"]
+                if "desc" in err:
+                    raise RuntimeError(err["desc"])
+                raise RuntimeError(str(err))
+            if "return" in r:
+                return r["return"]
+            return {}
 
     def hmp(self, line: str) -> str:
         return self.cmd("human-monitor-command", **{"command-line": line})
@@ -86,7 +91,9 @@ def main() -> int:
     if len(sys.argv) < 3:
         print(__doc__)
         return 2
-    sock, op, rest = sys.argv[1], sys.argv[2], sys.argv[3:]
+    sock = sys.argv[1]
+    op = sys.argv[2]
+    rest = sys.argv[3:]
     q = QMP(sock)
 
     if op == "status":
@@ -94,18 +101,26 @@ def main() -> int:
         print(f"running={st.get('running')}  status={st.get('status')}")
         for c in q.cmd("query-cpus-fast"):
             print(f"  cpu {c.get('cpu-index')}  {c.get('target')}  thread={c.get('thread-id')}")
-        print(q.hmp("info registers").split("\n")[0] if st.get("status") == "paused" else "", end="")
+        if st.get("status") == "paused":
+            first_line = q.hmp("info registers").split("\n")[0]
+            print(first_line, end="")
+        else:
+            print("", end="")
     elif op == "screendump":
         q.cmd("screendump", filename=rest[0])
         print(f"wrote {rest[0]}")
     elif op in ("savevm", "loadvm"):
         print(q.hmp(f"{op} {rest[0]}").strip() or f"{op} {rest[0]}: ok")
     elif op == "pmemsave":
-        addr, size, path = int(rest[0], 0), int(rest[1], 0), rest[2]
+        addr = int(rest[0], 0)
+        size = int(rest[1], 0)
+        path = rest[2]
         q.cmd("pmemsave", val=addr, size=size, filename=path)
         print(f"wrote {size} bytes of guest physical memory from 0x{addr:x} to {path}")
     elif op == "memsave":
-        addr, size, path = int(rest[0], 0), int(rest[1], 0), rest[2]
+        addr = int(rest[0], 0)
+        size = int(rest[1], 0)
+        path = rest[2]
         q.cmd("memsave", val=addr, size=size, filename=path)
         print(f"wrote {size} bytes of guest virtual memory from 0x{addr:x} to {path}")
     elif op == "type":
@@ -120,7 +135,10 @@ def main() -> int:
             if ch in KEYMAP:
                 q.hmp("sendkey " + KEYMAP[ch])
             elif ch.isalnum():
-                q.hmp("sendkey " + (("shift-" + ch.lower()) if ch.isupper() else ch))
+                if ch.isupper():
+                    q.hmp("sendkey shift-" + ch.lower())
+                else:
+                    q.hmp("sendkey " + ch)
             else:
                 continue
             time.sleep(delay)
@@ -134,7 +152,12 @@ def main() -> int:
             print(q.hmp(line))
     elif op == "raw":
         msg = json.loads(rest[0])
-        print(json.dumps(q.cmd(msg["execute"], **msg.get("arguments", {})), indent=2))
+        arguments = {}
+        if "arguments" in msg:
+            arguments = msg["arguments"]
+        # ** is required here: QMP argument names are not Python identifiers
+        reply = q.cmd(msg["execute"], **arguments)
+        print(json.dumps(reply, indent=2))
     else:
         print(f"unknown op {op!r}")
         return 2

@@ -1,5 +1,5 @@
 # Large redistributable-sensitive binaries — kept locally, not in version control
-vanguard/binaries/
+targets/vanguard/binaries/
 
 # VM images, recordings, large captures
 traces/
@@ -41,7 +41,8 @@ harness/state/
 harness/iso/
 
 # Third-party source trees (QEMU/PANDA forks)
-vendor/
+vendor/*
+!vendor/qemu
 
 # Beads / Dolt files (added by bd init)
 .dolt/
@@ -58,8 +59,17 @@ harness/state/win10/trace-*.log
 harness/state/win10/gdb-run.log
 harness/state/win10/launch*.log
 
-# Decompiled corpora — generated, and very large. docs/decomp-output holds
+# Decompiled corpora — generated, and very large. targets/vanguard/docs/decomp-output holds
 # 600,000+ .c files across the vgc/vgm/vgk sweeps plus multi-megabyte CFG dumps;
 # they are reproducible from the binaries with tools/decomp/*.sh and do not
 # belong in history. The findings that cite them record the numbers instead.
-docs/decomp-output/
+targets/vanguard/docs/decomp-output/
+
+# Per-target code (targets/vanguard, targets/falcon, ...) lives in its own
+# repository under targets/<name>; the platform repo never tracks it.
+targets/
+
+# Runtime output
+tools/netlab/run/
+# Local toolchains (fetched, not authored)
+tools/jdk/

@@ -18,7 +18,11 @@ binary that will actually be executed.
 
 Usage: symmap.py <binary>...   -> writes tools/taintlab/symmap.json
 """
-import json, re, subprocess, sys, os
+import json
+import re
+import subprocess
+import sys
+import os
 
 def nm_sym(binary, name):
     out = subprocess.run(["nm", binary], capture_output=True, text=True).stdout
@@ -37,29 +41,6 @@ def nm_size(binary, name):
             return int(p[1], 16)
     return None
 
-def post_call(binary, compute_addr):
-    """Address of the instruction following `call compute` inside main."""
-    out = subprocess.run(["objdump", "-d", "--no-show-raw-insn", binary],
-                         capture_output=True, text=True).stdout
-    in_main = False
-    prev_was_call = False
-    for line in out.splitlines():
-        if re.match(r'^[0-9a-f]+ <main>:', line):
-            in_main = True; continue
-        if in_main and re.match(r'^[0-9a-f]+ <', line):
-            break
-        m = re.match(r'\s*([0-9a-f]+):\s+(.*)', line)
-        if not m or not in_main:
-            continue
-        addr, insn = int(m.group(1), 16), m.group(2)
-        if prev_was_call:
-            return addr
-        # match the call by target address, not by symbol text
-        c = re.match(r'call\s+([0-9a-f]+)', insn)
-        if c and int(c.group(1), 16) == compute_addr:
-            prev_was_call = True
-    return None
-
 out = {}
 for b in sys.argv[1:]:
     name = os.path.basename(b)
@@ -67,19 +48,53 @@ for b in sys.argv[1:]:
     s = nm_sym(b, "seed")
     m = nm_sym(b, "main")
     if c is None or s is None or m is None:
-        print(f"{name}: SKIP (compute={c} seed={s} main={m})"); continue
-    pc = post_call(b, c)
+        print(f"{name}: SKIP (compute={c} seed={s} main={m})")
+        continue
+
+    # post_call: address of the instruction following `call compute` inside main
+    dis = subprocess.run(["objdump", "-d", "--no-show-raw-insn", b],
+                         capture_output=True, text=True).stdout
+    pc = None
+    in_main = False
+    prev_was_call = False
+    for line in dis.splitlines():
+        if re.match(r'^[0-9a-f]+ <main>:', line):
+            in_main = True
+            continue
+        if in_main and re.match(r'^[0-9a-f]+ <', line):
+            break
+        mm = re.match(r'\s*([0-9a-f]+):\s+(.*)', line)
+        if not mm or not in_main:
+            continue
+        addr = int(mm.group(1), 16)
+        insn = mm.group(2)
+        if prev_was_call:
+            pc = addr
+            break
+        # match the call by target address, not by symbol text
+        call = re.match(r'call\s+([0-9a-f]+)', insn)
+        if call and int(call.group(1), 16) == c:
+            prev_was_call = True
     if pc is None:
-        print(f"{name}: SKIP (no call site found)"); continue
+        print(f"{name}: SKIP (no call site found)")
+        continue
+
     # Block counting must span every function that does the work. In the
     # launder.c targets the channel lives in launder(), called from compute(),
     # so a range covering compute alone would miss all of it.
-    lo, hi = c, c + (nm_size(b, "compute") or 0)
+    compute_size = nm_size(b, "compute")
+    if not compute_size:
+        compute_size = 0
+    lo = c
+    hi = c + compute_size
     la = nm_sym(b, "launder")
     if la is not None:
+        launder_size = nm_size(b, "launder")
+        if not launder_size:
+            launder_size = 0
         lo = min(lo, la)
-        hi = max(hi, la + (nm_size(b, "launder") or 0))
-    out[name] = {"main": m, "compute": c, "compute_size": nm_size(b, "compute") or 0,
+        hi = max(hi, la + launder_size)
+    out[name] = {"main": m, "compute": c, "compute_size": compute_size,
                  "count_lo": lo, "count_hi": hi,
                  "seed": s, "seed_len": 12, "post_call": pc}
     print(f"{name}: main={m:#x} compute={c:#x} (+{out[name]['compute_size']:#x}) "

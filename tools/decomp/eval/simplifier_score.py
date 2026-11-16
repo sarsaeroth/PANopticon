@@ -8,7 +8,13 @@ the other two tools, so a result here is informative rather than confirmatory.
 
   Simplifier.exe lives on the Windows side; pass its path or set SIMPLIFIER_EXE.
 """
-import argparse, os, random, re, subprocess, sys, time
+import argparse
+import os
+import random
+import re
+import subprocess
+import sys
+import time
 
 M = (1 << 64) - 1
 

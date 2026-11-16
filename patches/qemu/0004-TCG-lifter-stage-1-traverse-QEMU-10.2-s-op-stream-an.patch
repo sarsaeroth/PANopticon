@@ -1,0 +1,760 @@
+From 27b71048a26bb11c1ac67903690085d823557dfd Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Fri, 21 Aug 2026 18:00:37 -0600
+Subject: [PATCH 4/7] TCG lifter, stage 1: traverse QEMU 10.2's op stream and
+ measure coverage
+
+First step of pan-ty7.7. Establishes the traversal against 10.2's TCG and
+reports what it sees, so the lifter's opcode coverage is measured against real
+workloads rather than guessed from tcg-opc.h. TCG still executes throughout;
+generate_llvm only adds a second consumer of the same ops.
+
+Result: 42 distinct opcodes, not 128.
+
+  tools/svmtest   3500 blocks  101828 ops  41 opcodes  752 const-temp refs
+  SeaBIOS boot    6100 blocks  182889 ops  42 opcodes  1321 const-temp refs
+
+and RESULT PASS still holds on svmtest with lifting on. Type unification shows
+up as both i32 and i64 against nearly every arithmetic opcode, so reading
+TCGOP_TYPE is the common path rather than an edge case, and TEMP_CONST really
+is load-bearing -- roughly one operand in eighty.
+
+The C++ side does not include QEMU headers. Upstream PANDA makes them parse
+from C++ with macro tricks in cheaders.h; that worked against 2.9 and does not
+against 10.2, where qom/object.h uses `class` as an identifier, qemu/atomic.h
+needs typeof_strip_qual, exec/breakpoint.h needs vaddr, and memopidx.h relies
+on C's implicit enum conversions. Each is fixable and the set grows every
+release. panda/llvm/tcg-bridge.c is compiled as C, includes what it likes, and
+hands the lifter POD structs; the mirrored enums are checked against TCG's with
+QEMU_BUILD_BUG_ON, because a silent divergence there would mis-lift every
+block.
+
+Build integration: 'cpp' added to project() languages and to all_languages so
+C++ gets the same -iquote paths as C, cpp_std raised to gnu++17 for LLVM 21
+headers, and cpp_args added alongside c_args on the target library so the
+lifter gets COMPILING_PER_TARGET and CONFIG_TARGET. Without those, cpu.h
+reports "included from common code" and every TARGET_* macro is poisoned.
+
+LLVM is not installed system-wide here; vendor/llvm-root holds an unpacked
+llvm-21-dev obtained without root (apt-get download + dpkg-deb -x), and
+llvm-config reports the relocated prefix correctly. Detection lives in the
+top-level meson.build because add_project_arguments refuses to run after a
+build target is declared.
+
+panda_enable_llvm() refuses execute_llvm rather than silently ignoring it: a
+caller that believes it is executing lifted IR when it is not would draw wrong
+conclusions from everything downstream.
+---
+ accel/tcg/translate-all.c         |  14 ++-
+ meson.build                       |  52 +++++++--
+ panda/include/panda/tcg-bridge.h  |  92 +++++++++++++++
+ panda/include/panda/tcg-llvm.h    |  39 +++++++
+ panda/llvm/tcg-bridge.c           | 105 +++++++++++++++++
+ panda/llvm/tcg-llvm.cpp           | 187 ++++++++++++++++++++++++++++++
+ panda/meson.build                 |  13 ++-
+ panda/panda.symbols               |   8 ++
+ panda/plugins/llvmstat/llvmstat.c |  30 +++++
+ panda/src/callbacks.c             |  32 +++++
+ 10 files changed, 563 insertions(+), 9 deletions(-)
+ create mode 100644 panda/include/panda/tcg-bridge.h
+ create mode 100644 panda/include/panda/tcg-llvm.h
+ create mode 100644 panda/llvm/tcg-bridge.c
+ create mode 100644 panda/llvm/tcg-llvm.cpp
+ create mode 100644 panda/plugins/llvmstat/llvmstat.c
+
+diff --git a/accel/tcg/translate-all.c b/accel/tcg/translate-all.c
+index fba4e9d..b0af276 100644
+--- a/accel/tcg/translate-all.c
++++ b/accel/tcg/translate-all.c
+@@ -33,6 +33,7 @@
+ #include "tb-jmp-cache.h"
+ #include "tb-hash.h"
+ #include "tb-context.h"
++#include "panda/tcg-llvm.h"
+ #include "tb-internal.h"
+ #include "internal-common.h"
+ #include "tcg/perf.h"
+@@ -254,7 +255,18 @@ static int setjmp_gen_code(CPUArchState *env, TranslationBlock *tb,
+     tcg_ctx->cpu = NULL;
+     *max_insns = tb->icount;
+ 
+-    return tcg_gen_code(tcg_ctx, tb, pc);
++    int r = tcg_gen_code(tcg_ctx, tb, pc);
++
++    /*
++     * Lift after host codegen, not before: tcg_gen_code may still rewrite the
++     * op stream (liveness, register allocation), and the lifter must see what
++     * actually ran. TCG continues to execute -- generate_llvm only adds a
++     * second consumer of the same ops.
++     */
++    if (generate_llvm && tcg_llvm_translator) {
++        tcg_llvm_gen_code(tcg_llvm_translator, tcg_ctx, tb);
++    }
++    return r;
+ }
+ 
+ /* Called with mmap_lock held for user mode emulation.  */
+diff --git a/meson.build b/meson.build
+index 071db51..a756f6b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1,5 +1,8 @@
+-project('qemu', ['c'], meson_version: '>=1.5.0',
+-        default_options: ['warning_level=1', 'c_std=gnu11', 'cpp_std=gnu++11', 'b_colorout=auto',
++# 'cpp' is added for PANDA's TCG->LLVM lifter (panda/llvm/tcg-llvm.cpp), which
++# is C++ because LLVM's API is. cpp_std is raised to gnu++17: LLVM 21 headers
++# require C++17, and QEMU's default of gnu++11 will not compile them.
++project('qemu', ['c', 'cpp'], meson_version: '>=1.5.0',
++        default_options: ['warning_level=1', 'c_std=gnu11', 'cpp_std=gnu++17', 'b_colorout=auto',
+                           'b_staticpic=false', 'stdsplit=false', 'optimization=2', 'b_pie=true'],
+         version: files('VERSION'))
+ 
+@@ -77,11 +80,11 @@ sh = find_program('sh')
+ python = import('python').find_installation()
+ 
+ cc = meson.get_compiler('c')
+-all_languages = ['c']
+-if host_os == 'windows' and add_languages('cpp', required: false, native: false)
+-  all_languages += ['cpp']
+-  cxx = meson.get_compiler('cpp')
+-endif
++# 'cpp' is unconditional now: project() declares it for PANDA's TCG->LLVM
++# lifter, so the compiler always exists and C++ sources need the same -iquote
++# include paths as C. Upstream adds it only on Windows.
++all_languages = ['c', 'cpp']
++cxx = meson.get_compiler('cpp')
+ if host_os == 'darwin' and \
+    add_languages('objc', required: true, native: false)
+   all_languages += ['objc']
+@@ -795,6 +798,36 @@ if host_os == 'linux'
+                         language: all_languages)
+ endif
+ 
++# PANDA's TCG->LLVM lifter needs LLVM headers on the C++ include path. There is
++# no system llvm-dev here, so vendor/llvm-root holds an unpacked llvm-21-dev
++# (apt-get download + dpkg-deb -x, no root required) and llvm-config is located
++# explicitly. Detection must happen before any build target is declared,
++# because add_project_arguments refuses to run afterwards.
++panda_llvm_enabled = false
++panda_llvm_libdir = ''
++panda_llvm_config = find_program(
++  meson.current_source_dir() / '..' / 'llvm-root' / 'usr' / 'lib' / 'llvm-21' / 'bin' / 'llvm-config',
++  required: false)
++if panda_llvm_config.found()
++  panda_llvm_enabled = true
++  panda_llvm_libdir = run_command(panda_llvm_config, '--libdir', check: true).stdout().strip()
++  panda_llvm_incdir = run_command(panda_llvm_config, '--includedir', check: true).stdout().strip()
++  panda_llvm_cxxflags = run_command(panda_llvm_config, '--cxxflags', check: true).stdout().strip().split()
++  # Take only the defines and the language standard. LLVM's full cxxflags carry
++  # warning and codegen options that conflict with QEMU's own set.
++  panda_llvm_keep = ['-I' + panda_llvm_incdir]
++  foreach f : panda_llvm_cxxflags
++    if f.startswith('-D') or f.startswith('-std=')
++      panda_llvm_keep += f
++    endif
++  endforeach
++  add_project_arguments(panda_llvm_keep, language: ['cpp'])
++  message('panda: LLVM lifter enabled, ' +
++          run_command(panda_llvm_config, '--version', check: true).stdout().strip())
++else
++  message('panda: no llvm-config in vendor/llvm-root, lifter disabled')
++endif
++
+ add_project_arguments('-iquote', '.',
+                       '-iquote', meson.current_source_dir(),
+                       '-iquote', meson.current_source_dir() / 'include',
+@@ -4396,6 +4429,11 @@ foreach target : target_dirs
+                  objects: objects,
+                  include_directories: target_inc,
+                  c_args: c_args,
++                 # PANDA's lifter is C++ and target-specific, so it needs the
++                 # same COMPILING_PER_TARGET/CONFIG_TARGET defines as the C
++                 # sources; without them cpu.h reports "included from common
++                 # code" and every TARGET_* macro is poisoned.
++                 cpp_args: c_args,
+                  build_by_default: false)
+ 
+   if target.endswith('-softmmu')
+diff --git a/panda/include/panda/tcg-bridge.h b/panda/include/panda/tcg-bridge.h
+new file mode 100644
+index 0000000..42f8cc0
+--- /dev/null
++++ b/panda/include/panda/tcg-bridge.h
+@@ -0,0 +1,92 @@
++/*
++ * A plain-C view of the TCG op stream, for the C++ lifter.
++ *
++ * Upstream PANDA includes QEMU's headers directly from C++ and makes them
++ * parse with macro tricks in cheaders.h (`#define typename`, `#define new`,
++ * ...). That worked against QEMU 2.9. It does not against 10.2: qom/object.h
++ * uses `class` as an identifier, qemu/atomic.h relies on typeof_strip_qual,
++ * exec/breakpoint.h needs `vaddr`, and memopidx.h assumes C's implicit
++ * enum conversions. Each is separately fixable and the set grows with every
++ * QEMU release.
++ *
++ * So the C++ side does not see QEMU headers at all. This bridge is compiled as
++ * C, includes whatever it likes, and hands the lifter POD structs. The cost is
++ * one indirection per op; lifting dominates that by orders of magnitude, and
++ * the boundary means QEMU header churn stops being a C++ problem.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++#pragma once
++
++#include <stdint.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Mirrors of TCG enums, so the C++ side needs no QEMU headers. Checked against
++ * the real values by static assertions in tcg-bridge.c -- a silent divergence
++ * here would mis-lift every block. */
++enum {
++    PANDA_TCG_TYPE_I32 = 0,
++    PANDA_TCG_TYPE_I64 = 1,
++    PANDA_TCG_TYPE_I128 = 2,
++    PANDA_TCG_TYPE_V64 = 3,
++    PANDA_TCG_TYPE_V128 = 4,
++    PANDA_TCG_TYPE_V256 = 5,
++};
++
++enum {
++    PANDA_TEMP_EBB = 0,
++    PANDA_TEMP_TB = 1,
++    PANDA_TEMP_GLOBAL = 2,
++    PANDA_TEMP_FIXED = 3,
++    PANDA_TEMP_CONST = 4,
++};
++
++typedef struct PandaTcgOp {
++    uint32_t opc;
++    uint32_t type;          /* TCGOP_TYPE; meaningless when opc is call */
++    uint32_t nargs;
++    uint32_t callo;         /* call only */
++    uint32_t calli;         /* call only */
++    const uint64_t *args;   /* borrowed, valid for the callback's duration */
++} PandaTcgOp;
++
++typedef struct PandaTcgTemp {
++    uint32_t kind;          /* PANDA_TEMP_* */
++    uint32_t type;          /* PANDA_TCG_TYPE_* */
++    int64_t val;            /* meaningful when kind == PANDA_TEMP_CONST */
++    int64_t mem_offset;     /* offset from mem_base, for globals */
++    int32_t mem_base;       /* temp index of the base, -1 if none */
++    const char *name;       /* may be NULL */
++} PandaTcgTemp;
++
++typedef void (*panda_tcg_op_fn)(void *user, const PandaTcgOp *op);
++
++/* Walk the op stream of a TCGContext in order. */
++void panda_tcg_walk_ops(void *tcg_ctx, panda_tcg_op_fn fn, void *user);
++
++/* Describe the temp an argument refers to. Returns 0 on success, -1 if the
++ * argument is not a temp index (a label, immediate or helper pointer). */
++int panda_tcg_temp_info(void *tcg_ctx, uint64_t arg, PandaTcgTemp *out);
++
++/* True if this opcode's arguments are temps at all. call/br/set_label/goto_tb
++ * and insn_start carry labels, immediates and pointers instead. */
++int panda_tcg_op_args_are_temps(uint32_t opc);
++
++const char *panda_tcg_op_name(uint32_t opc);
++uint32_t panda_tcg_nb_temps(void *tcg_ctx);
++uint32_t panda_tcg_nb_globals(void *tcg_ctx);
++
++/* Opcodes the lifter special-cases, exposed so the C++ side needs no tcg-opc.h. */
++uint32_t panda_tcg_opc_call(void);
++uint32_t panda_tcg_opc_insn_start(void);
++uint32_t panda_tcg_opc_br(void);
++uint32_t panda_tcg_opc_set_label(void);
++uint32_t panda_tcg_opc_goto_tb(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/panda/include/panda/tcg-llvm.h b/panda/include/panda/tcg-llvm.h
+new file mode 100644
+index 0000000..de090d0
+--- /dev/null
++++ b/panda/include/panda/tcg-llvm.h
+@@ -0,0 +1,39 @@
++/*
++ * TCG -> LLVM lifting.
++ *
++ * Forward-port of panda/llvm/tcg-llvm.cpp to QEMU 10.2 (pan-ty7.7). See
++ * docs/tcg-lifter-port-map.md for what changed between the two TCG versions.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++#pragma once
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#include <stdbool.h>
++
++typedef struct TCGLLVMTranslator TCGLLVMTranslator;
++typedef struct TCGContext TCGContext;
++typedef struct TranslationBlock TranslationBlock;
++
++extern TCGLLVMTranslator *tcg_llvm_translator;
++
++/* Set by -d llvm_asm or panda_enable_llvm(); consulted in translate-all.c. */
++extern int generate_llvm;
++extern int execute_llvm;
++
++void tcg_llvm_initialize(void);
++void tcg_llvm_destroy(void);
++
++/* Lift one translation block. Called after tcg_gen_code, so the op stream is
++ * still intact and the block's host code already exists. */
++void tcg_llvm_gen_code(TCGLLVMTranslator *l, TCGContext *s, TranslationBlock *tb);
++
++/* Diagnostics: what the lifter has seen. Reported at destroy. */
++void tcg_llvm_report(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/panda/llvm/tcg-bridge.c b/panda/llvm/tcg-bridge.c
+new file mode 100644
+index 0000000..74ee5de
+--- /dev/null
++++ b/panda/llvm/tcg-bridge.c
+@@ -0,0 +1,105 @@
++/*
++ * Plain-C view of the TCG op stream. See panda/tcg-bridge.h for why this
++ * exists rather than the C++ lifter including QEMU headers directly.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++
++#include "qemu/osdep.h"
++#include "tcg/tcg.h"
++#include "panda/tcg-bridge.h"
++
++/*
++ * The mirrored enums in the header must match TCG's. If TCG renumbers, the
++ * lifter would otherwise emit i32 code for i64 values with no diagnostic.
++ */
++QEMU_BUILD_BUG_ON((int)PANDA_TCG_TYPE_I32 != (int)TCG_TYPE_I32);
++QEMU_BUILD_BUG_ON((int)PANDA_TCG_TYPE_I64 != (int)TCG_TYPE_I64);
++QEMU_BUILD_BUG_ON((int)PANDA_TCG_TYPE_V64 != (int)TCG_TYPE_V64);
++QEMU_BUILD_BUG_ON((int)PANDA_TCG_TYPE_V128 != (int)TCG_TYPE_V128);
++QEMU_BUILD_BUG_ON((int)PANDA_TCG_TYPE_V256 != (int)TCG_TYPE_V256);
++QEMU_BUILD_BUG_ON((int)PANDA_TEMP_EBB != (int)TEMP_EBB);
++QEMU_BUILD_BUG_ON((int)PANDA_TEMP_TB != (int)TEMP_TB);
++QEMU_BUILD_BUG_ON((int)PANDA_TEMP_GLOBAL != (int)TEMP_GLOBAL);
++QEMU_BUILD_BUG_ON((int)PANDA_TEMP_FIXED != (int)TEMP_FIXED);
++QEMU_BUILD_BUG_ON((int)PANDA_TEMP_CONST != (int)TEMP_CONST);
++
++void panda_tcg_walk_ops(void *tcg_ctx, panda_tcg_op_fn fn, void *user)
++{
++    TCGContext *s = (TCGContext *)tcg_ctx;
++    TCGOp *op;
++
++    QTAILQ_FOREACH(op, &s->ops, link) {
++        PandaTcgOp o;
++        o.opc = op->opc;
++        o.nargs = op->nargs;
++        o.args = (const uint64_t *)op->args;
++        if (op->opc == INDEX_op_call) {
++            o.type = 0;
++            o.callo = TCGOP_CALLO(op);
++            o.calli = TCGOP_CALLI(op);
++        } else {
++            o.type = TCGOP_TYPE(op);
++            o.callo = 0;
++            o.calli = 0;
++        }
++        fn(user, &o);
++    }
++}
++
++int panda_tcg_temp_info(void *tcg_ctx, uint64_t arg, PandaTcgTemp *out)
++{
++    TCGContext *s = (TCGContext *)tcg_ctx;
++    TCGTemp *t;
++
++    if (arg >= (uint64_t)ARRAY_SIZE(s->temps)) {
++        return -1;
++    }
++    t = &s->temps[arg];
++
++    out->kind = t->kind;
++    out->type = t->type;
++    out->val = t->val;
++    out->mem_offset = t->mem_offset;
++    out->mem_base = t->mem_base ? (int32_t)temp_idx(t->mem_base) : -1;
++    out->name = t->name;
++    return 0;
++}
++
++int panda_tcg_op_args_are_temps(uint32_t opc)
++{
++    switch (opc) {
++    case INDEX_op_call:
++    case INDEX_op_br:
++    case INDEX_op_set_label:
++    case INDEX_op_goto_tb:
++    case INDEX_op_insn_start:
++        return 0;
++    default:
++        return 1;
++    }
++}
++
++const char *panda_tcg_op_name(uint32_t opc)
++{
++    if (opc >= NB_OPS) {
++        return "<invalid>";
++    }
++    return tcg_op_defs[opc].name;
++}
++
++uint32_t panda_tcg_nb_temps(void *tcg_ctx)
++{
++    return ((TCGContext *)tcg_ctx)->nb_temps;
++}
++
++uint32_t panda_tcg_nb_globals(void *tcg_ctx)
++{
++    return ((TCGContext *)tcg_ctx)->nb_globals;
++}
++
++uint32_t panda_tcg_opc_call(void)       { return INDEX_op_call; }
++uint32_t panda_tcg_opc_insn_start(void) { return INDEX_op_insn_start; }
++uint32_t panda_tcg_opc_br(void)         { return INDEX_op_br; }
++uint32_t panda_tcg_opc_set_label(void)  { return INDEX_op_set_label; }
++uint32_t panda_tcg_opc_goto_tb(void)    { return INDEX_op_goto_tb; }
+diff --git a/panda/llvm/tcg-llvm.cpp b/panda/llvm/tcg-llvm.cpp
+new file mode 100644
+index 0000000..c71fc21
+--- /dev/null
++++ b/panda/llvm/tcg-llvm.cpp
+@@ -0,0 +1,187 @@
++/*
++ * TCG -> LLVM lifting, forward-ported to QEMU 10.2.
++ *
++ * Upstream PANDA lifts against QEMU 2.9's TCG, which differs from 10.2 in three
++ * ways that matter here (docs/tcg-lifter-port-map.md):
++ *
++ *   - ops were an index array (gen_op_buf/gen_opparam_buf); they are now an
++ *     intrusive QTAILQ with arguments inline in the op,
++ *   - opcodes were type-suffixed (add_i32/add_i64); they are unified, with the
++ *     width in TCGOP_TYPE(op),
++ *   - constants arrived via movi; they are now TEMP_CONST temps.
++ *
++ * This first stage establishes the traversal and reports what it sees, so the
++ * opcode coverage needed by the full lifter is measured against a real Windows
++ * or firmware boot rather than guessed from the opcode list. Lifting to LLVM
++ * IR builds on this; TCG still executes throughout.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++
++/*
++ * No QEMU headers here on purpose -- see panda/tcg-bridge.h. The op stream
++ * arrives as POD through the C bridge, so QEMU's C-only headers never have to
++ * parse as C++.
++ */
++#include "panda/tcg-bridge.h"
++#include "panda/tcg-llvm.h"
++
++#include <map>
++#include <string>
++#include <vector>
++#include <algorithm>
++#include <cstdio>
++
++/* Consulted by translate-all.c. Off unless a plugin asks for lifting. */
++extern "C" {
++int generate_llvm;
++int execute_llvm;
++TCGLLVMTranslator *tcg_llvm_translator;
++}
++
++namespace {
++
++struct OpStat {
++    uint64_t count = 0;
++    /* TCGOP_TYPE values seen for this opcode. The unified opcodes carry their
++     * width here, and the lifter needs to emit different IR per width, so a
++     * histogram keyed on opcode alone would hide the thing that matters. */
++    std::map<unsigned, uint64_t> by_type;
++};
++
++struct LifterState {
++    std::map<unsigned, OpStat> ops;
++    uint64_t blocks = 0;
++    uint64_t total_ops = 0;
++    uint64_t const_temp_refs = 0;
++    uint64_t max_ops_in_block = 0;
++};
++
++LifterState *g_state;
++
++const char *type_name(unsigned t)
++{
++    switch (t) {
++    case PANDA_TCG_TYPE_I32:  return "i32";
++    case PANDA_TCG_TYPE_I64:  return "i64";
++    case PANDA_TCG_TYPE_I128: return "i128";
++    case PANDA_TCG_TYPE_V64:  return "v64";
++    case PANDA_TCG_TYPE_V128: return "v128";
++    case PANDA_TCG_TYPE_V256: return "v256";
++    default:                  return "?";
++    }
++}
++
++} /* namespace */
++
++struct TCGLLVMTranslator {
++    LifterState st;
++};
++
++extern "C" void tcg_llvm_initialize(void)
++{
++    if (tcg_llvm_translator) {
++        return;
++    }
++    tcg_llvm_translator = new TCGLLVMTranslator();
++    g_state = &tcg_llvm_translator->st;
++}
++
++namespace {
++
++struct WalkCtx {
++    LifterState *st;
++    void *tcg_ctx;
++    uint64_t in_block;
++};
++
++void on_op(void *user, const PandaTcgOp *op)
++{
++    WalkCtx *w = static_cast<WalkCtx *>(user);
++    LifterState &st = *w->st;
++
++    w->in_block++;
++    st.total_ops++;
++
++    OpStat &stat = st.ops[op->opc];
++    stat.count++;
++    if (op->opc != panda_tcg_opc_call()) {
++        stat.by_type[op->type]++;
++    }
++
++    /*
++     * Constants are TEMP_CONST temps now rather than movi operands. Counting
++     * the references shows whether that path is load-bearing before any lifted
++     * IR depends on getting it right; it is the change most likely to produce
++     * silently wrong output rather than a build failure.
++     */
++    if (panda_tcg_op_args_are_temps(op->opc)) {
++        for (uint32_t i = 0; i < op->nargs; i++) {
++            PandaTcgTemp t;
++            if (panda_tcg_temp_info(w->tcg_ctx, op->args[i], &t) == 0 &&
++                t.kind == PANDA_TEMP_CONST) {
++                st.const_temp_refs++;
++            }
++        }
++    }
++}
++
++} /* namespace */
++
++extern "C" void tcg_llvm_gen_code(TCGLLVMTranslator *l, TCGContext *s,
++                                  TranslationBlock *tb)
++{
++    if (!l) {
++        return;
++    }
++    LifterState &st = l->st;
++    st.blocks++;
++
++    WalkCtx w{&st, static_cast<void *>(s), 0};
++    panda_tcg_walk_ops(static_cast<void *>(s), on_op, &w);
++    st.max_ops_in_block = std::max(st.max_ops_in_block, w.in_block);
++}
++
++extern "C" void tcg_llvm_report(void)
++{
++    if (!g_state || g_state->blocks == 0) {
++        return;
++    }
++    LifterState &st = *g_state;
++
++    std::vector<std::pair<unsigned, OpStat>> v(st.ops.begin(), st.ops.end());
++    std::sort(v.begin(), v.end(),
++              [](const std::pair<unsigned, OpStat> &a,
++                 const std::pair<unsigned, OpStat> &b) {
++                  return a.second.count > b.second.count;
++              });
++
++    fprintf(stderr,
++            "\ntcg-llvm: %llu blocks, %llu ops, %zu distinct opcodes, "
++            "max %llu ops/block, %llu const-temp refs\n",
++            (unsigned long long)st.blocks, (unsigned long long)st.total_ops,
++            v.size(), (unsigned long long)st.max_ops_in_block,
++            (unsigned long long)st.const_temp_refs);
++
++    for (auto &e : v) {
++        std::string types;
++        for (auto &t : e.second.by_type) {
++            if (!types.empty()) {
++                types += ",";
++            }
++            types += type_name(t.first);
++        }
++        fprintf(stderr, "  %-18s %10llu  %s\n",
++                panda_tcg_op_name(e.first),
++                (unsigned long long)e.second.count, types.c_str());
++    }
++    fflush(stderr);
++}
++
++extern "C" void tcg_llvm_destroy(void)
++{
++    tcg_llvm_report();
++    delete tcg_llvm_translator;
++    tcg_llvm_translator = nullptr;
++    g_state = nullptr;
++}
+diff --git a/panda/meson.build b/panda/meson.build
+index 9398e1c..695cd9c 100644
+--- a/panda/meson.build
++++ b/panda/meson.build
+@@ -15,6 +15,17 @@ panda_specific_ss = ss.source_set()
+ panda_specific_ss.add(files('src/callbacks.c'))
+ specific_ss.add_all(when: 'CONFIG_SYSTEM_ONLY', if_true: panda_specific_ss)
+ 
++# The TCG->LLVM lifter. Target-specific (it walks a TCGContext) and C++.
++# LLVM detection lives in the top-level meson.build because add_project_arguments
++# cannot run after build targets are declared, and subdir('panda') is late.
++if panda_llvm_enabled
++  panda_llvm_ss = ss.source_set()
++  panda_llvm_ss.add(files('llvm/tcg-llvm.cpp', 'llvm/tcg-bridge.c'))
++  specific_ss.add_all(when: 'CONFIG_SYSTEM_ONLY', if_true: panda_llvm_ss)
++  emulator_link_args += ['-L' + panda_llvm_libdir, '-lLLVM',
++                         '-Wl,-rpath,' + panda_llvm_libdir]
++endif
++
+ # panda-load.c is target-independent so system/vl.c can call it.
+ system_ss.add(files('src/panda-load.c'))
+ 
+@@ -25,7 +36,7 @@ system_ss.add(files('src/panda-load.c'))
+ # so a plugin is compiled once per target with that target's headers and
+ # COMPILING_PER_TARGET, exactly as QEMU builds target code. Upstream PANDA
+ # builds its plugins per-target for the same reason.
+-panda_plugin_names = ['blockcount']
++panda_plugin_names = ['blockcount', 'llvmstat']
+ 
+ foreach target : target_dirs
+   if not target.endswith('-softmmu')
+diff --git a/panda/panda.symbols b/panda/panda.symbols
+index 9ba2b8a..075463f 100644
+--- a/panda/panda.symbols
++++ b/panda/panda.symbols
+@@ -32,6 +32,14 @@
+     panda_enable_tb_chaining;
+     panda_disable_tb_chaining;
+     panda_target_name;
++    panda_enable_llvm;
++    panda_enable_llvm_no_exec;
++    panda_disable_llvm;
++    tcg_llvm_initialize;
++    tcg_llvm_destroy;
++    tcg_llvm_report;
++    generate_llvm;
++    execute_llvm;
+     panda_cbs;
+     panda_plugins;
+     nb_panda_plugins;
+diff --git a/panda/plugins/llvmstat/llvmstat.c b/panda/plugins/llvmstat/llvmstat.c
+new file mode 100644
+index 0000000..fd9b9d4
+--- /dev/null
++++ b/panda/plugins/llvmstat/llvmstat.c
+@@ -0,0 +1,30 @@
++/*
++ * llvmstat -- turn on TCG->LLVM lifting and report what the lifter saw.
++ *
++ * The lifter's opcode coverage has to be decided against a real workload
++ * rather than against the opcode list, because most of tcg-opc.h never appears
++ * in an x86 block. This plugin exists to produce that measurement.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2.
++ */
++#include "panda/plugin.h"
++#include "panda/tcg-llvm.h"
++
++#include <stdio.h>
++
++bool init_plugin(void *self);
++void uninit_plugin(void *self);
++
++bool init_plugin(void *self)
++{
++    panda_enable_llvm_no_exec();
++    printf("llvmstat: lifting enabled (generation only, TCG still executes)\n");
++    return true;
++}
++
++void uninit_plugin(void *self)
++{
++    /* tcg_llvm_destroy reports; call it here so the numbers appear even when
++     * the plugin is unloaded before QEMU exits. */
++    panda_disable_llvm();
++}
+diff --git a/panda/src/callbacks.c b/panda/src/callbacks.c
+index 00c9241..fd6bcd2 100644
+--- a/panda/src/callbacks.c
++++ b/panda/src/callbacks.c
+@@ -24,6 +24,7 @@
+ 
+ #include "qemu/cutils.h"
+ #include "panda/plugin.h"
++#include "panda/tcg-llvm.h"
+ 
+ /* ------------------------------------------------------------------ */
+ /* Plugin registry                                                     */
+@@ -318,6 +319,37 @@ void panda_disable_precise_pc(void)   { panda_update_pc = false; }
+ void panda_enable_memcb(void)         { panda_use_memcb = true; panda_do_flush_tb(); }
+ void panda_disable_memcb(void)        { panda_use_memcb = false; panda_do_flush_tb(); }
+ void panda_disable_tb_chaining(void)  { panda_tb_chaining = false; }
++
++/*
++ * LLVM lifting control. generate_llvm makes the translator hand each block to
++ * the lifter after host codegen; execute_llvm additionally runs the lifted IR
++ * instead of TCG. Only generation is implemented so far (pan-ty7.7); asking
++ * for execution is refused rather than silently ignored, because a caller that
++ * believes it is executing lifted IR and is not would draw wrong conclusions
++ * from everything downstream.
++ */
++void panda_enable_llvm(void)
++{
++    error_report("panda: execute_llvm is not implemented yet (pan-ty7.8); "
++                 "use panda_enable_llvm_no_exec() for lifting only");
++    panda_enable_llvm_no_exec();
++}
++
++void panda_enable_llvm_no_exec(void)
++{
++    panda_do_flush_tb();
++    execute_llvm = 0;
++    generate_llvm = 1;
++    tcg_llvm_initialize();
++}
++
++void panda_disable_llvm(void)
++{
++    panda_do_flush_tb();
++    execute_llvm = 0;
++    generate_llvm = 0;
++    tcg_llvm_destroy();
++}
+ void panda_enable_tb_chaining(void)   { panda_tb_chaining = true; }
+ 
+ /* ------------------------------------------------------------------ */

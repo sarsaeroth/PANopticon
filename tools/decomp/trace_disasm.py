@@ -17,60 +17,16 @@ This compares three readings of the same bytes:
 
     trace_disasm.py antidis.o ad_overlap_3 --args 1
 """
-import argparse, logging, subprocess, sys, re
+import argparse
+import logging
+import subprocess
+import sys
+import re
 
 for n in ('angr', 'cle', 'pyvex', 'claripy'):
     logging.getLogger(n).setLevel(logging.CRITICAL)
-import angr, claripy
-
-
-def linear(path, func):
-    """objdump's linear sweep."""
-    out = subprocess.run(['objdump', '-d', path], capture_output=True, text=True).stdout
-    body = re.search(rf'<{func}>:\n(.*?)(?:\n\n|\Z)', out, re.S)
-    if not body:
-        return []
-    rows = []
-    for line in body.group(1).splitlines():
-        m = re.match(r'\s*([0-9a-f]+):\s+((?:[0-9a-f]{2} )+)\s*(.*)', line)
-        if m:
-            rows.append((int(m.group(1), 16), m.group(3).strip()))
-    return rows
-
-
-def static_cfg(proj, func):
-    """angr's recursive-descent CFG -- follows control flow rather than sweeping."""
-    cfg = proj.analyses.CFGFast(normalize=True)
-    f = proj.kb.functions.function(name=func)
-    if f is None:
-        return []
-    addrs = set()
-    for b in f.blocks:
-        addrs.update(b.instruction_addrs)
-    return sorted(addrs)
-
-
-def traced(proj, func, nargs, maxsteps=200):
-    """Addresses actually executed. This is the oracle."""
-    sym = proj.loader.find_symbol(func)
-    args = [claripy.BVV(3, 64) for _ in range(nargs)]
-    st = proj.factory.call_state(sym.rebased_addr, *args)
-    st.options.add(angr.options.SYMBOL_FILL_UNCONSTRAINED_MEMORY)
-    st.options.add(angr.options.SYMBOL_FILL_UNCONSTRAINED_REGISTERS)
-    smgr = proj.factory.simulation_manager(st)
-    seen, steps = [], 0
-    while smgr.active and steps < maxsteps:
-        for s in smgr.active:
-            blk = proj.factory.block(s.addr)
-            seen.extend(blk.instruction_addrs)
-        smgr.step()
-        steps += 1
-    out, dedup = [], set()
-    for a in seen:
-        if a not in dedup:
-            dedup.add(a)
-            out.append(a)
-    return out
+import angr
+import claripy
 
 
 def main():
@@ -83,10 +39,55 @@ def main():
     proj = angr.Project(a.binary, auto_load_libs=False)
     base = proj.loader.main_object.mapped_base
 
-    lin = linear(a.binary, a.func)
-    lin_addrs = {addr for addr, _ in lin}
-    st = {x - base for x in static_cfg(proj, a.func)}
-    tr = [x - base for x in traced(proj, a.func, a.args)]
+    # linear: objdump's sweep over the function
+    lin = []
+    dump = subprocess.run(['objdump', '-d', a.binary], capture_output=True, text=True).stdout
+    body = re.search(rf'<{a.func}>:\n(.*?)(?:\n\n|\Z)', dump, re.S)
+    if body:
+        for line in body.group(1).splitlines():
+            m = re.match(r'\s*([0-9a-f]+):\s+((?:[0-9a-f]{2} )+)\s*(.*)', line)
+            if m:
+                lin.append((int(m.group(1), 16), m.group(3).strip()))
+    lin_addrs = set()
+    for addr, _ in lin:
+        lin_addrs.add(addr)
+
+    # static: angr's recursive-descent CFG -- follows control flow rather than sweeping
+    cfg = proj.analyses.CFGFast(normalize=True)
+    f = proj.kb.functions.function(name=a.func)
+    st = set()
+    if f is not None:
+        for b in f.blocks:
+            for x in b.instruction_addrs:
+                st.add(x - base)
+    cfg = None          # released where the original helper's frame ended
+    f = None
+
+    # trace: addresses actually executed, in first-seen order -- the oracle
+    sym = proj.loader.find_symbol(a.func)
+    call_args = []
+    for _ in range(a.args):
+        call_args.append(claripy.BVV(3, 64))
+    call = proj.factory.call_state(sym.rebased_addr, *call_args)
+    call.options.add(angr.options.SYMBOL_FILL_UNCONSTRAINED_MEMORY)
+    call.options.add(angr.options.SYMBOL_FILL_UNCONSTRAINED_REGISTERS)
+    smgr = proj.factory.simulation_manager(call)
+    seen = []
+    steps = 0
+    while smgr.active and steps < 200:
+        for s in smgr.active:
+            blk = proj.factory.block(s.addr)
+            seen.extend(blk.instruction_addrs)
+        smgr.step()
+        steps += 1
+    call = None         # released where the original helper's frame ended
+    smgr = None
+    tr = []
+    dedup = set()
+    for x in seen:
+        if x not in dedup:
+            dedup.add(x)
+            tr.append(x - base)
     tr_set = set(tr)
 
     print(f'{a.binary}:{a.func}')
@@ -97,14 +98,22 @@ def main():
     phantom = sorted(lin_addrs - tr_set)
     missed = sorted(tr_set - lin_addrs)
     print(f'\n  linear-sweep PHANTOM instructions (decoded, never executed): {len(phantom)}')
+    lin_text = dict(lin)
     for addr in phantom[:6]:
-        txt = dict(lin).get(addr, '?')
+        if addr in lin_text:
+            txt = lin_text[addr]
+        else:
+            txt = '?'
         print(f'      {addr:#06x}  {txt}')
     print(f'  linear-sweep MISSED instructions (executed, never decoded): {len(missed)}')
     for addr in missed[:6]:
         blk = proj.factory.block(base + addr, num_inst=1)
-        ins = blk.capstone.insns[0] if blk.capstone.insns else None
-        print(f'      {addr:#06x}  {ins.mnemonic + " " + ins.op_str if ins else "?"}')
+        if blk.capstone.insns:
+            ins = blk.capstone.insns[0]
+            ins_text = ins.mnemonic + " " + ins.op_str
+        else:
+            ins_text = "?"
+        print(f'      {addr:#06x}  {ins_text}')
 
     sp = sorted(st - tr_set)
     sm = sorted(tr_set - st)

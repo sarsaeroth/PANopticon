@@ -52,32 +52,57 @@ which is which.
 
 Usage: run.sh launder_detect.py <target> [detect|defeat]
 """
-import json, os, sys
+import json
+import os
+import sys
 from pandare import Panda
 
-TARGET = sys.argv[1] if len(sys.argv) > 1 else "vm_antitaint"
-MODE = sys.argv[2] if len(sys.argv) > 2 else "detect"
+if len(sys.argv) > 1:
+    TARGET = sys.argv[1]
+else:
+    TARGET = "vm_antitaint"
+if len(sys.argv) > 2:
+    MODE = sys.argv[2]
+else:
+    MODE = "detect"
 if MODE not in ("detect", "defeat"):
     sys.exit("mode must be detect or defeat")
 
 _SM = os.path.join(os.path.dirname(os.path.abspath(__file__)), "symmap.json")
-SYMS = json.load(open(_SM)) if os.path.exists(_SM) else {}
+if os.path.exists(_SM):
+    SYMS = json.load(open(_SM))
+else:
+    SYMS = {}
 
 if TARGET == "vm_antitaint":
     SHAPE = "vm"
     LABEL_AT = 0x4018a0                     # run() entry
-    RUN_LO, RUN_HI = 0x4018a0, 0x4018a0 + 0x53a
-    PROG, PROG_LEN = 0x487060, 37
-    DISPATCH, SLOT_OFF = 0x4018f0, -0x6c
+    RUN_LO = 0x4018a0
+    RUN_HI = 0x4018a0 + 0x53a
+    PROG = 0x487060
+    PROG_LEN = 37
+    DISPATCH = 0x4018f0
+    SLOT_OFF = -0x6c
     RESULT_AT = None
 elif TARGET in SYMS:
     S = SYMS[TARGET]
     SHAPE = "seed"
     LABEL_AT = S["main"]                    # not compute: see taint_seed.py
-    RUN_LO = S.get("count_lo", S["compute"])
-    RUN_HI = S.get("count_hi", S["compute"] + S.get("compute_size", 0))
-    PROG, PROG_LEN = S["seed"], S["seed_len"]
-    DISPATCH, SLOT_OFF = None, None
+    # run window: symmap's count range, else compute() alone
+    if "count_lo" in S:
+        RUN_LO = S["count_lo"]
+    else:
+        RUN_LO = S["compute"]
+    if "count_hi" in S:
+        RUN_HI = S["count_hi"]
+    elif "compute_size" in S:
+        RUN_HI = S["compute"] + S["compute_size"]
+    else:
+        RUN_HI = S["compute"]
+    PROG = S["seed"]
+    PROG_LEN = S["seed_len"]
+    DISPATCH = None
+    SLOT_OFF = None
     RESULT_AT = S["post_call"]
 else:
     sys.exit(f"unknown target {TARGET}; run symmap.py or use vm_antitaint")
@@ -87,7 +112,8 @@ REGS = ["RAX", "RBX", "RCX", "RDX", "RSI", "RDI", "RBP",
         "R8", "R9", "R10", "R11", "R12", "R13", "R14", "R15"]
 MAX_BLOCKS = 20000
 # Stack window scanned for laundered values, relative to RSP, in 4-byte words.
-STACK_LO, STACK_HI = -0x90, 0x10
+STACK_LO = -0x90
+STACK_HI = 0x10
 # Values below this are dropped: 0/1/2 collide constantly between a loop
 # counter and a small tainted operand and swamp the ranking with noise.
 MIN_VALUE = 4
@@ -114,21 +140,26 @@ def at_run(cpu, tb, h):
         except Exception:
             pass
     state["labelled"] = n
+    if SHAPE == "vm":
+        region = "bytecode"
+    else:
+        region = "seed"
     state["log"].append(f"labelled {n}/{PROG_LEN} bytes at {PROG:#x} "
-                        f"({'bytecode' if SHAPE == 'vm' else 'seed'})")
+                        f"({region})")
 
 
 @panda.cb_before_block_exec
 def scan(cpu, tb):
     if not state["labelled"] or state["done"]:
         return
-    if not (RUN_LO <= tb.pc < RUN_HI):
+    if not (RUN_LO <= tb.pc and tb.pc < RUN_HI):
         return
     state["blocks"] += 1
     if state["blocks"] > MAX_BLOCKS:
         return
 
-    tainted, clean = {}, []
+    tainted = {}
+    clean = []
     for name in REGS:
         try:
             idx = panda.arch.registers[name]
@@ -150,7 +181,13 @@ def scan(cpu, tb):
                 pa = panda.virt_to_phys(cpu, rsp + off)
                 if not pa:
                     continue
-                if any(panda.taint_check_ram(pa + i) for i in range(4)):
+                # skip slots with any tainted byte
+                slot_tainted = False
+                for byte_i in range(4):
+                    if panda.taint_check_ram(pa + byte_i):
+                        slot_tainted = True
+                        break
+                if slot_tainted:
                     continue
                 val = int.from_bytes(panda.physical_memory_read(pa, 4), "little")
                 clean.append((f"[rsp{off:+#x}]", pa, val))
@@ -170,7 +207,10 @@ def scan(cpu, tb):
             w["count"] += 1
             if len(w["vals"]) < 16:
                 w["vals"].add(cv)
-            plausible = (cv < PROG_LEN) if SHAPE == "vm" else True
+            if SHAPE == "vm":
+                plausible = cv < PROG_LEN
+            else:
+                plausible = True
             if MODE == "defeat" and plausible:
                 # Plausible index into the labelled region: re-apply the label
                 # so propagation continues past the laundering point.
@@ -196,8 +236,14 @@ if SHAPE == "vm":
     state["slot_checks"] += 1
     try:
         pa = panda.virt_to_phys(cpu, panda.arch.get_reg(cpu, "RSP") + SLOT_OFF)
-        if pa and any(panda.taint_check_ram(pa + i) for i in range(4)):
-            state["slot_tainted"] += 1
+        if pa:
+            slot_tainted = False
+            for byte_i in range(4):
+                if panda.taint_check_ram(pa + byte_i):
+                    slot_tainted = True
+                    break
+            if slot_tainted:
+                state["slot_tainted"] += 1
     except Exception:
         pass
     if state["slot_checks"] >= 24 and not state["done"]:
@@ -230,32 +276,63 @@ def report():
     # vPC cycles through several offsets; a coincidence between a loop counter
     # and a small operand pins one value and repeats it. Distinctness is the
     # discriminator that separates the signal from the noise.
-    ranked = sorted(state["witnesses"].items(),
-                    key=lambda kv: (-len(kv[1]["vals"]), -kv[1]["count"]))
+    keyed = []
+    for site, w in state["witnesses"].items():
+        keyed.append(((-len(w["vals"]), -w["count"]), site, w))
+    # sort on the rank key only (stable, so ties keep insertion order)
+    keyed.sort(key=lambda entry: entry[0])
+    ranked = []
+    for rank_key, site, w in keyed:
+        ranked.append((site, w))
     print(f"  equality witnesses (untainted location == tainted register): "
           f"{len(ranked)} distinct sites")
     for (pc, cn, tn), w in ranked[:10]:
         vals = sorted(w["vals"])
-        idx = all(v < PROG_LEN for v in vals)
+        idx = True
+        for v in vals:
+            if not (v < PROG_LEN):
+                idx = False
+                break
+        shown = []
+        for v in vals[:8]:
+            shown.append(hex(v))
+        if idx:
+            idx_note = "  <- all index the labelled region"
+        else:
+            idx_note = ""
         print(f"    {pc:#x}  {cn:<12s} == {tn:<4s} x{w['count']:<4d} "
-              f"distinct={len(vals):<2d} values={[hex(v) for v in vals[:8]]}"
-              f"{'  <- all index the labelled region' if idx else ''}")
+              f"distinct={len(vals):<2d} values={shown}"
+              f"{idx_note}")
     if SHAPE == "vm":
         print(f"  vPC slot tainted at {state['slot_tainted']}/"
               f"{state['slot_checks']} dispatch checks")
         recovered = state["slot_tainted"] > 0
     else:
-        val, hit = state.get("result", (0, False))
-        print(f"  result value={val:#010x} correct={val == 0x59d4c3ff} "
-              f"tainted={'YES' if hit else 'NO'}")
+        if "result" in state:
+            val, hit = state["result"]
+        else:
+            val = 0
+            hit = False
+        correct = val == 0x59d4c3ff
+        if hit:
+            hit_word = "YES"
+        else:
+            hit_word = "NO"
+        print(f"  result value={val:#010x} correct={correct} "
+              f"tainted={hit_word}")
         recovered = bool(hit)
+    if recovered:
+        recovered_word = "RECOVERED"
+    else:
+        recovered_word = "no"
     print(f"  MACHINE  {TARGET},{MODE},{len(state['witnesses'])},"
-          f"{state['relabels']},{'RECOVERED' if recovered else 'no'}")
+          f"{state['relabels']},{recovered_word}")
     if MODE == "defeat":
         print(f"  relabels applied: {state['relabels']}")
-        print("  VERDICT  " + ("the laundered value was re-labelled and the "
-                               "signal is back" if recovered else
-                               "relabelling did not restore the signal"))
+        if recovered:
+            print("  VERDICT  the laundered value was re-labelled and the signal is back")
+        else:
+            print("  VERDICT  relabelling did not restore the signal")
 
 
 @panda.queue_blocking

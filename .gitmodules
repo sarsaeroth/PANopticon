@@ -1,0 +1,7 @@
+[submodule "vendor/qemu"]
+	path = vendor/qemu
+	url = https://gitlab.com/qemu-project/qemu.git
+	# pinned to upstream v10.2.0; our changes live in patches/qemu and are applied
+	# downstream by scripts/apply-qemu-patches.sh. The live checkout carries the
+	# applied branch, so status shows it as modified -- that is expected.
+	ignore = dirty

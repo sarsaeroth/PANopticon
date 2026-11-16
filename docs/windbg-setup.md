@@ -81,4 +81,4 @@ interactive. Tracked as `pan-hz5`.
 
 A dump of the guest taken after `vgk`'s `DriverEntry` returned `0xC0000365`
 (`harness/state/runs/vgkwatch/vgk-postfail.elf`) yielded the full 16-section map
-of the Aug-2026 `vgk.sys` — see `docs/vgk-entry-path.md`.
+of the Aug-2026 `vgk.sys` — see `targets/vanguard/docs/vgk-entry-path.md`.
