@@ -1,0 +1,84 @@
+From 3f3d2fe4e20ddcd1c0c5119b4f1a9dd02ef8353d Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Tue, 17 Nov 2026 02:09:56 -0700
+Subject: [PATCH 1/2] TCG: PANOPT_MSR_GP=kvm faults only the KVM paravirtual
+ MSRs
+
+Faulting every MSR TCG does not implement stops Windows before it starts:
+bootmgfw reads an MSR that real CPUs have and TCG lacks, and takes a #GP.
+PANOPT_MSR_GP=kvm faults only 0x4b564d00-0x4b564dff, which no real CPU
+implements, so a cold boot gets hardware behaviour for the KVM probe and
+nothing else changes. Any other value keeps the old fault-everything mode,
+which suits runs resumed from a snapshot.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XXt1GyneWB3qWBMeSQ1Us8
+---
+ target/i386/tcg/system/misc_helper.c | 34 ++++++++++++++++++++--------
+ 1 file changed, 25 insertions(+), 9 deletions(-)
+
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index 37dd7d7..0a37f03 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -181,16 +181,32 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+  * PANopticon: real hardware raises #GP for an MSR the CPU does not implement;
+  * TCG has always returned 0 / ignored the write ("XXX: exception?"). Guest
+  * code can tell the two apart -- vgk reads MSR_KVM_WALL_CLOCK_NEW (0x4b564d00)
+- * under an exception handler and treats a quiet 0 as a hypervisor. With
+- * PANOPT_MSR_GP set, unknown MSRs fault like hardware.
++ * under an exception handler and treats a quiet 0 as a hypervisor.
++ * PANOPT_MSR_GP=kvm faults only the KVM paravirtual range 0x4b564d00-0x4b564dff,
++ * which no real CPU implements. Any other value faults every unknown MSR; that
++ * is too broad to boot Windows (bootmgfw reads an MSR TCG lacks), so it only
++ * suits runs resumed from a snapshot. Unset: TCG's quiet 0, as upstream.
+  */
+-static bool panopt_msr_gp(void)
++static bool panopt_msr_gp(uint32_t msr)
+ {
+-    static int on = -1;
+-    if (on < 0) {
+-        on = getenv("PANOPT_MSR_GP") != NULL;
++    static int mode = -1;   /* 0 off, 1 KVM range only, 2 every unknown MSR */
++    if (mode < 0) {
++        const char *v = getenv("PANOPT_MSR_GP");
++        mode = 0;
++        if (v != NULL) {
++            mode = 2;
++            if (strcmp(v, "kvm") == 0) {
++                mode = 1;
++            }
++        }
++    }
++    if (mode == 2) {
++        return true;
++    }
++    if (mode == 1 && (msr & 0xffffff00u) == 0x4b564d00u) {
++        return true;
+     }
+-    return on;
++    return false;
+ }
+ 
+ void helper_wrmsr(CPUX86State *env)
+@@ -419,7 +435,7 @@ void helper_wrmsr(CPUX86State *env)
+             }
+             break;
+         }
+-        if (panopt_msr_gp()) {
++        if (panopt_msr_gp((uint32_t)env->regs[R_ECX])) {
+             goto error;
+         }
+         break;
+@@ -615,7 +631,7 @@ void helper_rdmsr(CPUX86State *env)
+             val = env->mce_banks[offset];
+             break;
+         }
+-        if (panopt_msr_gp()) {
++        if (panopt_msr_gp((uint32_t)env->regs[R_ECX])) {
+             if (panopt_cpu_trace()) {
+                 fprintf(stderr, "RDMSR rip=%016" PRIx64 " msr=%08x -> #GP\n",
+                         (uint64_t)env->eip, (uint32_t)env->regs[R_ECX]);
+-- 
+2.53.0
+
