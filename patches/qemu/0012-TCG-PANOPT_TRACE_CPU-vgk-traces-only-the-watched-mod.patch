@@ -1,0 +1,77 @@
+From a2b1c37827f05a73f23ec006e53ff8488f7da9c4 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Tue, 17 Nov 2026 20:26:26 -0700
+Subject: [PATCH] TCG: PANOPT_TRACE_CPU=vgk traces only the watched module;
+ trace WRMSR
+
+A whole-boot PANOPT_TRACE_CPU log runs to ~100 GB, nearly all of it
+firmware and boot-loader polling. PANOPT_TRACE_CPU=vgk logs only while
+panopt_in_vgk is set (the vgktaint plugin's per-block flag that the
+watched module's code is running): a full vgk DriverEntry gives ~1,400
+lines. Any other value keeps tracing everything.
+
+WRMSR is now traced too (rip, MSR, value written), so a write-then-read
+test such as a DEBUGCTL round trip shows both halves.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XXt1GyneWB3qWBMeSQ1Us8
+---
+ target/i386/tcg/misc_helper.c        | 21 +++++++++++++++++++--
+ target/i386/tcg/system/misc_helper.c |  4 ++++
+ 2 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/target/i386/tcg/misc_helper.c b/target/i386/tcg/misc_helper.c
+index 2ed0b10..bec6e05 100644
+--- a/target/i386/tcg/misc_helper.c
++++ b/target/i386/tcg/misc_helper.c
+@@ -76,13 +76,30 @@ int panopt_cpuid_icount_weight(void)
+     return w;
+ }
+ 
++extern int panopt_in_vgk;
++
++/*
++ * PANOPT_TRACE_CPU=vgk traces only while panopt_in_vgk is set (the watched
++ * module's code is running, per the vgktaint plugin); a whole-boot trace
++ * runs to ~100 GB.
++ */
+ bool panopt_cpu_trace(void)
+ {
+     static int on = -1;
+     if (on < 0) {
+-        on = getenv("PANOPT_TRACE_CPU") != NULL;
++        const char *e = getenv("PANOPT_TRACE_CPU");
++        on = 0;
++        if (e != NULL) {
++            on = 1;
++            if (strcmp(e, "vgk") == 0) {
++                on = 2;
++            }
++        }
++    }
++    if (on == 2) {
++        return panopt_in_vgk != 0;
+     }
+-    return on;
++    return on != 0;
+ }
+ 
+ void helper_cpuid(CPUX86State *env)
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index b3ae5c6..3c511c5 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -218,6 +218,10 @@ void helper_wrmsr(CPUX86State *env)
+ 
+     val = ((uint32_t)env->regs[R_EAX]) |
+         ((uint64_t)((uint32_t)env->regs[R_EDX]) << 32);
++    if (panopt_cpu_trace()) {
++        fprintf(stderr, "WRMSR rip=%016" PRIx64 " msr=%08x <- %016" PRIx64 "\n",
++                (uint64_t)env->eip, (uint32_t)env->regs[R_ECX], val);
++    }
+ 
+     switch ((uint32_t)env->regs[R_ECX]) {
+     case MSR_IA32_SYSENTER_CS:
+-- 
+2.53.0
+
