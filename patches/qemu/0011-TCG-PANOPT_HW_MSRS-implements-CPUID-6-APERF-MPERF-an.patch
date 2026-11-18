@@ -1,0 +1,145 @@
+From 246c3da243c992f1ef65e219fc76f0964ef70c03 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Tue, 17 Nov 2026 16:44:39 -0700
+Subject: [PATCH] TCG: PANOPT_HW_MSRS implements CPUID 6 APERF/MPERF and
+ DEBUGCTL
+
+Every real x86 CPU reports CPUID 6 ECX[0] (the APERF/MPERF effective-
+frequency counters) and keeps the bits written to IA32_DEBUGCTL. TCG
+does neither, and a guest can use both as virtualization tells: Vanguard's
+vgk.sys reads CPUID 6, and writes DEBUGCTL with interrupts off and reads
+it back; either mismatch makes its DriverEntry fail.
+
+With PANOPT_HW_MSRS set (TCG only), CPUID 6 reports ECX[0]=1, APERF and
+MPERF both read the TSC (the CPU always runs at its base clock), and
+DEBUGCTL keeps bits 0-5 (LBR, BTF, PB0-3, as on AMD). Neither LBR
+recording nor branch single-step is implemented, so the last-branch MSRs
+still read 0. The value is cleared on reset but not migrated. Unset, the
+three MSRs behave as before (PANOPT_MSR_GP decides #GP or 0).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XXt1GyneWB3qWBMeSQ1Us8
+---
+ target/i386/cpu.c                    | 13 +++++++++++
+ target/i386/cpu.h                    | 11 ++++++++++
+ target/i386/tcg/system/misc_helper.c | 32 ++++++++++++++++++++++++++++
+ 3 files changed, 56 insertions(+)
+
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 81f410c..6c4a1dd 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -7920,6 +7920,15 @@ uint32_t cpu_x86_virtual_addr_width(CPUX86State *env)
+     }
+ }
+ 
++bool panopt_hw_msrs(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        on = getenv("PANOPT_HW_MSRS") != NULL;
++    }
++    return on;
++}
++
+ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
+                    uint32_t *eax, uint32_t *ebx,
+                    uint32_t *ecx, uint32_t *edx)
+@@ -8092,6 +8101,10 @@ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
+         *ebx = 0;
+         *ecx = 0;
+         *edx = 0;
++        if (tcg_enabled() && panopt_hw_msrs()) {
++            /* Effective-frequency interface: APERF/MPERF (helper_rdmsr). */
++            *ecx = 1;
++        }
+         break;
+     case 7:
+         /* Structured Extended Feature Flags Enumeration Leaf */
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index 57ac18b..eadc41b 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -455,6 +455,9 @@ typedef enum X86Seg {
+ 
+ #define MSR_IA32_PERF_STATUS            0x198
+ 
++#define MSR_IA32_MPERF                  0xe7
++#define MSR_IA32_APERF                  0xe8
++#define MSR_IA32_DEBUGCTL               0x1d9
+ #define MSR_IA32_MISC_ENABLE            0x1a0
+ /* Indicates good rep/movs microcode on some processors: */
+ #define MSR_IA32_MISC_ENABLE_DEFAULT    1
+@@ -1959,6 +1962,7 @@ typedef struct CPUArchState {
+ 
+     uint64_t mcg_status;
+     uint64_t msr_ia32_misc_enable;
++    uint64_t msr_debugctl;      /* TCG, PANOPT_HW_MSRS: bits written are kept */
+     uint64_t msr_ia32_feature_control;
+     uint64_t msr_ia32_sgxlepubkeyhash[4];
+ 
+@@ -2979,4 +2983,11 @@ static inline bool ctl_has_irq(CPUX86State *env)
+ #define SUB_COUT_VEC(op1, op2, result) \
+    MAJ_INV1(op1, op2, result)
+ 
++/*
++ * PANOPT_HW_MSRS (TCG only): implement what every real CPU has and TCG lacks,
++ * which guests use as virtualization tells: CPUID 6 ECX[0] with APERF/MPERF
++ * counters, and an IA32_DEBUGCTL that keeps the bits written to it.
++ */
++bool panopt_hw_msrs(void);
++
+ #endif /* I386_CPU_H */
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index 0a37f03..b3ae5c6 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -405,6 +405,20 @@ void helper_wrmsr(CPUX86State *env)
+     case MSR_IA32_MISC_ENABLE:
+         env->msr_ia32_misc_enable = val;
+         break;
++    case MSR_IA32_DEBUGCTL:
++        if (!panopt_hw_msrs()) {
++            /* Off: as before, an MSR TCG does not implement. */
++            if (panopt_msr_gp((uint32_t)env->regs[R_ECX])) {
++                raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++            }
++            break;
++        }
++        /*
++         * Keep LBR, BTF and PB0-3 (bits 0-5, as on AMD) so a write reads
++         * back. TCG implements neither LBR recording nor branch single-step.
++         */
++        env->msr_debugctl = val & 0x3f;
++        break;
+     case MSR_IA32_BNDCFGS:
+         /* FIXME: #GP if reserved bits are set.  */
+         /* FIXME: Extend highest implemented bit of linear address.  */
+@@ -600,6 +614,24 @@ void helper_rdmsr(CPUX86State *env)
+     case MSR_IA32_MISC_ENABLE:
+         val = env->msr_ia32_misc_enable;
+         break;
++    case MSR_IA32_DEBUGCTL:
++    case MSR_IA32_MPERF:
++    case MSR_IA32_APERF:
++        if (!panopt_hw_msrs()) {
++            /* Off: as before, MSRs TCG does not implement. */
++            if (panopt_msr_gp((uint32_t)env->regs[R_ECX])) {
++                raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++            }
++            val = 0;
++            break;
++        }
++        if ((uint32_t)env->regs[R_ECX] == MSR_IA32_DEBUGCTL) {
++            val = env->msr_debugctl;
++            break;
++        }
++        /* Both count at the TSC rate: the CPU always runs at its base clock. */
++        val = cpu_get_tsc(env);
++        break;
+     case MSR_IA32_BNDCFGS:
+         val = env->msr_bndcfgs;
+         break;
+-- 
+2.53.0
+
