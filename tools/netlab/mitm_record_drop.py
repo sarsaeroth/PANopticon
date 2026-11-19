@@ -16,10 +16,19 @@ after it on that SNI. Either pattern is how a pin shows up.
         --set keep_host_header=true -s mitm_record_drop.py --set record_log=FILE
 """
 import base64
+import datetime
 import json
 import time
 
-from mitmproxy import ctx, http
+from mitmproxy import certs, ctx, http
+
+# Lab guests run on a fixed RTC base, days or months behind the host, and
+# mitmproxy dates every certificate from now - 2 days, which is in the guest's
+# future: every chain fails as "not yet valid". Start validity 200 days back
+# instead. Leaf lifetime is 397 days, inside Chromium's 398-day limit. The CA
+# must be created with the same offset (make it with this addon loaded).
+certs.CERT_VALIDITY_OFFSET = datetime.timedelta(days=-200)
+certs.CERT_EXPIRY = datetime.timedelta(days=397)
 
 
 def write(record):
