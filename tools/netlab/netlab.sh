@@ -47,8 +47,14 @@ netdev_args() {
   # else, so there is no route out whatever SLIRP does; netlab.sh selftest
   # proves that directly. Belt-and-braces is only worth having when the braces
   # do not cut off circulation.
+  local fwd="guestfwd=tcp:10.0.2.90:80-cmd:nc 127.0.0.1 80"
+  # NETLAB_TLS=record-drop: 10.0.2.90:443 goes to mitmdump (started below),
+  # which decrypts, logs and answers every request itself.
+  if [[ "${NETLAB_TLS:-}" == record-drop ]]; then
+    fwd="$fwd,guestfwd=tcp:10.0.2.90:443-cmd:nc 127.0.0.1 8443"
+  fi
   echo "-netdev"
-  echo "user,id=labnet,net=10.0.2.0/24,host=10.0.2.2,guestfwd=tcp:10.0.2.90:80-cmd:nc 127.0.0.1 80"
+  echo "user,id=labnet,net=10.0.2.0/24,host=10.0.2.2,$fwd"
   echo "-device"
   echo "e1000,netdev=labnet,mac=$mac"
 }
@@ -74,9 +80,20 @@ if [[ "${NETLAB_INSIDE:-0}" == 1 ]]; then
   mount --bind "$RUN/resolv.conf" /etc/resolv.conf
 
   python3 "$HERE/dnsd.py"  --bind 127.0.0.1 --port 53 \
-      --zone "$HERE/zone.json" --log "$RUN/dns.log"  >>"$RUN/dns.out"  2>&1 &
+      --zone "${NETLAB_ZONE:-$HERE/zone.json}" --log "$RUN/dns.log"  >>"$RUN/dns.out"  2>&1 &
   python3 "$HERE/ncsid.py" --bind 127.0.0.1 --port 80 \
       --log "$RUN/http.log" >>"$RUN/http.out" 2>&1 &
+  # Record-and-drop TLS (docs/network-posture.md): decrypt with the lab CA,
+  # log every request to $RUN/record-drop.jsonl, answer 503, forward nothing.
+  # The guest must trust $MITM_CONF/mitmproxy-ca-cert.cer.
+  if [[ "${NETLAB_TLS:-}" == record-drop ]]; then
+    MITMDUMP="${MITMDUMP:-$HERE/../../harness/state/mitm-venv/bin/mitmdump}"
+    MITM_CONF="${MITM_CONF:-$HERE/../../harness/state/mitm-conf}"
+    "$MITMDUMP" --set confdir="$MITM_CONF" --listen-host 127.0.0.1 --listen-port 8443 \
+        --mode reverse:https://drop.invalid --set connection_strategy=lazy \
+        --set keep_host_header=true -s "$HERE/mitm_record_drop.py" \
+        --set record_log="$RUN/record-drop.jsonl" >>"$RUN/mitm.out" 2>&1 &
+  fi
   # No EXIT trap: the exec below replaces this shell, so a trap would never
   # run. The daemons are reaped instead by the PID namespace set up outside:
   # when the payload (PID 1 there) exits, the kernel kills everything left.

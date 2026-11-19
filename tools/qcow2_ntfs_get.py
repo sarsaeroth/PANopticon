@@ -2,6 +2,13 @@
 """Copy files out of an NTFS volume inside a qcow2 chain, without root.
 
     qcow2_ntfs_get.py DISK.qcow2 -o OUTDIR GUESTPATH [GUESTPATH ...]
+    qcow2_ntfs_get.py DISK.qcow2 --locate GUESTPATH
+
+--locate prints where a file's data lies on the raw disk instead of copying
+it: "size N", then one "extent DISK_OFFSET LENGTH" line per data run (in
+bytes), or "resident" when the data lives inside the MFT record. Together
+with `qemu-io -c "write -s FILE OFFSET LEN"` on an overlay, this replaces a
+file's contents in place when the new contents have exactly the same size.
 
 GUESTPATH is relative to the volume root with '/' separators, e.g.
 'Windows/System32/config/SYSTEM'. A trailing '/*' copies every file in that
@@ -26,7 +33,8 @@ from dissect.volume.disk import Disk
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('disk')
-    ap.add_argument('-o', '--out', required=True)
+    ap.add_argument('-o', '--out')
+    ap.add_argument('--locate', action='store_true')
     ap.add_argument('paths', nargs='+')
     a = ap.parse_args()
 
@@ -46,7 +54,10 @@ def main():
             layer = QCow2(Path(path), backing_file=stream)
         stream = layer.open()
 
-    os.makedirs(a.out, exist_ok=True)
+    if not a.locate and not a.out:
+        ap.error('-o OUTDIR is required unless --locate is given')
+    if a.out:
+        os.makedirs(a.out, exist_ok=True)
     disk = Disk(stream)
     for part in disk.partitions:
         try:
@@ -54,6 +65,21 @@ def main():
         except Exception:
             continue
         print(f'partition {part.number}: NTFS at {part.offset:#x}')
+        if a.locate:
+            for guest_path in a.paths:
+                try:
+                    record = fs.mft.get(guest_path)
+                except Exception as e:
+                    print(f'  {guest_path}: {e}')
+                    continue
+                attr = record.attributes[0x80][0]
+                print(f'size {attr.header.size}')
+                if attr.header.resident:
+                    print('resident')
+                    continue
+                for lcn, count in attr.dataruns():
+                    print(f'extent {part.offset + lcn * fs.cluster_size} {count * fs.cluster_size}')
+            continue
         for guest_path in a.paths:
             wanted = []
             if guest_path.endswith('/*'):

@@ -21,6 +21,7 @@ Usage:
 The zone file is JSON:
     {"name": {"a": ["1.2.3.4"], "ttl": 30},
      "other": {"cname": "target.example", "ttl": 300}}
+"*.example.com" matches any name below example.com and "*" any name at all.
 Anything not listed gets NXDOMAIN, which is the correct default for a lab that
 fails closed.
 """
@@ -76,6 +77,15 @@ def build_response(query, zone, log):
 
     key = qname.lower().rstrip(".")
     entry = zone.get(key)
+    # Wildcards: "*.example.com" answers any name below example.com (most
+    # specific suffix wins), and "*" answers every name not otherwise listed.
+    labels = key.split(".")
+    for i in range(1, len(labels)):
+        if entry is not None:
+            break
+        entry = zone.get("*." + ".".join(labels[i:]))
+    if entry is None:
+        entry = zone.get("*")
     answers, rcode = b"", RCODE_NXDOMAIN
     ancount = 0
 
