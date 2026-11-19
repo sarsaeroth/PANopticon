@@ -1,0 +1,35 @@
+From 92b4ef459e2383b5e470da7140ae32674a90e66e Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Thu, 19 Nov 2026 03:23:50 -0700
+Subject: [PATCH] TCG: RDMSR is an I/O instruction under icount
+
+With PANOPT_HW_MSRS, APERF and MPERF read the TSC, which under icount is
+the instruction counter. RDMSR was not translated as an I/O instruction,
+so the read aborted QEMU with "Bad icount read" as soon as Windows
+started sampling the counters (about a minute after vgk loaded). Mark it
+with translator_io_start(), as RDTSC and RDPMC already are. Without
+icount this only ends the TB after the RDMSR.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XXt1GyneWB3qWBMeSQ1Us8
+---
+ target/i386/tcg/emit.c.inc | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
+index 640b9d2..b300ca5 100644
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -3585,6 +3585,9 @@ static void gen_RDMSR(DisasContext *s, X86DecodedInsn *decode)
+     gen_update_cc_op(s);
+     gen_update_eip_cur(s);
+     gen_svm_next_eip(s);
++    /* APERF/MPERF (PANOPT_HW_MSRS) read the clock: under icount this must be
++     * an I/O instruction, like RDTSC, or the read aborts ("Bad icount read"). */
++    translator_io_start(&s->base);
+     gen_helper_rdmsr(tcg_env);
+ }
+ #else
+-- 
+2.53.0
+
