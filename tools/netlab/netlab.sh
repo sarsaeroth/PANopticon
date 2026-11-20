@@ -57,6 +57,13 @@ netdev_args() {
   echo "user,id=labnet,net=10.0.2.0/24,host=10.0.2.2,$fwd"
   echo "-device"
   echo "e1000,netdev=labnet,mac=$mac"
+  # NETLAB_PCAP=FILE: every frame the guest sends or receives, at the netdev,
+  # so connections to addresses with no responder (dropped by SLIRP, which has
+  # no route out of the namespace) are still visible.
+  if [[ -n "${NETLAB_PCAP:-}" ]]; then
+    echo "-object"
+    echo "filter-dump,id=labdump,netdev=labnet,file=$NETLAB_PCAP"
+  fi
 }
 
 # `args` is answered before anything else: it is called from inside the
