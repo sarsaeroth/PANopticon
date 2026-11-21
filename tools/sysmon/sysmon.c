@@ -44,6 +44,7 @@ static GMutex g_lock;
 static char **g_procs;              /* lower-case image names; NULL entry ends */
 static int g_all;                   /* SYSMON_PROC="*" */
 static GHashTable *g_pid_match;     /* pid -> 1 (match) or 2 (no match) */
+static GHashTable *g_pid_peb;       /* pid -> PEB address when the decision was made */
 static GHashTable *g_sites;         /* addresses of syscall instructions */
 
 static struct qemu_plugin_register *g_rax;
@@ -139,14 +140,25 @@ static void on_syscall(unsigned int vcpu, void *udata)
         return;
     }
 
+    /* Windows reuses PIDs, so a decision holds only while the PEB address
+     * (randomized per process) is the same as when it was made. */
+    uint64_t peb = 0;
+    if (!read_u64(teb + 0x60, &peb)) {
+        return;
+    }
     g_mutex_lock(&g_lock);
     gpointer known = g_hash_table_lookup(g_pid_match, GSIZE_TO_POINTER(pid));
+    if (known != NULL) {
+        uint64_t seen_peb = (uint64_t)GPOINTER_TO_SIZE(g_hash_table_lookup(g_pid_peb, GSIZE_TO_POINTER(pid)));
+        if (seen_peb != peb) {
+            known = NULL;
+        }
+    }
     g_mutex_unlock(&g_lock);
     if (known == NULL) {
         char path[520] = "";
-        uint64_t peb = 0;
         uint64_t params = 0;
-        if (read_u64(teb + 0x60, &peb) && read_u64(peb + 0x20, &params)) {
+        if (read_u64(peb + 0x20, &params)) {
             read_ustring(params + 0x60, path, sizeof path);
         }
         if (path[0] == 0) {
@@ -154,6 +166,7 @@ static void on_syscall(unsigned int vcpu, void *udata)
         }
         int match = image_matches(path);
         g_mutex_lock(&g_lock);
+        g_hash_table_insert(g_pid_peb, GSIZE_TO_POINTER(pid), GSIZE_TO_POINTER(peb));
         if (match) {
             g_hash_table_insert(g_pid_match, GSIZE_TO_POINTER(pid), GINT_TO_POINTER(1));
             fprintf(g_out, "P %" PRIu64 " %s\n", pid, path);
@@ -316,6 +329,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     }
     setvbuf(g_out, NULL, _IOLBF, 0);
     g_pid_match = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_pid_peb = g_hash_table_new(g_direct_hash, g_direct_equal);
     g_sites = g_hash_table_new(g_direct_hash, g_direct_equal);
     qemu_plugin_register_vcpu_init_cb(id, vcpu_init);
     qemu_plugin_register_vcpu_tb_trans_cb(id, vcpu_tb_trans);
