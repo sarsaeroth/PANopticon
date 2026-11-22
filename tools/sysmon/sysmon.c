@@ -20,6 +20,16 @@
  *     aN US "text"        the argument is a UNICODE_STRING
  *   R pid tid nr status                    (rax at the instruction after it)
  *
+ * SYSMON_BUFS also dumps buffers, for chosen syscall numbers:
+ *
+ *   SYSMON_BUFS="nr:in:inlen:out:outlen,..."   (hex nr; argument numbers 1-10,
+ *                                               0 for none)
+ *   e.g. on 19045: "7:7:8:9:10,39:7:8:9:10,36:2:3:2:3"
+ *        (NtDeviceIoControlFile, NtFsControlFile, NtQuerySystemInformation)
+ *
+ *     B in LEN hex     after the C record (at most SYSMON_BUF_MAX bytes,
+ *     B out LEN hex    after the R record   default 4096; LEN is the full size)
+ *
  * Syscall numbers are build-specific; name them offline from the guest's
  * ntdll.dll and win32u.dll (tools/sysmon/sysnames.py). Offsets are those of
  * x64 Windows 10/11 user-mode structures (TEB, PEB, RTL_USER_PROCESS_PARAMETERS),
@@ -36,7 +46,8 @@
 QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 
 #define USER_TOP 0x0000800000000000ULL
-#define NARGS 8
+#define NARGS 10
+#define MAX_BUFSPECS 32
 #define MAX_VCPUS 64
 
 static FILE *g_out;
@@ -46,6 +57,15 @@ static int g_all;                   /* SYSMON_PROC="*" */
 static GHashTable *g_pid_match;     /* pid -> 1 (match) or 2 (no match) */
 static GHashTable *g_pid_peb;       /* pid -> PEB address when the decision was made */
 static GHashTable *g_sites;         /* addresses of syscall instructions */
+
+/* SYSMON_BUFS: which arguments hold buffers, per syscall number (args 1-based). */
+static int g_nbufspecs;
+static uint64_t g_bufspec_nr[MAX_BUFSPECS];
+static int g_bufspec_in[MAX_BUFSPECS];
+static int g_bufspec_inlen[MAX_BUFSPECS];
+static int g_bufspec_out[MAX_BUFSPECS];
+static int g_bufspec_outlen[MAX_BUFSPECS];
+static uint64_t g_buf_max = 4096;
 
 static struct qemu_plugin_register *g_rax;
 static struct qemu_plugin_register *g_rdx;
@@ -60,6 +80,8 @@ static uint64_t g_pending_pid[MAX_VCPUS];
 static uint64_t g_pending_tid[MAX_VCPUS];
 static uint64_t g_pending_nr[MAX_VCPUS];
 static int g_pending[MAX_VCPUS];
+static uint64_t g_pending_out[MAX_VCPUS];
+static uint64_t g_pending_outlen[MAX_VCPUS];
 
 static uint64_t read_reg(struct qemu_plugin_register *r)
 {
@@ -112,6 +134,28 @@ static int read_ustring(uint64_t va, char *out, size_t outsz)
     }
     out[n] = 0;
     return 1;
+}
+
+/* Append "  B dir LEN hex" for a guest buffer, if it is readable. */
+static void append_buffer(GString *line, const char *dir, uint64_t va, uint64_t len)
+{
+    if (va < 0x10000 || va >= USER_TOP || len == 0) {
+        return;
+    }
+    uint64_t n = len;
+    if (n > g_buf_max) {
+        n = g_buf_max;
+    }
+    g_autoptr(GByteArray) b = g_byte_array_new();
+    if (!qemu_plugin_read_memory_vaddr(va, b, n) || b->len < n) {
+        g_string_append_printf(line, "  B %s %" PRIu64 " unreadable\n", dir, len);
+        return;
+    }
+    g_string_append_printf(line, "  B %s %" PRIu64 " ", dir, len);
+    for (uint64_t i = 0; i < n; i++) {
+        g_string_append_printf(line, "%02x", b->data[i]);
+    }
+    g_string_append_c(line, '\n');
 }
 
 static int image_matches(const char *path)
@@ -222,12 +266,30 @@ static void on_syscall(unsigned int vcpu, void *udata)
         }
     }
 
+    uint64_t out = 0;
+    uint64_t outlen = 0;
+    for (int k = 0; k < g_nbufspecs; k++) {
+        if (g_bufspec_nr[k] != nr) {
+            continue;
+        }
+        if (g_bufspec_in[k] > 0 && g_bufspec_inlen[k] > 0) {
+            append_buffer(line, "in", a[g_bufspec_in[k] - 1], a[g_bufspec_inlen[k] - 1] & 0xffffffff);
+        }
+        if (g_bufspec_out[k] > 0 && g_bufspec_outlen[k] > 0) {
+            out = a[g_bufspec_out[k] - 1];
+            outlen = a[g_bufspec_outlen[k] - 1] & 0xffffffff;
+        }
+        break;
+    }
+
     g_mutex_lock(&g_lock);
     fputs(line->str, g_out);
     g_mutex_unlock(&g_lock);
     g_string_free(line, TRUE);
 
     if (vcpu < MAX_VCPUS) {
+        g_pending_out[vcpu] = out;
+        g_pending_outlen[vcpu] = outlen;
         g_pending_pid[vcpu] = pid;
         g_pending_tid[vcpu] = tid;
         g_pending_nr[vcpu] = nr;
@@ -242,10 +304,14 @@ static void on_return(unsigned int vcpu, void *udata)
     }
     g_pending[vcpu] = 0;
     uint64_t status = read_reg(g_rax) & 0xffffffff;
+    GString *line = g_string_new(NULL);
+    g_string_append_printf(line, "R %" PRIu64 " %" PRIu64 " %" PRIx64 " %08" PRIx64 "\n",
+                           g_pending_pid[vcpu], g_pending_tid[vcpu], g_pending_nr[vcpu], status);
+    append_buffer(line, "out", g_pending_out[vcpu], g_pending_outlen[vcpu]);
     g_mutex_lock(&g_lock);
-    fprintf(g_out, "R %" PRIu64 " %" PRIu64 " %" PRIx64 " %08" PRIx64 "\n",
-            g_pending_pid[vcpu], g_pending_tid[vcpu], g_pending_nr[vcpu], status);
+    fputs(line->str, g_out);
     g_mutex_unlock(&g_lock);
+    g_string_free(line, TRUE);
 }
 
 static void vcpu_tb_trans(qemu_plugin_id_t id, struct qemu_plugin_tb *tb)
@@ -318,6 +384,36 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
         g_all = 1;
     }
     g_procs = g_strsplit(procs, ",", -1);
+    const char *bufs = getenv("SYSMON_BUFS");
+    if (bufs != NULL && bufs[0] != 0) {
+        g_auto(GStrv) specs = g_strsplit(bufs, ",", -1);
+        for (int i = 0; specs[i] != NULL; i++) {
+            unsigned int nr = 0;
+            int in = 0;
+            int inlen = 0;
+            int out = 0;
+            int outlen = 0;
+            int got = sscanf(specs[i], "%x:%d:%d:%d:%d", &nr, &in, &inlen, &out, &outlen);
+            int ok = got == 5 && g_nbufspecs < MAX_BUFSPECS;
+            if (in < 0 || in > NARGS || inlen < 0 || inlen > NARGS || out < 0 || out > NARGS || outlen < 0 || outlen > NARGS) {
+                ok = 0;
+            }
+            if (!ok) {
+                fprintf(stderr, "sysmon: bad SYSMON_BUFS entry '%s' (nr:in:inlen:out:outlen)\n", specs[i]);
+                return 1;
+            }
+            g_bufspec_nr[g_nbufspecs] = nr;
+            g_bufspec_in[g_nbufspecs] = in;
+            g_bufspec_inlen[g_nbufspecs] = inlen;
+            g_bufspec_out[g_nbufspecs] = out;
+            g_bufspec_outlen[g_nbufspecs] = outlen;
+            g_nbufspecs = g_nbufspecs + 1;
+        }
+    }
+    const char *bufmax = getenv("SYSMON_BUF_MAX");
+    if (bufmax != NULL && bufmax[0] != 0) {
+        g_buf_max = strtoull(bufmax, NULL, 0);
+    }
     const char *path = getenv("SYSMON_LOG");
     if (path == NULL) {
         path = "sysmon.log";
