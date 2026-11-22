@@ -181,8 +181,28 @@ if [[ ! -f "$IDENT_FILE" ]]; then
 fi
 GPT_DISK_GUID=""
 GPT_PART_GUIDS=""
+# SMBIOS type 0/1 strings: identity.env may override any of them. The defaults
+# are what every identity had before these were knobs, so older identity.env
+# files keep producing the same tables.
+BIOS_VENDOR="American Megatrends Inc."
+BIOS_VERSION="5.17"
+BIOS_DATE="04/12/2024"
+SYS_MANUFACTURER="System manufacturer"
+SYS_PRODUCT="System Product Name"
+SYS_VERSION="System Version"
+SYS_SKU="SKU"
+SYS_FAMILY="To be filled by O.E.M."
 # shellcheck disable=SC1090
 source "$IDENT_FILE"
+# QEMU option values escape a comma by doubling it.
+BIOS_VENDOR="${BIOS_VENDOR//,/,,}"
+BIOS_VERSION="${BIOS_VERSION//,/,,}"
+BIOS_DATE="${BIOS_DATE//,/,,}"
+SYS_MANUFACTURER="${SYS_MANUFACTURER//,/,,}"
+SYS_PRODUCT="${SYS_PRODUCT//,/,,}"
+SYS_VERSION="${SYS_VERSION//,/,,}"
+SYS_SKU="${SYS_SKU//,/,,}"
+SYS_FAMILY="${SYS_FAMILY//,/,,}"
 
 # GPT GUIDs: every clone of a base image shares the disk and partition GUIDs,
 # and Windows reports them (IOCTL_DISK_GET_DRIVE_LAYOUT_EX). When identity.env
@@ -240,12 +260,12 @@ ARGS=(
   # naming both the firmware and the distro that built it. Only a table passed
   # on the command line -- a user blob -- takes precedence over the firmware's.
   # Verified in-guest; see docs/transparency-inventory.md.
-  -smbios "type=0,vendor=American Megatrends Inc.,version=5.17,date=04/12/2024,uefi=on"
+  -smbios "type=0,vendor=$BIOS_VENDOR,version=$BIOS_VERSION,date=$BIOS_DATE,uefi=on"
   # Type 1 carries the UUID Windows surfaces as Win32_ComputerSystemProduct.UUID
   # and the serial it surfaces as Win32_BIOS.SerialNumber. -uuid alone sets the
   # former but leaves the latter empty, which is itself unusual on real hardware.
   -uuid "$SMBIOS_UUID"
-  -smbios "type=1,manufacturer=System manufacturer,product=System Product Name,version=System Version,serial=$SYSTEM_SERIAL,uuid=$SMBIOS_UUID,sku=SKU,family=To be filled by O.E.M."
+  -smbios "type=1,manufacturer=$SYS_MANUFACTURER,product=$SYS_PRODUCT,version=$SYS_VERSION,serial=$SYSTEM_SERIAL,uuid=$SMBIOS_UUID,sku=$SYS_SKU,family=$SYS_FAMILY"
   -accel "$ACCEL"
   -L "$QEMU_DATA"
   -cpu "$CPU"
