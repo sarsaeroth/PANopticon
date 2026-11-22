@@ -3,11 +3,14 @@ r"""
 What each process was told by the machine, from a sysmon log with buffers
 (SYSMON_BUFS), and how two runs differ.
 
-    observe.py RUN.log                 list observations
-    observe.py RUN_A.log RUN_B.log     diff: what changed between the runs
-    observe.py RUN_A.log RUN_B.log IDENT_A.env IDENT_B.env
+    observe.py RUN                     list observations
+    observe.py RUN_A RUN_B             diff: what changed between the runs
+    observe.py RUN_A RUN_B IDENT_A.env IDENT_B.env
                                        diff, and attribute every change to
                                        the identity knobs that differ
+
+RUN is a sysmon log (SYSMON_BUFS), a vgksteer kmon.txt (VGKSTEER_KMON), or
+an artifact directory holding either or both.
 
 An observation is one buffered call that returned STATUS_SUCCESS (socket
 IOCTLs to \Device\Afd excluded):
@@ -26,6 +29,13 @@ Sources that differ on every boot whatever the machine (VOLATILE: the
 kernel RNG, the process list, clocks and counters) are reported as one
 count in a diff rather than byte by byte.
 
+For kmon.txt (calls vgk makes to kernel exports) the process is "vgk.sys" and
+the key is the function name plus: the class for ZwQuerySystemInformation
+(and the firmware-table header for class 0x4c), the code and input for
+ZwDeviceIoControlFile, otherwise the decoded string arguments (variable,
+value or file names) and the input buffer. kmon records no status, so every
+call that returned is an observation.
+
 Calls with the same key are numbered in order (#1, #2, ...). In a diff each
 changed observation is printed with the byte ranges that differ, so one run
 per changed knob shows exactly which reads that knob reaches.
@@ -41,6 +51,7 @@ Syscall numbers are the 19045 ones by default (SYSMON_NR_IOCTL etc. are not
 needed for that build): 7 NtDeviceIoControlFile, 0x39 NtFsControlFile,
 0x36 NtQuerySystemInformation, 0x162 NtQuerySystemInformationEx.
 """
+import os
 import sys
 import uuid
 
@@ -214,6 +225,88 @@ def differs(ba, bb, ia, ib, i):
     return True
 
 
+def kmon_observations(path):
+    result = {}
+    seen = {}
+    calls = {}
+    cur = None
+    for line in open(path, errors='replace'):
+        p = line.split()
+        if not p:
+            continue
+        if p[0] == 'K' and len(p) >= 4:
+            args = []
+            for a in p[4:]:
+                args.append(int(a, 16))
+            cur = {'name': p[2], 'args': args, 'strings': [], 'in': ''}
+            calls[p[1]] = cur
+            continue
+        if p[0] == 'R' and len(p) >= 3:
+            cur = calls.pop(p[1], None)
+            if cur is not None:
+                cur['returned'] = True
+            continue
+        if cur is None:
+            continue
+        if p[0].startswith('a') and len(p) >= 3 and p[1] == '->':
+            text = line.split('->', 1)[1].strip()
+            if '"' in text:
+                cur['strings'].append('%s=%s' % (p[0], text.replace(' ', '_')))
+            continue
+        if p[0] != 'B' or len(p) < 3:
+            continue
+        data = ''
+        if len(p) >= 4:
+            data = p[3]
+        if p[1] == 'in':
+            cur['in'] = data
+            continue
+        if p[1] != 'out' or not cur.get('returned'):
+            continue
+        name = cur['name']
+        mask_in = ''
+        if name == 'ZwQuerySystemInformation':
+            cls = cur['args'][0] & 0xffffffff
+            what = '%s class %x' % (name, cls)
+            request = ''
+            if cls == FIRMWARE_TABLE_CLASS:
+                request = cur['in'][:32]
+            mask_in = cur['in']
+        elif name == 'ZwDeviceIoControlFile':
+            what = '%s ioctl %x' % (name, cur['args'][5] & 0xffffffff)
+            request = cur['in']
+        else:
+            what = '%s %s' % (name, ' '.join(cur['strings']))
+            request = cur['in']
+        base = 'vgk.sys %s in=%s' % (what, request[:96])
+        n = seen.get(base, 0) + 1
+        seen[base] = n
+        result['%s #%d' % (base, n)] = (data, mask_in)
+        cur = None
+    return result
+
+
+def run_observations(path):
+    """All observations of a run: a log file, or an artifact directory."""
+    if not os.path.isdir(path):
+        first = ''
+        for line in open(path, errors='replace'):
+            if line.strip():
+                first = line.split()[0]
+                break
+        if first == 'K':
+            return kmon_observations(path)
+        return observations(path)
+    result = {}
+    sysmon = os.path.join(path, 'sysmon.log')
+    kmon = os.path.join(path, 'kmon.txt')
+    if os.path.exists(sysmon):
+        result.update(observations(sysmon))
+    if os.path.exists(kmon):
+        result.update(kmon_observations(kmon))
+    return result
+
+
 def ranges_masked(a, b, i):
     """Byte i differs only as caller stack the kernel wrote in neither run."""
     ba = bytes.fromhex(a[0])
@@ -274,14 +367,14 @@ def main():
         print('knobs changed: %s' % ' '.join(sorted(names)))
         argv = argv[:3]
     if len(argv) == 2:
-        obs = observations(sys.argv[1])
+        obs = run_observations(argv[1])
         for k in sorted(obs):
             print('%s -> %d bytes %s' % (k, len(obs[k][0]) // 2, obs[k][0][:96]))
         return
     if len(argv) != 3:
         sys.exit(__doc__)
-    a = observations(argv[1])
-    b = observations(argv[2])
+    a = run_observations(argv[1])
+    b = run_observations(argv[2])
     same = 0
     untouched = 0
     volatile = {}
@@ -295,7 +388,10 @@ def main():
         if a[k][0] == b[k][0]:
             same = same + 1
             continue
-        what = ' '.join(k.split()[1:3])
+        words = k.split()
+        what = ' '.join(words[1:3])
+        if words[1] == 'ZwQuerySystemInformation' or words[1] == 'ZwDeviceIoControlFile':
+            what = ' '.join(words[2:4])
         if what in VOLATILE:
             volatile[what] = volatile.get(what, 0) + 1
             continue
