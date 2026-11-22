@@ -9,10 +9,19 @@ What each process was told by the machine, from a sysmon log with buffers
 An observation is one buffered call that returned STATUS_SUCCESS (socket
 IOCTLs to \Device\Afd excluded):
   key   = process image, syscall number, IOCTL/FSCTL code or information
-          class, and the request (input buffer; for NtQuerySystemInformation
-          class 0x4c only its 16-byte header, since the rest of the input is
-          the caller's uninitialised output buffer)
+          class, and the request: the input buffer for IOCTLs/FSCTLs and
+          NtQuerySystemInformationEx; nothing for NtQuerySystemInformation
+          (its logged "input" is the caller's uninitialised output buffer),
+          except class 0x4c, keyed on its 16-byte firmware-table header
   value = the output buffer
+
+A byte whose output equals its input in both runs was never written by the
+kernel (struct padding, unused tail of the caller's buffer): it holds the
+caller's stack, ASLR'd pointers included, and is ignored by the diff.
+
+Sources that differ on every boot whatever the machine (VOLATILE: the
+kernel RNG, the process list, clocks and counters) are reported as one
+count in a diff rather than byte by byte.
 
 Calls with the same key are numbered in order (#1, #2, ...). In a diff each
 changed observation is printed with the byte ranges that differ, so one run
@@ -30,6 +39,20 @@ NR_QSI = 0x36
 NR_QSI_EX = 0x162
 FIRMWARE_TABLE_CLASS = 0x4c
 AFD_DEVICE_TYPE = 0x12           # \Device\Afd codes: FSCTL_AFD_BASE << 12
+
+# what (as in the key) -> why it changes on every boot
+VOLATILE = {
+    'ioctl 390008': 'KSecDD IOCTL_KSEC_RNG, random bytes',
+    'class 2': 'SystemPerformanceInformation, counters',
+    'class 3': 'SystemTimeOfDayInformation, clock',
+    'class 5': 'SystemProcessInformation, process list',
+    'class 8': 'SystemProcessorPerformanceInformation, counters',
+    'class 17': 'SystemInterruptInformation, counters',
+    'class 3e': 'SystemExtendedHandleInformation / per-boot state',
+    'class 6b': 'SystemLogicalProcessorAndGroupInformation buffer probing',
+    'class 94': 'SystemProcessorIdleCycleTimeInformation, counters',
+    'class b6': 'SystemMemoryUsageInformation, available/committed counters',
+}
 
 
 def observations(path):
@@ -68,42 +91,64 @@ def observations(path):
                 continue
             what = 'ioctl %x' % code
             request = cur['in']
-        elif nr == NR_QSI or nr == NR_QSI_EX:
+        elif nr == NR_QSI:
             cls = int(cur['args'][0], 16)
             what = 'class %x' % cls
-            request = cur['in']
+            request = ''
             if cls == FIRMWARE_TABLE_CLASS:
                 request = cur['in'][:32]
+        elif nr == NR_QSI_EX:
+            what = 'classex %x' % int(cur['args'][0], 16)
+            request = cur['in']
         else:
             what = 'nr %x' % nr
             request = cur['in']
         base = '%s %s in=%s' % (procs.get(cur['pid'], cur['pid']), what, request[:96])
+        if 'unreadable' in request:
+            base = '%s %s in=?' % (procs.get(cur['pid'], cur['pid']), what)
         n = seen.get(base, 0) + 1
         seen[base] = n
-        result['%s #%d' % (base, n)] = p[3]
+        result['%s #%d' % (base, n)] = (p[3], cur['in'])
         cur = None
     return result
 
 
+def byte_at(data, i):
+    if i < len(data):
+        return data[i]
+    return None
+
+
+def differs(ba, bb, ia, ib, i):
+    """Byte i differs between the runs and the kernel wrote it in at least one."""
+    x = byte_at(ba, i)
+    y = byte_at(bb, i)
+    if x == y:
+        return False
+    if x == byte_at(ia, i) and y == byte_at(ib, i):
+        return False
+    return True
+
+
 def ranges(a, b):
-    """Byte ranges (start, end) where hex strings a and b differ."""
-    ba = bytes.fromhex(a)
-    bb = bytes.fromhex(b)
+    """Byte ranges (start, end) where observations a and b differ."""
+    ba = bytes.fromhex(a[0])
+    bb = bytes.fromhex(b[0])
+    ia = b''
+    ib = b''
+    if 'unreadable' not in a[1]:
+        ia = bytes.fromhex(a[1])
+    if 'unreadable' not in b[1]:
+        ib = bytes.fromhex(b[1])
     out = []
     n = max(len(ba), len(bb))
     i = 0
     while i < n:
-        x = ba[i] if i < len(ba) else None
-        y = bb[i] if i < len(bb) else None
-        if x == y:
+        if not differs(ba, bb, ia, ib, i):
             i = i + 1
             continue
         j = i
-        while j < n:
-            x = ba[j] if j < len(ba) else None
-            y = bb[j] if j < len(bb) else None
-            if x == y:
-                break
+        while j < n and differs(ba, bb, ia, ib, j):
             j = j + 1
         out.append((i, j))
         i = j
@@ -114,13 +159,15 @@ def main():
     if len(sys.argv) == 2:
         obs = observations(sys.argv[1])
         for k in sorted(obs):
-            print('%s -> %d bytes %s' % (k, len(obs[k]) // 2, obs[k][:96]))
+            print('%s -> %d bytes %s' % (k, len(obs[k][0]) // 2, obs[k][0][:96]))
         return
     if len(sys.argv) != 3:
         sys.exit(__doc__)
     a = observations(sys.argv[1])
     b = observations(sys.argv[2])
     same = 0
+    untouched = 0
+    volatile = {}
     for k in sorted(set(a) | set(b)):
         if k not in a:
             print('only B: %s' % k)
@@ -128,14 +175,25 @@ def main():
         if k not in b:
             print('only A: %s' % k)
             continue
-        if a[k] == b[k]:
+        if a[k][0] == b[k][0]:
             same = same + 1
             continue
+        what = ' '.join(k.split()[1:3])
+        if what in VOLATILE:
+            volatile[what] = volatile.get(what, 0) + 1
+            continue
+        changed = ranges(a[k], b[k])
+        if not changed:
+            untouched = untouched + 1
+            continue
         print('changed: %s' % k)
-        ba = bytes.fromhex(a[k])
-        bb = bytes.fromhex(b[k])
-        for start, end in ranges(a[k], b[k]):
+        ba = bytes.fromhex(a[k][0])
+        bb = bytes.fromhex(b[k][0])
+        for start, end in changed:
             print('    [%#x:%#x] %s -> %s' % (start, end, ba[start:end].hex(), bb[start:end].hex()))
+    for what in sorted(volatile):
+        print('volatile: %s changed %d times (%s)' % (what, volatile[what], VOLATILE[what]))
+    print('%d observations differ only in bytes the kernel did not write' % untouched)
     print('%d observations identical' % same)
 
 
