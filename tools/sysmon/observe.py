@@ -5,6 +5,9 @@ What each process was told by the machine, from a sysmon log with buffers
 
     observe.py RUN.log                 list observations
     observe.py RUN_A.log RUN_B.log     diff: what changed between the runs
+    observe.py RUN_A.log RUN_B.log IDENT_A.env IDENT_B.env
+                                       diff, and attribute every change to
+                                       the identity knobs that differ
 
 An observation is one buffered call that returned STATUS_SUCCESS (socket
 IOCTLs to \Device\Afd excluded):
@@ -27,11 +30,19 @@ Calls with the same key are numbered in order (#1, #2, ...). In a diff each
 changed observation is printed with the byte ranges that differ, so one run
 per changed knob shows exactly which reads that knob reaches.
 
+With the two runs' identity.env files, every knob whose value differs is
+searched for in each changed observation, in every encoding it may take
+(ASCII, UTF-16LE, ATA byte-swapped ASCII; UUIDs/GUIDs raw and mixed-endian;
+MACs as bytes and text). Old values in A and new values in B are replaced by
+one token per knob; an observation that is then identical is "explained" by
+those knobs, and anything left over is printed as UNEXPLAINED.
+
 Syscall numbers are the 19045 ones by default (SYSMON_NR_IOCTL etc. are not
 needed for that build): 7 NtDeviceIoControlFile, 0x39 NtFsControlFile,
 0x36 NtQuerySystemInformation, 0x162 NtQuerySystemInformationEx.
 """
 import sys
+import uuid
 
 NR_DEVICE_IOCTL = 0x7
 NR_FS_CONTROL = 0x39
@@ -53,6 +64,79 @@ VOLATILE = {
     'class 94': 'SystemProcessorIdleCycleTimeInformation, counters',
     'class b6': 'SystemMemoryUsageInformation, available/committed counters',
 }
+
+
+# What t1-qemu.sh uses when identity.env leaves a knob out.
+KNOB_DEFAULTS = {
+    'BIOS_VENDOR': 'American Megatrends Inc.',
+    'BIOS_VERSION': '5.17',
+    'BIOS_DATE': '04/12/2024',
+    'SYS_MANUFACTURER': 'System manufacturer',
+    'SYS_PRODUCT': 'System Product Name',
+    'SYS_VERSION': 'System Version',
+    'SYS_SKU': 'SKU',
+    'SYS_FAMILY': 'To be filled by O.E.M.',
+}
+
+
+def read_identity(path):
+    knobs = dict(KNOB_DEFAULTS)
+    for line in open(path):
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        name, value = line.split('=', 1)
+        knobs[name] = value.strip('"').strip("'")
+    if 'GPT_PART_GUIDS' in knobs:
+        parts = knobs.pop('GPT_PART_GUIDS').split(',')
+        for i in range(len(parts)):
+            if parts[i]:
+                knobs['GPT_PART_GUID%d' % (i + 1)] = parts[i]
+    return knobs
+
+
+def text_forms(text):
+    forms = [text.encode('latin1'), text.encode('utf-16-le')]
+    raw = text.encode('latin1')
+    if len(raw) % 2 == 0:
+        swapped = bytearray(raw)
+        swapped[0::2] = raw[1::2]
+        swapped[1::2] = raw[0::2]
+        forms.append(bytes(swapped))
+    return forms
+
+
+def encodings(name, value):
+    """Every byte string under which knob `name` = `value` may appear."""
+    texts = [value]
+    out = []
+    if name == 'SMBIOS_UUID' or name.startswith('GPT_'):
+        u = uuid.UUID(value)
+        out.append(u.bytes)
+        out.append(u.bytes_le)
+        texts = [str(u), str(u).upper(), '{%s}' % str(u).upper()]
+    elif name == 'MAC_ADDR':
+        octets = value.split(':')
+        out.append(bytes.fromhex(''.join(octets)))
+        texts = [value, value.upper(), '-'.join(octets).upper(), ''.join(octets).upper()]
+    for t in texts:
+        out.extend(text_forms(t))
+    # Longest first, so a value is replaced whole before any shorter form.
+    out.sort(key=len, reverse=True)
+    return out
+
+
+def substitute(data, knob_values):
+    """Replace every encoding of every knob by a token naming the knob."""
+    used = set()
+    for name, forms in knob_values:
+        token = ('<%s>' % name).encode()
+        for form in forms:
+            if len(form) < 3 or form not in data:
+                continue
+            data = data.replace(form, token)
+            used.add(name)
+    return data, used
 
 
 def observations(path):
@@ -130,6 +214,19 @@ def differs(ba, bb, ia, ib, i):
     return True
 
 
+def ranges_masked(a, b, i):
+    """Byte i differs only as caller stack the kernel wrote in neither run."""
+    ba = bytes.fromhex(a[0])
+    bb = bytes.fromhex(b[0])
+    ia = b''
+    ib = b''
+    if 'unreadable' not in a[1]:
+        ia = bytes.fromhex(a[1])
+    if 'unreadable' not in b[1]:
+        ib = bytes.fromhex(b[1])
+    return not differs(ba, bb, ia, ib, i)
+
+
 def ranges(a, b):
     """Byte ranges (start, end) where observations a and b differ."""
     ba = bytes.fromhex(a[0])
@@ -156,15 +253,35 @@ def ranges(a, b):
 
 
 def main():
-    if len(sys.argv) == 2:
+    argv = sys.argv
+    old_knobs = []
+    new_knobs = []
+    if len(argv) == 5:
+        ka = read_identity(argv[3])
+        kb = read_identity(argv[4])
+        for name in sorted(set(ka) | set(kb)):
+            if ka.get(name) == kb.get(name):
+                continue
+            if name not in ka or name not in kb:
+                print('warning: %s is set in only one identity; its old value cannot be matched' % name)
+            if name in ka:
+                old_knobs.append((name, encodings(name, ka[name])))
+            if name in kb:
+                new_knobs.append((name, encodings(name, kb[name])))
+        names = set()
+        for name, forms in old_knobs + new_knobs:
+            names.add(name)
+        print('knobs changed: %s' % ' '.join(sorted(names)))
+        argv = argv[:3]
+    if len(argv) == 2:
         obs = observations(sys.argv[1])
         for k in sorted(obs):
             print('%s -> %d bytes %s' % (k, len(obs[k][0]) // 2, obs[k][0][:96]))
         return
-    if len(sys.argv) != 3:
+    if len(argv) != 3:
         sys.exit(__doc__)
-    a = observations(sys.argv[1])
-    b = observations(sys.argv[2])
+    a = observations(argv[1])
+    b = observations(argv[2])
     same = 0
     untouched = 0
     volatile = {}
@@ -186,9 +303,30 @@ def main():
         if not changed:
             untouched = untouched + 1
             continue
-        print('changed: %s' % k)
         ba = bytes.fromhex(a[k][0])
         bb = bytes.fromhex(b[k][0])
+        if old_knobs or new_knobs:
+            # Blank the bytes the kernel wrote in neither run, then
+            # substitute the knob values and see what is left.
+            ma = bytearray(ba)
+            mb = bytearray(bb)
+            for i in range(max(len(ba), len(bb))):
+                if i < len(ba) and i < len(bb) and not differs(ba, bb, b'', b'', i):
+                    continue
+                if i < len(ba) and i < len(bb) and ranges_masked(a[k], b[k], i):
+                    ma[i] = 0
+                    mb[i] = 0
+            sa, used_a = substitute(bytes(ma), old_knobs)
+            sb, used_b = substitute(bytes(mb), new_knobs)
+            used = sorted(used_a | used_b)
+            if sa == sb:
+                print('explained: %s by %s' % (k, ' '.join(used)))
+                continue
+            print('UNEXPLAINED: %s (knobs found: %s)' % (k, ' '.join(used) or 'none'))
+            for start, end in ranges((sa.hex(), ''), (sb.hex(), '')):
+                print('    [%#x:%#x] %s -> %s' % (start, end, sa[start:end].hex(), sb[start:end].hex()))
+            continue
+        print('changed: %s' % k)
         for start, end in changed:
             print('    [%#x:%#x] %s -> %s' % (start, end, ba[start:end].hex(), bb[start:end].hex()))
     for what in sorted(volatile):
