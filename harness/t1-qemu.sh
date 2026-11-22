@@ -175,10 +175,30 @@ if [[ ! -f "$IDENT_FILE" ]]; then
     echo "DISK_SERIAL=$(head -c 10 /dev/urandom | od -An -tx1 | tr -d ' \n' | tr 'a-f' 'A-F')"
     printf 'MAC_ADDR=52:54:00:%02x:%02x:%02x\n' $((RANDOM%256)) $((RANDOM%256)) $((RANDOM%256))
     echo "SYSTEM_SERIAL=$(head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n' | tr 'a-f' 'A-F')"
+    echo "GPT_DISK_GUID=$(cat /proc/sys/kernel/random/uuid)"
+    echo "GPT_PART_GUIDS=$(cat /proc/sys/kernel/random/uuid),$(cat /proc/sys/kernel/random/uuid),$(cat /proc/sys/kernel/random/uuid),$(cat /proc/sys/kernel/random/uuid)"
   } > "$IDENT_FILE"
 fi
+GPT_DISK_GUID=""
+GPT_PART_GUIDS=""
 # shellcheck disable=SC1090
 source "$IDENT_FILE"
+
+# GPT GUIDs: every clone of a base image shares the disk and partition GUIDs,
+# and Windows reports them (IOCTL_DISK_GET_DRIVE_LAYOUT_EX). When identity.env
+# names them, rewrite the disk (GPT, BCD, SYSTEM hive and logs) and NVRAM to
+# match before boot (tools/gpt_reguid.py; a no-op once applied). Identities
+# made before this have no GPT_* lines and keep the image's GUIDs. GPT_REGUID=0
+# skips it, as a run resumed from a RAM snapshot must.
+if [[ -n "$DISK" && -n "$GPT_DISK_GUID" && -n "$GPT_PART_GUIDS" && "${GPT_REGUID:-1}" != 0 ]]; then
+  REGUID_PY="$PWD/harness/state/dissect-venv/bin/python"
+  if [[ ! -x "$REGUID_PY" ]]; then
+    echo "GPT_* in identity.env needs $REGUID_PY (python -m venv; pip install dissect.hypervisor dissect.volume dissect.ntfs)" >&2
+    exit 1
+  fi
+  "$REGUID_PY" "$PWD/tools/gpt_reguid.py" "$DISK" --nvram "$STATE/OVMF_VARS.fd" \
+    --disk-guid "$GPT_DISK_GUID" --part-guids "$GPT_PART_GUIDS" || exit 1
+fi
 
 # swtpm runs as a separate process reachable over a unix socket. Under KVM that
 # is unremarkable; under record/replay every response it sends is a
