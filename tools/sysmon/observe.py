@@ -225,10 +225,30 @@ def differs(ba, bb, ia, ib, i):
     return True
 
 
+# Argument counts of the kmon functions: the plugin logs ten, and the slots
+# past a function's own arguments are its caller's stack.
+KMON_ARITY = {
+    'ExGetFirmwareEnvironmentVariable': 5,
+    'ZwQueryValueKey': 6,
+    'ZwOpenKey': 3,
+    'ZwCreateFile': 11,
+    'IoCreateFileEx': 10,
+    'ZwReadFile': 9,
+    'ZwDeviceIoControlFile': 10,
+    'ZwQuerySystemInformation': 4,
+    'RtlStringFromGUID': 2,
+    'BCryptHashData': 4,
+    'BCryptFinishHash': 4,
+    'MmGetPhysicalMemoryRanges': 0,
+    'KeQueryActiveProcessorCountEx': 1,
+}
+
+
 def kmon_observations(path):
     result = {}
     seen = {}
     calls = {}
+    returned = []
     cur = None
     for line in open(path, errors='replace'):
         p = line.split()
@@ -238,18 +258,22 @@ def kmon_observations(path):
             args = []
             for a in p[4:]:
                 args.append(int(a, 16))
-            cur = {'name': p[2], 'args': args, 'strings': [], 'in': ''}
+            cur = {'name': p[2], 'args': args, 'strings': [], 'in': '', 'out': None}
             calls[p[1]] = cur
             continue
         if p[0] == 'R' and len(p) >= 3:
             cur = calls.pop(p[1], None)
             if cur is not None:
                 cur['returned'] = True
+                returned.append(cur)
             continue
         if cur is None:
             continue
         if p[0].startswith('a') and len(p) >= 3 and p[1] == '->':
             text = line.split('->', 1)[1].strip()
+            arity = KMON_ARITY.get(cur['name'], 10)
+            if int(p[0][1:]) > arity:
+                continue
             if '"' in text:
                 cur['strings'].append('%s=%s' % (p[0], text.replace(' ', '_')))
             continue
@@ -261,28 +285,35 @@ def kmon_observations(path):
         if p[1] == 'in':
             cur['in'] = data
             continue
-        if p[1] != 'out' or not cur.get('returned'):
-            continue
-        name = cur['name']
+        if p[1] == 'out' and cur.get('returned'):
+            cur['out'] = data
+            cur = None
+    # Value: the output buffer; for calls with only an input (data vgk
+    # hashes) the input; for calls with neither (opens) nothing, the key
+    # holding the name.
+    for call in returned:
+        name = call['name']
         mask_in = ''
+        value = call['out']
+        request = call['in']
+        if value is None:
+            value = call['in']
+            request = ''
         if name == 'ZwQuerySystemInformation':
-            cls = cur['args'][0] & 0xffffffff
+            cls = call['args'][0] & 0xffffffff
             what = '%s class %x' % (name, cls)
             request = ''
             if cls == FIRMWARE_TABLE_CLASS:
-                request = cur['in'][:32]
-            mask_in = cur['in']
+                request = call['in'][:32]
+            mask_in = call['in']
         elif name == 'ZwDeviceIoControlFile':
-            what = '%s ioctl %x' % (name, cur['args'][5] & 0xffffffff)
-            request = cur['in']
+            what = '%s ioctl %x' % (name, call['args'][5] & 0xffffffff)
         else:
-            what = '%s %s' % (name, ' '.join(cur['strings']))
-            request = cur['in']
+            what = '%s %s' % (name, ' '.join(call['strings']))
         base = 'vgk.sys %s in=%s' % (what, request[:96])
         n = seen.get(base, 0) + 1
         seen[base] = n
-        result['%s #%d' % (base, n)] = (data, mask_in)
-        cur = None
+        result['%s #%d' % (base, n)] = (value, mask_in)
     return result
 
 
