@@ -52,6 +52,7 @@ needed for that build): 7 NtDeviceIoControlFile, 0x39 NtFsControlFile,
 0x36 NtQuerySystemInformation, 0x162 NtQuerySystemInformationEx.
 """
 import os
+import struct
 import sys
 import uuid
 
@@ -87,6 +88,19 @@ KNOB_DEFAULTS = {
     'SYS_VERSION': 'System Version',
     'SYS_SKU': 'SKU',
     'SYS_FAMILY': 'To be filled by O.E.M.',
+    'BOARD_MANUFACTURER': '',
+    'BOARD_PRODUCT': '',
+    'BOARD_VERSION': '',
+    'BOARD_SERIAL': '',
+    'BOARD_ASSET': '',
+    'CHASSIS_MANUFACTURER': '',
+    'CHASSIS_VERSION': '',
+    'CHASSIS_SERIAL': '',
+    'CHASSIS_ASSET': '',
+    'CHASSIS_SKU': '',
+    'PROC_MANUFACTURER': '',
+    'PROC_VERSION': '',
+    'PROC_SOCKET': 'CPU',
 }
 
 
@@ -242,6 +256,16 @@ KMON_ARITY = {
     'MmGetPhysicalMemoryRanges': 0,
     'KeQueryActiveProcessorCountEx': 1,
 }
+# Functions whose arguments name what is read (a key, file or variable).
+# Others take data pointers that may happen to decode as text (vgk hashes
+# buffers that start with printable bytes); those never become keys.
+KMON_NAMED = {
+    'ExGetFirmwareEnvironmentVariable',
+    'ZwQueryValueKey',
+    'ZwOpenKey',
+    'ZwCreateFile',
+    'IoCreateFileEx',
+}
 
 
 def kmon_observations(path):
@@ -273,6 +297,8 @@ def kmon_observations(path):
             text = line.split('->', 1)[1].strip()
             arity = KMON_ARITY.get(cur['name'], 10)
             if int(p[0][1:]) > arity:
+                continue
+            if cur['name'] not in KMON_NAMED:
                 continue
             if '"' in text:
                 cur['strings'].append('%s=%s' % (p[0], text.replace(' ', '_')))
@@ -306,6 +332,8 @@ def kmon_observations(path):
             if cls == FIRMWARE_TABLE_CLASS:
                 request = call['in'][:32]
             mask_in = call['in']
+            if cls == MODULE_INFO_EX_CLASS and value:
+                value = zero_image_bases(value)
         elif name == 'ZwDeviceIoControlFile':
             what = '%s ioctl %x' % (name, call['args'][5] & 0xffffffff)
         else:
@@ -313,8 +341,80 @@ def kmon_observations(path):
         base = 'vgk.sys %s in=%s' % (what, request[:96])
         n = seen.get(base, 0) + 1
         seen[base] = n
+        if request.startswith(RSMB_REQUEST) and len(value) > 2 * RSMB_TABLE:
+            smbios_observations(result, 'vgk.sys %s RSMB #%d' % (what, n), value)
+            continue
         result['%s #%d' % (base, n)] = (value, mask_in)
     return result
+
+
+# SystemModuleInformationEx: RTL_PROCESS_MODULE_INFORMATION_EX entries
+# chained by NextOffset (+0), each with ImageBase at +0x18. Kernel ASLR moves
+# every image base each boot; the rest of the entry (path, size, load order,
+# timestamp, checksum) is compared.
+MODULE_INFO_EX_CLASS = 0x4d
+
+
+def zero_image_bases(value):
+    data = bytearray(bytes.fromhex(value))
+    o = 0
+    while o + 0x20 <= len(data):
+        data[o + 0x18:o + 0x20] = bytes(8)
+        step = struct.unpack_from('<H', data, o)[0]
+        if step == 0:
+            break
+        o = o + step
+    return data.hex()
+
+
+# SYSTEM_FIRMWARE_TABLE_INFORMATION (16 bytes: provider 'RSMB', action, id,
+# buffer length) then RawSMBIOSData (8 bytes; table length at +4), then the
+# structures.
+RSMB_REQUEST = '424d5352'
+RSMB_TABLE = 0x18
+
+
+def smbios_observations(result, base, value):
+    """One observation per SMBIOS structure's formatted area and per string.
+
+    Diffing the table as one buffer makes every byte after a changed string
+    shift; the two length fields in the headers only follow from the strings,
+    so they are left out.
+    """
+    data = bytes.fromhex(value)
+    table_len = struct.unpack_from('<I', data, 0x14)[0]
+    end = min(len(data), RSMB_TABLE + table_len)
+    o = RSMB_TABLE
+    seen = {}
+    while o + 4 <= end:
+        stype = data[o]
+        slen = data[o + 1]
+        if slen < 4:
+            break
+        n = seen.get(stype, 0) + 1
+        seen[stype] = n
+        key = '%s type %d #%d' % (base, stype, n)
+        # The handle is the formatted area's bytes 2-3; kept, it is part of
+        # what vgk reads.
+        result[key] = (data[o:o + slen].hex(), '')
+        s = o + slen
+        index = 1
+        if data[s:s + 2] == b'\0\0':
+            s = s + 2
+        else:
+            while s < end:
+                z = data.find(b'\0', s, end)
+                if z < 0:
+                    z = end
+                result['%s string %d' % (key, index)] = (data[s:z].hex(), '')
+                index = index + 1
+                s = z + 1
+                if s < end and data[s] == 0:
+                    s = s + 1
+                    break
+        if stype == 127:
+            break
+        o = s
 
 
 def run_observations(path):
