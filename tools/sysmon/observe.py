@@ -349,22 +349,33 @@ def kmon_observations(path):
 
 
 # SystemModuleInformationEx: RTL_PROCESS_MODULE_INFORMATION_EX entries
-# chained by NextOffset (+0), each with ImageBase at +0x18. Kernel ASLR moves
-# every image base each boot; the rest of the entry (path, size, load order,
-# timestamp, checksum) is compared.
+# chained by NextOffset (+0), each with ImageBase at +0x18 and the load/init
+# order indexes at +0x28. Kernel ASLR moves every image base each boot; the
+# rest of the entry (path, size, flags, timestamp, checksum) is compared.
 MODULE_INFO_EX_CLASS = 0x4d
 
 
 def zero_image_bases(value):
+    """Image bases zeroed and entries sorted: drivers that load in parallel
+    swap places from boot to boot, so the list is compared as a set."""
     data = bytearray(bytes.fromhex(value))
+    entries = []
     o = 0
     while o + 0x20 <= len(data):
-        data[o + 0x18:o + 0x20] = bytes(8)
         step = struct.unpack_from('<H', data, o)[0]
+        size = step
+        if step == 0:
+            size = len(data) - o
+        entry = bytearray(data[o:o + size])
+        entry[0x18:0x20] = bytes(8)
+        # LoadOrderIndex and InitOrderIndex: positions in that same order.
+        entry[0x28:0x2c] = bytes(4)
+        entries.append(bytes(entry))
         if step == 0:
             break
         o = o + step
-    return data.hex()
+    entries.sort()
+    return b''.join(entries).hex()
 
 
 # SYSTEM_FIRMWARE_TABLE_INFORMATION (16 bytes: provider 'RSMB', action, id,
@@ -476,6 +487,70 @@ def ranges(a, b):
     return out
 
 
+def pair_by_content(a, b):
+    """Renumber repeated calls so equal contents share a key.
+
+    vgk reads and hashes the loaded drivers one after another, and the
+    driver load order varies between boots: the same buffers arrive under
+    other call numbers. Within each call (the key without its #N), values
+    present in both runs are matched first; the rest keep their order and
+    are compared positionally. Returns how many keys moved.
+    """
+    groups_a = {}
+    groups_b = {}
+    for obs, groups in ((a, groups_a), (b, groups_b)):
+        for k in obs:
+            base, hash_sign, n = k.rpartition(' #')
+            if not hash_sign or not n.isdigit():
+                continue
+            groups.setdefault(base, []).append((int(n), k))
+    moved = 0
+    for base in groups_a:
+        if base not in groups_b:
+            continue
+        ka = sorted(groups_a[base])
+        kb = sorted(groups_b[base])
+        unmatched_b = {}
+        for n, k in kb:
+            unmatched_b.setdefault(b[k][0], []).append(k)
+        pairs = []
+        rest_a = []
+        for n, k in ka:
+            candidates = unmatched_b.get(a[k][0])
+            if candidates:
+                pairs.append((k, candidates.pop(0)))
+            else:
+                rest_a.append(k)
+        paired_b = set()
+        for ka_key, kb_key in pairs:
+            paired_b.add(kb_key)
+        rest_b = []
+        for n, k in kb:
+            if k not in paired_b:
+                rest_b.append(k)
+        # New keys: matched pairs first, then the leftovers in call order.
+        values_a = {}
+        values_b = {}
+        index = 0
+        for ka_key, kb_key in pairs:
+            index = index + 1
+            key = '%s #%d' % (base, index)
+            if ka_key != kb_key:
+                moved = moved + 1
+            values_a[key] = a.pop(ka_key)
+            values_b[key] = b.pop(kb_key)
+        for i in range(max(len(rest_a), len(rest_b))):
+            index = index + 1
+            key = '%s #%d' % (base, index)
+            if i < len(rest_a):
+                values_a[key] = a.pop(rest_a[i])
+            if i < len(rest_b):
+                values_b[key] = b.pop(rest_b[i])
+        a.update(values_a)
+        b.update(values_b)
+    return moved
+
+
 def main():
     argv = sys.argv
     old_knobs = []
@@ -506,6 +581,7 @@ def main():
         sys.exit(__doc__)
     a = run_observations(argv[1])
     b = run_observations(argv[2])
+    reordered = pair_by_content(a, b)
     same = 0
     untouched = 0
     volatile = {}
@@ -558,6 +634,7 @@ def main():
             print('    [%#x:%#x] %s -> %s' % (start, end, ba[start:end].hex(), bb[start:end].hex()))
     for what in sorted(volatile):
         print('volatile: %s changed %d times (%s)' % (what, volatile[what], VOLATILE[what]))
+    print('%d observations differ only in order (same contents at other call numbers)' % reordered)
     print('%d observations differ only in bytes the kernel did not write' % untouched)
     print('%d observations identical' % same)
 
