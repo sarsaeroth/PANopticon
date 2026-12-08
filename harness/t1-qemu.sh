@@ -192,6 +192,22 @@ SYS_PRODUCT="System Product Name"
 SYS_VERSION="System Version"
 SYS_SKU="SKU"
 SYS_FAMILY="To be filled by O.E.M."
+# SMBIOS type 2/3/4 strings. Empty means QEMU's own table: no type 2 at all,
+# and type 3/4 with QEMU's fixed placeholders. A type is emitted from these
+# knobs only when its MANUFACTURER is set, so older identities are unchanged.
+BOARD_MANUFACTURER=""
+BOARD_PRODUCT=""
+BOARD_VERSION=""
+BOARD_SERIAL=""
+BOARD_ASSET=""
+CHASSIS_MANUFACTURER=""
+CHASSIS_VERSION=""
+CHASSIS_SERIAL=""
+CHASSIS_ASSET=""
+CHASSIS_SKU=""
+PROC_MANUFACTURER=""
+PROC_VERSION=""
+PROC_SOCKET="CPU"
 # shellcheck disable=SC1090
 source "$IDENT_FILE"
 # QEMU option values escape a comma by doubling it.
@@ -203,6 +219,19 @@ SYS_PRODUCT="${SYS_PRODUCT//,/,,}"
 SYS_VERSION="${SYS_VERSION//,/,,}"
 SYS_SKU="${SYS_SKU//,/,,}"
 SYS_FAMILY="${SYS_FAMILY//,/,,}"
+BOARD_MANUFACTURER="${BOARD_MANUFACTURER//,/,,}"
+BOARD_PRODUCT="${BOARD_PRODUCT//,/,,}"
+BOARD_VERSION="${BOARD_VERSION//,/,,}"
+BOARD_SERIAL="${BOARD_SERIAL//,/,,}"
+BOARD_ASSET="${BOARD_ASSET//,/,,}"
+CHASSIS_MANUFACTURER="${CHASSIS_MANUFACTURER//,/,,}"
+CHASSIS_VERSION="${CHASSIS_VERSION//,/,,}"
+CHASSIS_SERIAL="${CHASSIS_SERIAL//,/,,}"
+CHASSIS_ASSET="${CHASSIS_ASSET//,/,,}"
+CHASSIS_SKU="${CHASSIS_SKU//,/,,}"
+PROC_MANUFACTURER="${PROC_MANUFACTURER//,/,,}"
+PROC_VERSION="${PROC_VERSION//,/,,}"
+PROC_SOCKET="${PROC_SOCKET//,/,,}"
 
 # GPT GUIDs: every clone of a base image shares the disk and partition GUIDs,
 # and Windows reports them (IOCTL_DISK_GET_DRIVE_LAYOUT_EX). When identity.env
@@ -321,6 +350,15 @@ fi
   -drive file="$UNATTEND",if=none,id=cd1,media=cdrom,readonly=on
   -device ide-cd,drive=cd1,bus=ahci.2)
 [[ -n "$IOMMU" ]] && ARGS+=(-device "$IOMMU")
+if [[ -n "$BOARD_MANUFACTURER" ]]; then
+  ARGS+=(-smbios "type=2,manufacturer=$BOARD_MANUFACTURER,product=$BOARD_PRODUCT,version=$BOARD_VERSION,serial=$BOARD_SERIAL,asset=$BOARD_ASSET")
+fi
+if [[ -n "$CHASSIS_MANUFACTURER" ]]; then
+  ARGS+=(-smbios "type=3,manufacturer=$CHASSIS_MANUFACTURER,version=$CHASSIS_VERSION,serial=$CHASSIS_SERIAL,asset=$CHASSIS_ASSET,sku=$CHASSIS_SKU")
+fi
+if [[ -n "$PROC_MANUFACTURER" ]]; then
+  ARGS+=(-smbios "type=4,sock_pfx=$PROC_SOCKET,manufacturer=$PROC_MANUFACTURER,version=$PROC_VERSION")
+fi
 [[ -n "$DEBUG_SERIAL" ]] && ARGS+=(-serial "tcp:127.0.0.1:$DEBUG_SERIAL,server,nowait")
 [[ -n "$RTC_BASE" ]] && ARGS+=(-rtc "base=$RTC_BASE")
 [[ -n "$RR_MODE" ]] && ARGS+=(
