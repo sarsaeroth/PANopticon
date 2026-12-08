@@ -78,7 +78,9 @@ VOLATILE = {
 }
 
 
-# What t1-qemu.sh uses when identity.env leaves a knob out.
+# What t1-qemu.sh uses when identity.env leaves a knob out. Type 3/4
+# manufacturer and version default, in QEMU (platform patch, fw_cfg.c
+# smbios_set_defaults), to the literal "System manufacturer"/"System Version".
 KNOB_DEFAULTS = {
     'BIOS_VENDOR': 'American Megatrends Inc.',
     'BIOS_VERSION': '5.17',
@@ -93,13 +95,13 @@ KNOB_DEFAULTS = {
     'BOARD_VERSION': '',
     'BOARD_SERIAL': '',
     'BOARD_ASSET': '',
-    'CHASSIS_MANUFACTURER': '',
-    'CHASSIS_VERSION': '',
+    'CHASSIS_MANUFACTURER': 'System manufacturer',
+    'CHASSIS_VERSION': 'System Version',
     'CHASSIS_SERIAL': '',
     'CHASSIS_ASSET': '',
     'CHASSIS_SKU': '',
-    'PROC_MANUFACTURER': '',
-    'PROC_VERSION': '',
+    'PROC_MANUFACTURER': 'System manufacturer',
+    'PROC_VERSION': 'System Version',
     'PROC_SOCKET': 'CPU',
 }
 
@@ -385,6 +387,21 @@ RSMB_REQUEST = '424d5352'
 RSMB_TABLE = 0x18
 
 
+# Offsets, within each structure's formatted area, of the bytes that hold
+# string numbers. A string is keyed by the field that names it, so adding a
+# string (a serial that was empty) does not renumber the others, and these
+# bytes are blanked in the formatted area: the strings carry their content.
+# Type 3's SKU field sits after the contained elements (0x15 + n * m).
+SMBIOS_STRING_FIELDS = {
+    0: [0x4, 0x5, 0x8],
+    1: [0x4, 0x5, 0x6, 0x7, 0x19, 0x1a],
+    2: [0x4, 0x5, 0x6, 0x7, 0x8, 0xa],
+    3: [0x4, 0x6, 0x7, 0x8],
+    4: [0x4, 0x7, 0x10, 0x20, 0x21, 0x22],
+    17: [0x10, 0x11, 0x17, 0x18, 0x19, 0x1a],
+}
+
+
 def smbios_observations(result, base, value):
     """One observation per SMBIOS structure's formatted area and per string.
 
@@ -405,9 +422,18 @@ def smbios_observations(result, base, value):
         n = seen.get(stype, 0) + 1
         seen[stype] = n
         key = '%s type %d #%d' % (base, stype, n)
+        formatted = bytearray(data[o:o + slen])
+        fields = list(SMBIOS_STRING_FIELDS.get(stype, []))
+        if stype == 3 and slen > 0x15:
+            fields.append(0x15 + formatted[0x13] * formatted[0x14])
+        names = {}
+        for f in fields:
+            if f < slen and formatted[f] != 0:
+                names[formatted[f]] = 'field %#x' % f
+                formatted[f] = 0
         # The handle is the formatted area's bytes 2-3; kept, it is part of
         # what vgk reads.
-        result[key] = (data[o:o + slen].hex(), '')
+        result[key] = (bytes(formatted).hex(), '')
         s = o + slen
         index = 1
         if data[s:s + 2] == b'\0\0':
@@ -417,7 +443,8 @@ def smbios_observations(result, base, value):
                 z = data.find(b'\0', s, end)
                 if z < 0:
                     z = end
-                result['%s string %d' % (key, index)] = (data[s:z].hex(), '')
+                name = names.get(index, 'string %d' % index)
+                result['%s %s' % (key, name)] = (data[s:z].hex(), '')
                 index = index + 1
                 s = z + 1
                 if s < end and data[s] == 0:
@@ -485,6 +512,14 @@ def ranges(a, b):
         out.append((i, j))
         i = j
     return out
+
+
+def group_tokens(knobs, group):
+    """(name, forms) pairs renamed to their group's token name."""
+    result = []
+    for name, forms in knobs:
+        result.append(('|'.join(sorted(group[name])), forms))
+    return result
 
 
 def pair_by_content(a, b):
@@ -571,6 +606,21 @@ def main():
         for name, forms in old_knobs + new_knobs:
             names.add(name)
         print('knobs changed: %s' % ' '.join(sorted(names)))
+        # Knobs that hold the same value on either side (board, chassis and
+        # system manufacturer are often one string) cannot be told apart in
+        # the data: they share one token, named after all of them.
+        group = {}
+        for name in names:
+            group[name] = {name}
+        for values in (ka, kb):
+            for x in names:
+                for y in names:
+                    if x < y and values.get(x) and values.get(x) == values.get(y):
+                        merged = group[x] | group[y]
+                        for member in merged:
+                            group[member] = merged
+        old_knobs = group_tokens(old_knobs, group)
+        new_knobs = group_tokens(new_knobs, group)
         argv = argv[:3]
     if len(argv) == 2:
         obs = run_observations(argv[1])
@@ -586,11 +636,20 @@ def main():
     untouched = 0
     volatile = {}
     for k in sorted(set(a) | set(b)):
-        if k not in a:
-            print('only B: %s' % k)
-            continue
-        if k not in b:
-            print('only A: %s' % k)
+        if k not in a or k not in b:
+            side = 'B'
+            obs = b
+            knobs = new_knobs
+            if k not in b:
+                side = 'A'
+                obs = a
+                knobs = old_knobs
+            held = ''
+            if knobs:
+                rest, used = substitute(bytes.fromhex(obs[k][0]), knobs)
+                if used:
+                    held = ' (holds %s)' % ' '.join(sorted(used))
+            print('only %s: %s%s' % (side, k, held))
             continue
         if a[k][0] == b[k][0]:
             same = same + 1
