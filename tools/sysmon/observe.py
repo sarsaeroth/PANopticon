@@ -678,7 +678,12 @@ def main():
                 knobs = old_knobs
             held = ''
             if knobs:
-                rest, used = substitute(bytes.fromhex(obs[k][0]), knobs)
+                try:
+                    data = bytes.fromhex(obs[k][0])
+                except ValueError:
+                    # A log still being written ends mid-line.
+                    data = b''
+                rest, used = substitute(data, knobs)
                 if used:
                     held = ' (holds %s)' % ' '.join(sorted(used))
             print('only %s: %s%s' % (side, k, held))
