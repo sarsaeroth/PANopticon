@@ -52,6 +52,7 @@ needed for that build): 7 NtDeviceIoControlFile, 0x39 NtFsControlFile,
 0x36 NtQuerySystemInformation, 0x162 NtQuerySystemInformationEx.
 """
 import os
+import re
 import struct
 import sys
 import uuid
@@ -514,12 +515,51 @@ def ranges(a, b):
     return out
 
 
-def group_tokens(knobs, group):
-    """(name, forms) pairs renamed to their group's token name."""
-    result = []
+def shared_value_tokens(knobs, values):
+    """(name, forms) pairs merged per value: one entry per distinct value,
+    named after every knob that holds it on this side."""
+    by_value = {}
+    order = []
     for name, forms in knobs:
-        result.append(('|'.join(sorted(group[name])), forms))
+        value = values.get(name)
+        if value not in by_value:
+            by_value[value] = [[], forms]
+            order.append(value)
+        by_value[value][0].append(name)
+    result = []
+    for value in order:
+        names, forms = by_value[value]
+        result.append(('|'.join(sorted(names)), forms))
     return result
+
+
+TOKEN = re.compile(rb'<([A-Z0-9_|]+)>')
+
+
+def tokens_match(sa, sb):
+    """The knobs that explain sa -> sb, or None.
+
+    Both must be the same once each token is set aside, and each pair of
+    tokens at the same place must share a knob; the shared knobs are the
+    explanation.
+    """
+    pieces_a = TOKEN.split(sa)
+    pieces_b = TOKEN.split(sb)
+    if len(pieces_a) != len(pieces_b):
+        return None
+    explained = set()
+    for i in range(len(pieces_a)):
+        if i % 2 == 0:
+            if pieces_a[i] != pieces_b[i]:
+                return None
+            continue
+        knobs_a = set(pieces_a[i].decode().split('|'))
+        knobs_b = set(pieces_b[i].decode().split('|'))
+        common = knobs_a & knobs_b
+        if not common:
+            return None
+        explained = explained | common
+    return explained
 
 
 def pair_by_content(a, b):
@@ -606,21 +646,13 @@ def main():
         for name, forms in old_knobs + new_knobs:
             names.add(name)
         print('knobs changed: %s' % ' '.join(sorted(names)))
-        # Knobs that hold the same value on either side (board, chassis and
-        # system manufacturer are often one string) cannot be told apart in
-        # the data: they share one token, named after all of them.
-        group = {}
-        for name in names:
-            group[name] = {name}
-        for values in (ka, kb):
-            for x in names:
-                for y in names:
-                    if x < y and values.get(x) and values.get(x) == values.get(y):
-                        merged = group[x] | group[y]
-                        for member in merged:
-                            group[member] = merged
-        old_knobs = group_tokens(old_knobs, group)
-        new_knobs = group_tokens(new_knobs, group)
+        # Knobs that hold the same value on one side (board, chassis and
+        # system manufacturer are often one string) cannot be told apart
+        # there: that side substitutes the value once, under a token naming
+        # all of them. A changed field is then attributed to the knobs its
+        # old and new tokens have in common (tokens_match).
+        old_knobs = shared_value_tokens(old_knobs, ka)
+        new_knobs = shared_value_tokens(new_knobs, kb)
         argv = argv[:3]
     if len(argv) == 2:
         obs = run_observations(argv[1])
@@ -681,8 +713,9 @@ def main():
             sa, used_a = substitute(bytes(ma), old_knobs)
             sb, used_b = substitute(bytes(mb), new_knobs)
             used = sorted(used_a | used_b)
-            if sa == sb:
-                print('explained: %s by %s' % (k, ' '.join(used)))
+            common = tokens_match(sa, sb)
+            if common:
+                print('explained: %s by %s' % (k, ' '.join(sorted(common))))
                 continue
             print('UNEXPLAINED: %s (knobs found: %s)' % (k, ' '.join(used) or 'none'))
             for start, end in ranges((sa.hex(), ''), (sb.hex(), '')):
