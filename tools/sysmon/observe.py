@@ -104,6 +104,9 @@ KNOB_DEFAULTS = {
     'PROC_MANUFACTURER': 'System manufacturer',
     'PROC_VERSION': 'System Version',
     'PROC_SOCKET': 'CPU',
+    # -cpu EPYC's own CPUID values (QEMU target/i386/cpu.c).
+    'CPU_MODEL_ID': 'AMD EPYC Processor',
+    'CPU_FMS': '23/1/2',
 }
 
 
@@ -143,6 +146,18 @@ def encodings(name, value):
         out.append(u.bytes)
         out.append(u.bytes_le)
         texts = [str(u), str(u).upper(), '{%s}' % str(u).upper()]
+    elif name == 'CPU_FMS':
+        family, model, stepping = [int(x) for x in value.split('/')]
+        # CPUID leaf 1 EAX, as cpu_x86_cpuid builds it.
+        eax = stepping | ((model & 0xf) << 4) | ((model >> 4) << 16)
+        if family > 0xf:
+            eax = eax | (0xf << 8) | ((family - 0xf) << 20)
+        else:
+            eax = eax | (family << 8)
+        out.append(struct.pack('<I', eax))
+        # SYSTEM_PROCESSOR_INFORMATION ProcessorLevel, ProcessorRevision.
+        out.append(struct.pack('<HH', family, (model << 8) | stepping))
+        texts = ['Family %d Model %d Stepping %d' % (family, model, stepping)]
     elif name == 'MAC_ADDR':
         octets = value.split(':')
         out.append(bytes.fromhex(''.join(octets)))
@@ -271,15 +286,35 @@ KMON_NAMED = {
 }
 
 
+# CPUID leaves whose results depend on ECX (Intel SDM / AMD APM).
+CPUID_SUBLEAF_LEAVES = {4, 7, 0xb, 0xd, 0xf, 0x10, 0x12, 0x14, 0x17, 0x18, 0x1f,
+                        0x8000001d, 0x80000020, 0x80000026}
+
+
 def kmon_observations(path):
     result = {}
     seen = {}
     calls = {}
     returned = []
     cur = None
+    cpuid = {}
     for line in open(path, errors='replace'):
         p = line.split()
         if not p:
+            continue
+        # C rva leaf subleaf -> eax ebx ecx edx: a CPUID in vgk's image.
+        if p[0] == 'C' and len(p) == 9:
+            regs = b''
+            for r in p[5:9]:
+                regs = regs + struct.pack('<I', int(r, 16))
+            leaf = int(p[2], 16)
+            sub = int(p[3], 16)
+            # ECX is whatever the caller left there unless the leaf has subleaves.
+            if leaf not in CPUID_SUBLEAF_LEAVES:
+                sub = 0
+            values = cpuid.setdefault((leaf, sub), [])
+            if regs not in values:
+                values.append(regs)
             continue
         if p[0] == 'K' and len(p) >= 4:
             args = []
@@ -348,6 +383,24 @@ def kmon_observations(path):
             smbios_observations(result, 'vgk.sys %s RSMB #%d' % (what, n), value)
             continue
         result['%s #%d' % (base, n)] = (value, mask_in)
+    # CPUID: each leaf/subleaf's distinct results. The brand string spans
+    # leaves 0x80000002-4, so when all three were read it is one value, up to
+    # its NUL padding, in place of the three leaves.
+    brand_leaves = (0x80000002, 0x80000003, 0x80000004)
+    brand = b''
+    for leaf in brand_leaves:
+        values = cpuid.get((leaf, 0), [])
+        if len(values) == 1:
+            brand = brand + values[0]
+    if len(brand) == 48:
+        result['vgk.sys CPUID brand'] = (brand.rstrip(b'\0').hex(), '')
+    for leaf, sub in sorted(cpuid):
+        if len(brand) == 48 and leaf in brand_leaves:
+            continue
+        values = sorted(cpuid[(leaf, sub)])
+        for i in range(len(values)):
+            key = 'vgk.sys CPUID %08x/%08x #%d' % (leaf, sub, i + 1)
+            result[key] = (values[i].hex(), '')
     return result
 
 

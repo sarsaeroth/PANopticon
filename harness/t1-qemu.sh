@@ -208,8 +208,21 @@ CHASSIS_SKU=""
 PROC_MANUFACTURER=""
 PROC_VERSION=""
 PROC_SOCKET="CPU"
+# CPUID knobs, applied on top of --cpu. Empty keeps the model's own values.
+# CPU_MODEL_ID is the brand string (leaves 0x80000002-4); CPU_FMS is
+# "family/model/stepping" in decimal (leaf 1 EAX, and so the SMBIOS type 4
+# processor ID).
+CPU_MODEL_ID=""
+CPU_FMS=""
 # shellcheck disable=SC1090
 source "$IDENT_FILE"
+if [[ -n "$CPU_MODEL_ID" ]]; then
+  CPU="$CPU,model-id=${CPU_MODEL_ID//,/,,}"
+fi
+if [[ -n "$CPU_FMS" ]]; then
+  IFS=/ read -r CPU_FAMILY CPU_MODEL CPU_STEPPING <<< "$CPU_FMS"
+  CPU="$CPU,family=$CPU_FAMILY,model=$CPU_MODEL,stepping=$CPU_STEPPING"
+fi
 # QEMU option values escape a comma by doubling it.
 BIOS_VENDOR="${BIOS_VENDOR//,/,,}"
 BIOS_VERSION="${BIOS_VERSION//,/,,}"
