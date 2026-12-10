@@ -1,7 +1,7 @@
-From b1703bae89dddb9c0290f8d5372e0a1fbaaba061 Mon Sep 17 00:00:00 2001
+From 78075e6118e4d534d1a7520b6c50274c7ba15852 Mon Sep 17 00:00:00 2001
 From: Peter Clark <pgclark@iastate.edu>
 Date: Fri, 21 Aug 2026 16:42:00 -0600
-Subject: [PATCH 1/7] T1+T2: platform fidelity for attestation-aware guests
+Subject: [PATCH 01/16] T1+T2: platform fidelity for attestation-aware guests
 
 The fifteen patches in harness/patches/, applied to v10.2.0, committed so the
 PANDA forward-port has a stable base to build on instead of a working tree.
@@ -14,7 +14,7 @@ SMBIOS and IDE strings), and icount cost weights for rdtsc/cpuid.
 ---
  accel/tcg/translator.c               |   4 +-
  backends/tpm/tpm_backend.c           |  40 +++++++
- hw/i386/fw_cfg.c                     |  14 ++-
+ hw/i386/fw_cfg.c                     |  15 ++-
  hw/i386/x86.c                        |  14 ++-
  hw/ide/atapi.c                       |   2 +-
  hw/ide/core.c                        |  19 +++-
@@ -45,7 +45,7 @@ SMBIOS and IDE strings), and icount cost weights for rdtsc/cpuid.
  target/i386/tcg/system/svm_helper.c  | 138 +++++++++++++++++++++++-
  target/i386/tcg/tcg-cpu.c            |  10 +-
  target/i386/tcg/translate.c          |  48 +++++++++
- 33 files changed, 961 insertions(+), 48 deletions(-)
+ 33 files changed, 961 insertions(+), 49 deletions(-)
  create mode 100644 replay/replay-tpm.c
 
 diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
@@ -129,10 +129,16 @@ index 8cf8004..9005029 100644
                             tpm_backend_request_completed, s);
  }
 diff --git a/hw/i386/fw_cfg.c b/hw/i386/fw_cfg.c
-index 5c0bcd5..47fbc63 100644
+index 5c0bcd5..a996a36 100644
 --- a/hw/i386/fw_cfg.c
 +++ b/hw/i386/fw_cfg.c
-@@ -75,7 +75,19 @@ void fw_cfg_build_smbios(PCMachineState *pcms, FWCfgState *fw_cfg,
+@@ -69,13 +69,24 @@ void fw_cfg_build_smbios(PCMachineState *pcms, FWCfgState *fw_cfg,
+     unsigned i, array_count;
+     MachineState *ms = MACHINE(pcms);
+     PCMachineClass *pcmc = PC_MACHINE_GET_CLASS(pcms);
+-    MachineClass *mc = MACHINE_GET_CLASS(pcms);
+     X86CPU *cpu = X86_CPU(ms->possible_cpus->cpus[0].cpu);
+     int nr_e820;
  
      if (pcmc->smbios_defaults) {
          /* These values are guest ABI, do not change */
@@ -1971,3 +1977,6 @@ index 0cb87d0..5cb1273 100644
  
      for (i = 0; i < CPU_NB_REGS; ++i) {
          cpu_regs[i] = tcg_global_mem_new(tcg_env,
+-- 
+2.53.0
+

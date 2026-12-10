@@ -1,14 +1,18 @@
-From a2b1c37827f05a73f23ec006e53ff8488f7da9c4 Mon Sep 17 00:00:00 2001
+From 273a7d25eb8221303484acec6514421bcf50f278 Mon Sep 17 00:00:00 2001
 From: Peter Clark <pgclark@iastate.edu>
 Date: Tue, 17 Nov 2026 20:26:26 -0700
-Subject: [PATCH] TCG: PANOPT_TRACE_CPU=vgk traces only the watched module;
- trace WRMSR
+Subject: [PATCH 12/16] TCG: PANOPT_TRACE_CPU=watched traces only the watched
+ module; trace WRMSR
 
 A whole-boot PANOPT_TRACE_CPU log runs to ~100 GB, nearly all of it
-firmware and boot-loader polling. PANOPT_TRACE_CPU=vgk logs only while
-panopt_in_vgk is set (the vgktaint plugin's per-block flag that the
-watched module's code is running): a full vgk DriverEntry gives ~1,400
-lines. Any other value keeps tracing everything.
+firmware and boot-loader polling. PANOPT_TRACE_CPU=watched logs only while
+panopt_in_watched is set: the platform's flag that the module under study is
+running, set per block by a module-watch plugin (a target's series provides
+one). A full DriverEntry of the watched module gives ~1,400 lines. Any other
+value keeps tracing everything.
+
+The flag is defined here so the platform series links on its own; it used
+to read a variable only a target's series defined.
 
 WRMSR is now traced too (rip, MSR, value written), so a write-then-read
 test such as a DEBUGCTL round trip shows both halves.
@@ -16,24 +20,28 @@ test such as a DEBUGCTL round trip shows both halves.
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01XXt1GyneWB3qWBMeSQ1Us8
 ---
- target/i386/tcg/misc_helper.c        | 21 +++++++++++++++++++--
+ target/i386/tcg/misc_helper.c        | 25 +++++++++++++++++++++++--
  target/i386/tcg/system/misc_helper.c |  4 ++++
- 2 files changed, 23 insertions(+), 2 deletions(-)
+ 2 files changed, 27 insertions(+), 2 deletions(-)
 
 diff --git a/target/i386/tcg/misc_helper.c b/target/i386/tcg/misc_helper.c
-index 2ed0b10..bec6e05 100644
+index 7c55da2..8d32353 100644
 --- a/target/i386/tcg/misc_helper.c
 +++ b/target/i386/tcg/misc_helper.c
-@@ -76,13 +76,30 @@ int panopt_cpuid_icount_weight(void)
+@@ -76,13 +76,34 @@ int panopt_cpuid_icount_weight(void)
      return w;
  }
  
-+extern int panopt_in_vgk;
++/*
++ * Set while the code of the module under study is running. The platform does
++ * not know which module that is: a module-watch plugin sets it per translated
++ * block, and it stays 0 when no such plugin is loaded.
++ */
++int panopt_in_watched;
 +
 +/*
-+ * PANOPT_TRACE_CPU=vgk traces only while panopt_in_vgk is set (the watched
-+ * module's code is running, per the vgktaint plugin); a whole-boot trace
-+ * runs to ~100 GB.
++ * PANOPT_TRACE_CPU=watched traces only while panopt_in_watched is set; a
++ * whole-boot trace runs to ~100 GB. Any other value traces everything.
 + */
  bool panopt_cpu_trace(void)
  {
@@ -44,13 +52,13 @@ index 2ed0b10..bec6e05 100644
 +        on = 0;
 +        if (e != NULL) {
 +            on = 1;
-+            if (strcmp(e, "vgk") == 0) {
++            if (strcmp(e, "watched") == 0) {
 +                on = 2;
 +            }
 +        }
 +    }
 +    if (on == 2) {
-+        return panopt_in_vgk != 0;
++        return panopt_in_watched != 0;
      }
 -    return on;
 +    return on != 0;
