@@ -495,7 +495,15 @@ if [[ -n "$PROC_MANUFACTURER" ]]; then
   ARGS+=(-smbios "type=4,sock_pfx=$PROC_SOCKET,manufacturer=$PROC_MANUFACTURER,version=$PROC_VERSION")
 fi
 [[ -n "$DEBUG_SERIAL" ]] && ARGS+=(-serial "tcp:127.0.0.1:$DEBUG_SERIAL,server,nowait")
-[[ -n "$RTC_BASE" ]] && ARGS+=(-rtc "base=$RTC_BASE")
+# Under record/replay the RTC runs on the virtual (instruction) clock. With
+# the default host clock QEMU takes the base offset from a host-clock read at
+# startup that the replay log does not cover, so the guest's wall time differs
+# between record and replay and the replay diverges (pan-rbz.2).
+if [[ -n "$RTC_BASE" && -n "$RR_MODE" ]]; then
+  ARGS+=(-rtc "base=$RTC_BASE,clock=vm")
+elif [[ -n "$RTC_BASE" ]]; then
+  ARGS+=(-rtc "base=$RTC_BASE")
+fi
 [[ -n "$RR_MODE" ]] && ARGS+=(
   -icount "shift=$ICOUNT_SHIFT,rr=$RR_MODE,rrfile=$RR_FILE")
 [[ "$DEBUG" == 1 ]] && ARGS+=(-s -S)

@@ -60,9 +60,26 @@ class QMP:
             msg["arguments"] = args
         self.f.write(json.dumps(msg) + "\n")
         self.f.flush()
-        # Commands that tear the VM down never produce a reply.
+        # Commands that tear the VM down may close the connection instead of
+        # replying, but the caller must still wait: QEMU discards requests it
+        # has queued but not yet dispatched when the client disconnects, and
+        # under record/replay the main loop often reads the command and the
+        # EOF in the same pass, so a 'quit' sent and immediately closed is
+        # silently dropped. Wait for the reply, EOF, or the timeout.
         if execute in ("quit", "system_powerdown"):
-            return {}
+            while True:
+                try:
+                    line = self.f.readline()
+                except (socket.timeout, TimeoutError, ConnectionResetError):
+                    return {}
+                if not line:
+                    return {}
+                r = json.loads(line)
+                if "event" in r:
+                    continue
+                if "error" in r:
+                    raise RuntimeError(str(r["error"]))
+                return {}
         # Events may interleave with the reply; skip them.
         while True:
             try:

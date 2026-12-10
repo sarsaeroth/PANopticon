@@ -1,0 +1,208 @@
+From c1b7399809c3895986112ba0a7e5f79e0674b322 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Thu, 10 Dec 2026 01:32:31 -0700
+Subject: [PATCH 17/19] TCG: CPUID's extra cost goes to the TSC, not the icount
+ budget (pan-rbz.2)
+
+0001 charged CPUID's extra weight (PANOPT_CPUID_WEIGHT, default 18) into
+the TB's icount decrement. cpu_loop_exec_tb refills by comparing the
+remaining budget against tb->icount, which excludes the weight, so a
+block containing CPUID could never fit the last few instructions of a
+budget: the same TB was retranslated and refused forever while the vCPU
+held the replay mutex, livelocking record mode. Any per-block fix splits
+blocks differently in record and replay.
+
+Keep the instruction count honest and add the weight to the guest TSC
+instead: helper_cpuid adds icount_to_ns(weight) to env->panopt_tsc_extra,
+cpu_get_tsc adds that to the elapsed ticks, and the value migrates in a
+cpu/panopt_tsc_extra subsection. The RDTSC/CPUID ratio guests measure is
+unchanged; helper_cpuid runs identically in record and replay, so the
+result is deterministic. Without icount nothing is added.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XXt1GyneWB3qWBMeSQ1Us8
+---
+ accel/tcg/translator.c        |  4 +---
+ hw/i386/x86-cpu.c             |  3 ++-
+ include/exec/translator.h     |  8 --------
+ target/i386/cpu.h             |  6 ++++++
+ target/i386/machine.c         | 20 ++++++++++++++++++++
+ target/i386/tcg/emit.c.inc    | 11 -----------
+ target/i386/tcg/misc_helper.c | 22 ++++++++++++++++++++++
+ 7 files changed, 51 insertions(+), 23 deletions(-)
+
+diff --git a/accel/tcg/translator.c b/accel/tcg/translator.c
+index d3f9404..034f2f3 100644
+--- a/accel/tcg/translator.c
++++ b/accel/tcg/translator.c
+@@ -134,7 +134,6 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+     db->pc_next = pc;
+     db->is_jmp = DISAS_NEXT;
+     db->num_insns = 0;
+-    db->icount_extra_weight = 0;
+     db->max_insns = *max_insns;
+     db->insn_start = NULL;
+     db->fake_insn = false;
+@@ -204,8 +203,7 @@ void translator_loop(CPUState *cpu, TranslationBlock *tb, int *max_insns,
+ 
+     /* Emit code to exit the TB, as indicated by db->is_jmp.  */
+     ops->tb_stop(db, cpu);
+-    gen_tb_end(tb, cflags, icount_start_insn,
+-               db->num_insns + db->icount_extra_weight);
++    gen_tb_end(tb, cflags, icount_start_insn, db->num_insns);
+ 
+     /*
+      * Manage can_do_io for the translation block: set to false before
+diff --git a/hw/i386/x86-cpu.c b/hw/i386/x86-cpu.c
+index 1a86a85..f345515 100644
+--- a/hw/i386/x86-cpu.c
++++ b/hw/i386/x86-cpu.c
+@@ -34,7 +34,8 @@
+ /* TSC handling */
+ uint64_t cpu_get_tsc(CPUX86State *env)
+ {
+-    return cpus_get_elapsed_ticks();
++    /* panopt_tsc_extra: CPUID's extra cost under icount (helper_cpuid). */
++    return cpus_get_elapsed_ticks() + env->panopt_tsc_extra;
+ }
+ 
+ /* IRQ handling */
+diff --git a/include/exec/translator.h b/include/exec/translator.h
+index 7421415..3c32655 100644
+--- a/include/exec/translator.h
++++ b/include/exec/translator.h
+@@ -71,14 +71,6 @@ struct DisasContextBase {
+     DisasJumpType is_jmp;
+     int num_insns;
+     int max_insns;
+-    /*
+-     * PANopticon: additional icount ticks charged for this TB beyond one per
+-     * instruction, used to give expensive instructions a cost closer to
+-     * hardware. Deterministic (a fixed weight per opcode), so record/replay is
+-     * unaffected. Kept separate from num_insns so tb->icount still counts
+-     * instructions.
+-     */
+-    int icount_extra_weight;
+     bool plugin_enabled;
+     bool fake_insn;
+     uint8_t code_mmuidx;
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index eadc41b..b74400c 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -2054,6 +2054,12 @@ typedef struct CPUArchState {
+ 
+     uint64_t vm_vmcb;
+     uint64_t tsc_offset;
++    /*
++     * PANopticon: nanoseconds of icount time the guest TSC runs ahead of the
++     * instruction clock, added by costly instructions (CPUID). See
++     * helper_cpuid and cpu_get_tsc.
++     */
++    uint64_t panopt_tsc_extra;
+     uint64_t intercept;
+     uint16_t intercept_cr_read;
+     uint16_t intercept_cr_write;
+diff --git a/target/i386/machine.c b/target/i386/machine.c
+index 45b7cea..0e68d05 100644
+--- a/target/i386/machine.c
++++ b/target/i386/machine.c
+@@ -602,6 +602,25 @@ static const VMStateDescription vmstate_msr_smi_count = {
+     }
+ };
+ 
++static bool panopt_tsc_extra_needed(void *opaque)
++{
++    X86CPU *cpu = opaque;
++
++    return cpu->env.panopt_tsc_extra != 0;
++}
++
++/* PANopticon: the TSC's lead over the instruction clock (helper_cpuid). */
++static const VMStateDescription vmstate_panopt_tsc_extra = {
++    .name = "cpu/panopt_tsc_extra",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = panopt_tsc_extra_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64(env.panopt_tsc_extra, X86CPU),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static bool tscdeadline_needed(void *opaque)
+ {
+     X86CPU *cpu = opaque;
+@@ -1772,6 +1791,7 @@ const VMStateDescription vmstate_x86_cpu = {
+         &vmstate_poll_control_msr,
+         &vmstate_fpop_ip_dp,
+         &vmstate_msr_tsc_adjust,
++        &vmstate_panopt_tsc_extra,
+         &vmstate_msr_tscdeadline,
+         &vmstate_msr_ia32_misc_enable,
+         &vmstate_msr_ia32_feature_control,
+diff --git a/target/i386/tcg/emit.c.inc b/target/i386/tcg/emit.c.inc
+index b300ca5..2ed1bfd 100644
+--- a/target/i386/tcg/emit.c.inc
++++ b/target/i386/tcg/emit.c.inc
+@@ -1908,17 +1908,6 @@ static void gen_CMPXCHG8B(DisasContext *s, X86DecodedInsn *decode)
+ 
+ static void gen_CPUID(DisasContext *s, X86DecodedInsn *decode)
+ {
+-    /*
+-     * PANopticon: CPUID is serialising and costs a couple of hundred cycles on
+-     * hardware, against ~20-30 for an RDTSC pair. Under icount every
+-     * instruction costs the same one tick, so a bracketed CPUID measures ~2x an
+-     * empty RDTSC pair where silicon is 5-15x -- and that ratio, not any
+-     * absolute number, is what VM-detection code compares. Charge the
+-     * difference. Deterministic, so replay is unaffected; tunable for
+-     * calibration against a reference machine.
+-     */
+-    s->base.icount_extra_weight += panopt_cpuid_icount_weight();
+-
+     gen_update_cc_op(s);
+     gen_update_eip_cur(s);
+     gen_svm_next_eip(s);
+diff --git a/target/i386/tcg/misc_helper.c b/target/i386/tcg/misc_helper.c
+index 8d32353..341f6eb 100644
+--- a/target/i386/tcg/misc_helper.c
++++ b/target/i386/tcg/misc_helper.c
+@@ -23,6 +23,9 @@
+ #include "exec/helper-proto.h"
+ #include "exec/cputlb.h"
+ #include "helper-tcg.h"
++#ifndef CONFIG_USER_ONLY
++#include "exec/icount.h"
++#endif
+ 
+ /*
+  * NOTE: the translator must set DisasContext.cc_op to CC_OP_EFLAGS
+@@ -113,6 +116,25 @@ void helper_cpuid(CPUX86State *env)
+ 
+     cpu_svm_check_intercept_param(env, SVM_EXIT_CPUID, 0, GETPC());
+ 
++    /*
++     * PANopticon: CPUID is serialising and costs a couple of hundred cycles on
++     * hardware, against ~20-30 for an RDTSC pair. Under icount every
++     * instruction costs the same one tick, so a bracketed CPUID measures ~2x an
++     * empty RDTSC pair where silicon is 5-15x -- and that ratio, not any
++     * absolute number, is what VM-detection code compares. The difference is
++     * added to the guest's TSC (cpu_get_tsc), not to the instruction count:
++     * charging it to the icount budget made blocks containing CPUID unable to
++     * fit the last few instructions of a budget, which livelocked record mode,
++     * and any per-block workaround split differently in record and replay.
++     * Executed identically in record and replay, so deterministic. Without
++     * icount the TSC is the host clock and nothing is added.
++     */
++#ifndef CONFIG_USER_ONLY
++    if (icount_enabled()) {
++        env->panopt_tsc_extra += icount_to_ns(panopt_cpuid_icount_weight());
++    }
++#endif
++
+     in_eax = (uint32_t)env->regs[R_EAX];
+     in_ecx = (uint32_t)env->regs[R_ECX];
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,44 @@
+From c1dadeeca2b21e85e5e588174cf0d688ef57c3fe Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Thu, 10 Dec 2026 10:04:09 -0700
+Subject: [PATCH] replay: -rtc base=<datetime> on the host clock blocks
+ record/replay (pan-rbz.2)
+
+configure_rtc takes the datetime base's offset from a host-clock read
+at startup, outside the replay log. Record and replay therefore present
+different wall times, and the replay diverges at the guest's first RTC
+read: Windows replays stalled in OVMF at ~5.1e9 instructions, waiting
+for an interrupt the diverged guest never enables. base=localtime is
+already a blocker upstream for the same reason; add this case, which
+names clock=vm as the fix. The harness uses clock=vm under rr.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XXt1GyneWB3qWBMeSQ1Us8
+---
+ system/rtc.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/system/rtc.c b/system/rtc.c
+index 5695128..e66c11a 100644
+--- a/system/rtc.c
++++ b/system/rtc.c
+@@ -171,6 +171,16 @@ void configure_rtc(QemuOpts *opts)
+             exit(1);
+         }
+     }
++    /*
++     * PANopticon: a datetime base on the host clock offsets the RTC by a
++     * host-clock read taken here, at startup, which the replay log does not
++     * cover. Record and replay then present different wall times and the
++     * replay diverges at the guest's first RTC read. Use clock=vm.
++     */
++    if (rtc_base_type == RTC_BASE_DATETIME && rtc_clock == QEMU_CLOCK_HOST) {
++        replay_add_blocker("-rtc base=<datetime> on the host clock "
++                           "(use clock=vm)");
++    }
+     value = qemu_opt_get(opts, "driftfix");
+     if (value) {
+         if (!strcmp(value, "slew")) {
+-- 
+2.53.0
+
