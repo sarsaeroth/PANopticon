@@ -12,16 +12,16 @@
 # their venvs and writes .mcp.json.
 [submodule "analysis/GhidraMCP"]
 	path = analysis/GhidraMCP
-	url = http://git.localhost/pgclark/GhidraMCP.git
+	url = https://github.com/sarsaeroth/GhidraMCP.git
 	branch = custom
 	update = none
 [submodule "analysis/Volatility-MCP-Server"]
 	path = analysis/Volatility-MCP-Server
-	url = http://git.localhost/pgclark/Volatility-MCP-Server.git
+	url = https://github.com/sarsaeroth/Volatility-MCP-Server.git
 	branch = main
 	update = none
 [submodule "analysis/mcp-windbg"]
 	path = analysis/mcp-windbg
-	url = http://git.localhost/pgclark/mcp-windbg.git
+	url = https://github.com/sarsaeroth/mcp-windbg.git
 	branch = local-patches
 	update = none
