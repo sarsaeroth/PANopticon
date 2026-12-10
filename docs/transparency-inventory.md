@@ -132,16 +132,30 @@ expensive.
 
 The cause was that icount charges every instruction exactly one tick, so the
 CPUID path was simply one instruction longer than the baseline and nothing else
-distinguished them. The fix is a per-instruction cost weight
-(`0015-icount-cost-weights.patch`): `DisasContextBase` carries an
-`icount_extra_weight` that `gen_tb_end()` adds to the TB's icount charge,
-leaving `tb->icount` counting instructions as before. CPUID adds
-`PANOPT_CPUID_WEIGHT` (default 18).
+distinguished them. The fix is a cost weight on CPUID: `helper_cpuid` adds
+`PANOPT_CPUID_WEIGHT` (default 18) icount ticks' worth of nanoseconds to
+`env->panopt_tsc_extra`, and `cpu_get_tsc` returns the elapsed ticks plus that
+lead (patch 0017). The instruction count itself stays honest.
 
-The ratio behaves as `2 + W/3`, so 18 lands at 8x. The weight is a fixed
-per-opcode constant, so it is deterministic and record/replay is unaffected;
+An earlier version (in 0001) charged the weight into the translation block's
+icount decrement instead. That broke record mode: the budget refill compares
+against `tb->icount`, which excluded the weight, so a block containing CPUID
+could never fit the last few instructions of a budget and was retried forever
+while holding the replay mutex (pan-rbz.2). Moving the cost onto the TSC gives
+the same RDTSC readings without touching block accounting.
+
+The ratio behaves as `2 + W/3`, so 18 lands at 8x. `helper_cpuid` runs
+identically in record and replay, so the weight is deterministic;
 `PANOPT_CPUID_WEIGHT` exists so it can be recalibrated against a reference
-machine rather than argued about.
+machine rather than argued about. Like the TSC, the lead is migrated
+(`cpu/panopt_tsc_extra`).
+
+The cost of that choice: the TSC now gains on the other clocks (HPET, ACPI PM
+timer, APIC timer) by `W << shift` ns per CPUID, about 2.3 us at shift=7. A
+guest that cross-checks TSC against HPET over a window full of CPUIDs sees
+the TSC run slightly fast. Boot-time CPUID counts are in the thousands, so
+the drift is milliseconds, well inside calibration tolerance, but it is a
+measurable divergence the old form did not have.
 
 **Limitation, stated plainly:** this only applies under `-icount`. Without it
 there is no instruction accounting to weight, and the ratio stays at 1.3x. That

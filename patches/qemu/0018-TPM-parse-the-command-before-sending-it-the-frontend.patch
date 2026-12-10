@@ -1,0 +1,78 @@
+From 5eb131148b4114319e5a49c19e39e6412f065831 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Thu, 10 Dec 2026 01:32:32 -0700
+Subject: [PATCH 18/19] TPM: parse the command before sending it; the frontends
+ share one buffer (pan-rbz.2)
+
+0014 read the ordinal and capability from cmd->in after the response
+came back, but the CRB and TIS frontends pass the same buffer as
+cmd->in and cmd->out, so by then it held the response and the
+GetCapability(TPM_PROPERTIES) rewrite never matched: Windows went on
+reporting the swtpm's IBM identity. Read both before tx and pass them
+to panopt_tpm_rewrite.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XXt1GyneWB3qWBMeSQ1Us8
+---
+ backends/tpm/tpm_emulator.c | 21 ++++++++++++++++-----
+ 1 file changed, 16 insertions(+), 5 deletions(-)
+
+diff --git a/backends/tpm/tpm_emulator.c b/backends/tpm/tpm_emulator.c
+index 8baa660..559b667 100644
+--- a/backends/tpm/tpm_emulator.c
++++ b/backends/tpm/tpm_emulator.c
+@@ -283,7 +283,12 @@ static void panopt_tpm_props_init(void)
+                  "PANOPT_TPM_PROPS", panopt_tpm_nprops);
+ }
+ 
+-static void panopt_tpm_rewrite(const uint8_t *in, uint32_t in_len,
++/*
++ * ordinal and capability are read from the command before it is sent: the
++ * CRB and TIS frontends hand the backend one buffer for both directions, so
++ * the response overwrites the command.
++ */
++static void panopt_tpm_rewrite(uint32_t ordinal, uint32_t capability,
+                                uint8_t *out, uint32_t out_len)
+ {
+     uint32_t size;
+@@ -292,9 +297,8 @@ static void panopt_tpm_rewrite(const uint8_t *in, uint32_t in_len,
+     if (panopt_tpm_nprops < 0) {
+         panopt_tpm_props_init();
+     }
+-    if (panopt_tpm_nprops == 0 || in_len < 22 ||
+-        tpm_cmd_get_ordinal(in) != TPM2_CC_GetCapability ||
+-        ldl_be_p(in + 10) != TPM2_CAP_TPM_PROPERTIES) {
++    if (panopt_tpm_nprops == 0 || ordinal != TPM2_CC_GetCapability ||
++        capability != TPM2_CAP_TPM_PROPERTIES) {
+         return;
+     }
+     /* header(10) moreData(1) capability(4) count(4) {property, value}... */
+@@ -320,9 +324,16 @@ static void tpm_emulator_handle_request(TPMBackend *tb, TPMBackendCmd *cmd,
+                                         Error **errp)
+ {
+     TPMEmulator *tpm_emu = TPM_EMULATOR(tb);
++    uint32_t ordinal = 0;
++    uint32_t capability = 0;
+ 
+     trace_tpm_emulator_handle_request();
+ 
++    if (cmd->in_len >= 14) {
++        ordinal = tpm_cmd_get_ordinal(cmd->in);
++        capability = ldl_be_p(cmd->in + 10);
++    }
++
+     if (tpm_emulator_set_locality(tpm_emu, cmd->locty, errp) < 0 ||
+         tpm_emulator_unix_tx_bufs(tpm_emu, cmd->in, cmd->in_len,
+                                   cmd->out, cmd->out_len,
+@@ -330,7 +341,7 @@ static void tpm_emulator_handle_request(TPMBackend *tb, TPMBackendCmd *cmd,
+         tpm_util_write_fatal_error_response(cmd->out, cmd->out_len);
+         return;
+     }
+-    panopt_tpm_rewrite(cmd->in, cmd->in_len, cmd->out, cmd->out_len);
++    panopt_tpm_rewrite(ordinal, capability, cmd->out, cmd->out_len);
+ }
+ 
+ static int tpm_emulator_probe_caps(TPMEmulator *tpm_emu)
+-- 
+2.53.0
+

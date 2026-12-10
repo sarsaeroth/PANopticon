@@ -1,0 +1,75 @@
+From 518af2c6657509ad19e4af254a6725c987127fe3 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Thu, 10 Dec 2026 02:25:24 -0700
+Subject: [PATCH 19/19] replay: run_on_cpu drops the replay mutex while it
+ waits (pan-rbz.2)
+
+Every guest reset under record or replay deadlocked. pause_all_vcpus
+drops the replay mutex while the vCPU stops, and the stopped vCPU then
+queues for it again (tcg-accel-ops-rr.c, before it would sleep). The
+main loop gets it first, and qemu_system_reset -> vapic_reset ->
+run_on_cpu waits for the vCPU to run the queued work while still
+holding the mutex the vCPU is waiting for. Windows boots reset at
+least once, so no Windows recording could be stopped or replayed past
+that point.
+
+Drop the mutex for the wait when another thread will run the work, as
+pause_all_vcpus does, and export replay_mutex_locked for the check.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XXt1GyneWB3qWBMeSQ1Us8
+---
+ include/system/replay.h |  2 ++
+ system/cpus.c           | 22 ++++++++++++++++++++++
+ 2 files changed, 24 insertions(+)
+
+diff --git a/include/system/replay.h b/include/system/replay.h
+index cb2318f..f47ca8e 100644
+--- a/include/system/replay.h
++++ b/include/system/replay.h
+@@ -60,6 +60,8 @@ extern char *replay_snapshot;
+ 
+ void replay_mutex_lock(void);
+ void replay_mutex_unlock(void);
++/* True if this thread holds the replay mutex. */
++bool replay_mutex_locked(void);
+ 
+ /* Processing the instructions */
+ 
+diff --git a/system/cpus.c b/system/cpus.c
+index ef2d2f2..aee0ea2 100644
+--- a/system/cpus.c
++++ b/system/cpus.c
+@@ -436,7 +436,29 @@ void qemu_init_cpu_loop(void)
+ 
+ void run_on_cpu(CPUState *cpu, run_on_cpu_func func, run_on_cpu_data data)
+ {
++    bool drop_replay_lock = false;
++
++    /*
++     * PANopticon: the vCPU thread takes the replay mutex before it processes
++     * queued work, so waiting for it here while holding that mutex deadlocks.
++     * It happens on every guest reset under record/replay: pause_all_vcpus
++     * lets the stopped vCPU queue for the mutex, the main loop takes it first,
++     * and qemu_system_reset -> vapic_reset -> run_on_cpu then waits forever.
++     * Drop it for the wait, as pause_all_vcpus does. Work run on the caller's
++     * own thread is called directly and needs nothing.
++     */
++    if (!qemu_cpu_is_self(cpu) && replay_mutex_locked()) {
++        drop_replay_lock = true;
++        replay_mutex_unlock();
++    }
++
+     do_run_on_cpu(cpu, func, data, &bql);
++
++    if (drop_replay_lock) {
++        bql_unlock();
++        replay_mutex_lock();
++        bql_lock();
++    }
+ }
+ 
+ static void qemu_cpu_stop(CPUState *cpu, bool exit)
+-- 
+2.53.0
+
