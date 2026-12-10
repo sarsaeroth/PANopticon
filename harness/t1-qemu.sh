@@ -214,6 +214,13 @@ PROC_SOCKET="CPU"
 # processor ID).
 CPU_MODEL_ID=""
 CPU_FMS=""
+# Install-state knobs, written into the disk's registry hives before boot
+# (tools/hive_set.py). Empty keeps the image's own values. MACHINE_GUID is
+# HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid; COMPUTER_NAME sets
+# ComputerName and the Tcpip Hostname / NV Hostname, and must fit the image's
+# value cells (2 or more characters).
+MACHINE_GUID=""
+COMPUTER_NAME=""
 # shellcheck disable=SC1090
 source "$IDENT_FILE"
 if [[ -n "$CPU_MODEL_ID" ]]; then
@@ -260,6 +267,23 @@ if [[ -n "$DISK" && -n "$GPT_DISK_GUID" && -n "$GPT_PART_GUIDS" && "${GPT_REGUID
   fi
   "$REGUID_PY" "$PWD/tools/gpt_reguid.py" "$DISK" --nvram "$STATE/OVMF_VARS.fd" \
     --disk-guid "$GPT_DISK_GUID" --part-guids "$GPT_PART_GUIDS" || exit 1
+fi
+if [[ -n "$DISK" && ( -n "$MACHINE_GUID" || -n "$COMPUTER_NAME" ) ]]; then
+  HIVE_PY="$PWD/harness/state/dissect-venv/bin/python"
+  if [[ ! -x "$HIVE_PY" ]]; then
+    echo "MACHINE_GUID/COMPUTER_NAME in identity.env need $HIVE_PY (dissect.hypervisor, dissect.volume, dissect.ntfs, dissect.regf)" >&2
+    exit 1
+  fi
+  HIVE_SETS=()
+  if [[ -n "$MACHINE_GUID" ]]; then
+    HIVE_SETS+=(--set "Windows/System32/config/SOFTWARE|Microsoft\Cryptography|MachineGuid|$MACHINE_GUID")
+  fi
+  if [[ -n "$COMPUTER_NAME" ]]; then
+    HIVE_SETS+=(--set "Windows/System32/config/SYSTEM|ControlSet001\Control\ComputerName\ComputerName|ComputerName|$COMPUTER_NAME")
+    HIVE_SETS+=(--set "Windows/System32/config/SYSTEM|ControlSet001\Services\Tcpip\Parameters|Hostname|$COMPUTER_NAME")
+    HIVE_SETS+=(--set "Windows/System32/config/SYSTEM|ControlSet001\Services\Tcpip\Parameters|NV Hostname|$COMPUTER_NAME")
+  fi
+  "$HIVE_PY" "$PWD/tools/hive_set.py" "$DISK" "${HIVE_SETS[@]}" || exit 1
 fi
 
 # swtpm runs as a separate process reachable over a unix socket. Under KVM that

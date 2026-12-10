@@ -61,6 +61,26 @@ NR_DEVICE_IOCTL = 0x7
 NR_FS_CONTROL = 0x39
 NR_QSI = 0x36
 NR_QSI_EX = 0x162
+# Syscalls whose buffers SYSMON_BUFS may add (19045 numbers). Keyed by the
+# name they pass (value, license value) or their information class.
+NR_QUERY_VALUE_KEY = 0x17
+NR_ENUM_VALUE_KEY = 0x13
+NR_QUERY_LICENSE = 0x154
+NR_QUERY_VOLUME = 0x49
+NR_QUERY_FILE = 0x11
+NR_SET_VALUE_KEY = 0x60
+NR_WRITE_FILE = 0x8
+SYSCALL_NAMES = {
+    NR_QUERY_VALUE_KEY: 'NtQueryValueKey',
+    NR_ENUM_VALUE_KEY: 'NtEnumerateValueKey',
+    NR_QUERY_LICENSE: 'NtQueryLicenseValue',
+    NR_QUERY_VOLUME: 'NtQueryVolumeInformationFile',
+    NR_QUERY_FILE: 'NtQueryInformationFile',
+    NR_SET_VALUE_KEY: 'NtSetValueKey',
+    NR_WRITE_FILE: 'NtWriteFile',
+}
+# Only an input buffer: what the process writes. Recorded when the call succeeds.
+IN_ONLY = {NR_SET_VALUE_KEY, NR_WRITE_FILE}
 FIRMWARE_TABLE_CLASS = 0x4c
 AFD_DEVICE_TYPE = 0x12           # \Device\Afd codes: FSCTL_AFD_BASE << 12
 
@@ -107,6 +127,9 @@ KNOB_DEFAULTS = {
     # -cpu EPYC's own CPUID values (QEMU target/i386/cpu.c).
     'CPU_MODEL_ID': 'AMD EPYC Processor',
     'CPU_FMS': '23/1/2',
+    # Install-state knobs: the base image's own values (disk-vanguard-vgc3).
+    'MACHINE_GUID': '2951d01b-ec57-4ebd-8145-ea965bba1242',
+    'COMPUTER_NAME': 'W-',
 }
 
 
@@ -170,16 +193,38 @@ def encodings(name, value):
 
 
 def substitute(data, knob_values):
-    """Replace every encoding of every knob by a token naming the knob."""
+    """Replace every encoding of every knob by a token naming the knob.
+
+    Matches are found in the original bytes, never inside a token placed for
+    an earlier knob (a value such as "CPU" would otherwise match inside
+    "<CPU_MODEL_ID>"). Earlier knobs, and within a knob longer forms, win
+    where matches overlap.
+    """
     used = set()
+    taken = bytearray(len(data))
+    matches = []
     for name, forms in knob_values:
         token = ('<%s>' % name).encode()
         for form in forms:
-            if len(form) < 3 or form not in data:
+            if len(form) < 3:
                 continue
-            data = data.replace(form, token)
-            used.add(name)
-    return data, used
+            start = data.find(form)
+            while start >= 0:
+                end = start + len(form)
+                if not any(taken[start:end]):
+                    for i in range(start, end):
+                        taken[i] = 1
+                    matches.append((start, end, token))
+                    used.add(name)
+                start = data.find(form, start + 1)
+    matches.sort()
+    out = b''
+    pos = 0
+    for start, end, token in matches:
+        out = out + data[pos:start] + token
+        pos = end
+    out = out + data[pos:]
+    return out, used
 
 
 def observations(path):
@@ -195,13 +240,26 @@ def observations(path):
             procs[p[1]] = line.split(None, 2)[2].strip().split('\\')[-1].lower()
             continue
         if p[0] == 'C':
-            cur = {'pid': p[1], 'tid': p[2], 'nr': int(p[3], 16), 'args': p[4:], 'in': '', 'out': None, 'ok': False}
+            cur = {'pid': p[1], 'tid': p[2], 'nr': int(p[3], 16), 'args': p[4:], 'in': '', 'out': None,
+                   'ok': False, 'strings': []}
             continue
         if cur is None:
+            continue
+        if p[0] in ('a1', 'a2', 'a3') and len(p) >= 3 and p[1] in ('US', 'OA'):
+            cur['strings'].append(line.split(None, 2)[2].strip().replace(' ', '_'))
             continue
         if p[0] == 'R':
             if p[1] == cur['pid'] and p[2] == cur['tid'] and p[4] == '00000000':
                 cur['ok'] = True
+            if cur['ok'] and cur['nr'] in IN_ONLY and cur['in']:
+                what = SYSCALL_NAMES[cur['nr']]
+                if cur['nr'] == NR_SET_VALUE_KEY:
+                    what = '%s %s' % (what, ' '.join(cur['strings']))
+                base = '%s %s' % (procs.get(cur['pid'], cur['pid']), what)
+                n = seen.get(base, 0) + 1
+                seen[base] = n
+                result['%s #%d' % (base, n)] = (cur['in'], '')
+                cur = None
             continue
         if p[0] != 'B' or len(p) < 4:
             continue
@@ -211,7 +269,16 @@ def observations(path):
         if p[1] != 'out' or not cur['ok']:
             continue
         nr = cur['nr']
-        if nr == NR_DEVICE_IOCTL or nr == NR_FS_CONTROL:
+        if nr == NR_QUERY_VALUE_KEY or nr == NR_QUERY_LICENSE:
+            what = '%s %s' % (SYSCALL_NAMES[nr], ' '.join(cur['strings']))
+            request = ''
+        elif nr == NR_ENUM_VALUE_KEY:
+            what = '%s index %s' % (SYSCALL_NAMES[nr], cur['args'][1])
+            request = ''
+        elif nr == NR_QUERY_VOLUME or nr == NR_QUERY_FILE:
+            what = '%s class %x' % (SYSCALL_NAMES[nr], int(cur['args'][4], 16) & 0xffffffff)
+            request = ''
+        elif nr == NR_DEVICE_IOCTL or nr == NR_FS_CONTROL:
             code = int(cur['args'][5], 16) & 0xffffffff
             if code >> 12 == AFD_DEVICE_TYPE:
                 cur = None          # socket traffic, not machine state
@@ -273,11 +340,19 @@ KMON_ARITY = {
     'BCryptFinishHash': 4,
     'MmGetPhysicalMemoryRanges': 0,
     'KeQueryActiveProcessorCountEx': 1,
+    'ZwOpenSection': 3,
+    'ZwMapViewOfSection': 10,
+    'ZwQueryInformationFile': 5,
+    'ZwSetValueKey': 6,
+    'ZwWriteFile': 9,
+    'MmGetPhysicalAddress': 1,
 }
 # Functions whose arguments name what is read (a key, file or variable).
 # Others take data pointers that may happen to decode as text (vgk hashes
 # buffers that start with printable bytes); those never become keys.
 KMON_NAMED = {
+    'ZwOpenSection',
+    'ZwSetValueKey',
     'ExGetFirmwareEnvironmentVariable',
     'ZwQueryValueKey',
     'ZwOpenKey',
@@ -291,6 +366,9 @@ CPUID_SUBLEAF_LEAVES = {4, 7, 0xb, 0xd, 0xf, 0x10, 0x12, 0x14, 0x17, 0x18, 0x1f,
                         0x8000001d, 0x80000020, 0x80000026}
 
 
+HW_MAX_DISTINCT = 8
+
+
 def kmon_observations(path):
     result = {}
     seen = {}
@@ -298,6 +376,7 @@ def kmon_observations(path):
     returned = []
     cur = None
     cpuid = {}
+    hw = {}
     for line in open(path, errors='replace'):
         p = line.split()
         if not p:
@@ -315,6 +394,16 @@ def kmon_observations(path):
             values = cpuid.setdefault((leaf, sub), [])
             if regs not in values:
                 values.append(regs)
+            continue
+        # M rva msr -> edx:eax, I rva port size -> v, O rva port size <- v
+        if p[0] == 'M' and len(p) == 5:
+            hw.setdefault('RDMSR %s' % p[2], set()).add(p[4])
+            continue
+        if p[0] in ('I', 'O') and len(p) == 6:
+            direction = 'IN'
+            if p[0] == 'O':
+                direction = 'OUT'
+            hw.setdefault('%s port %s size %s' % (direction, p[2], p[3]), set()).add(p[5])
             continue
         if p[0] == 'K' and len(p) >= 4:
             args = []
@@ -386,6 +475,14 @@ def kmon_observations(path):
     # CPUID: each leaf/subleaf's distinct results. The brand string spans
     # leaves 0x80000002-4, so when all three were read it is one value, up to
     # its NUL padding, in place of the three leaves.
+    # RDMSR/IN/OUT: the set of distinct values; a counter (TSC, APERF)
+    # takes a new value each time and is reported as such.
+    for name in sorted(hw):
+        values = sorted(hw[name])
+        value = ' '.join(values)
+        if len(values) > HW_MAX_DISTINCT:
+            value = 'counter'
+        result['vgk.sys %s' % name] = (value.encode().hex(), '')
     brand_leaves = (0x80000002, 0x80000003, 0x80000004)
     brand = b''
     for leaf in brand_leaves:
