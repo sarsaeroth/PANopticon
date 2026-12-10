@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Wed, 09 Dec 2026 21:20:46 -0700
+Subject: [PATCH] replay: bound the TPM response copy from the log
+
+replay_tpm_read_load copied a response whose length came from the replay
+log straight into the backend's buffer and only then compared it with the
+buffer size; a mismatch was logged and the request completed anyway. A
+corrupt or mismatched log overflowed cmd->out. Read the array into a
+buffer of its own, check the length against the caller's buffer first, and
+stop replay (replay_sync_error) when it does not fit or is empty.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ backends/tpm/tpm_backend.c |  7 ++-----
+ include/system/replay.h    |  7 +++++--
+ replay/replay-tpm.c        | 15 +++++++++++++--
+ 3 files changed, 20 insertions(+), 9 deletions(-)
+
+diff --git a/backends/tpm/tpm_backend.c b/backends/tpm/tpm_backend.c
+index 9005029..d2c743c 100644
+--- a/backends/tpm/tpm_backend.c
++++ b/backends/tpm/tpm_backend.c
+@@ -129,11 +129,8 @@ void tpm_backend_deliver_request(TPMBackend *s, TPMBackendCmd *cmd)
+      * same answer twice.
+      */
+     if (replay_mode == REPLAY_MODE_PLAY) {
+-        size_t len = replay_tpm_read_load(cmd->out, &cmd->selftest_done);
+-
+-        if (len == 0 || len > cmd->out_len) {
+-            error_report("tpm: bad response length %zu in replay log", len);
+-        }
++        /* replay_tpm_read_load stops replay on a bad length. */
++        replay_tpm_read_load(cmd->out, cmd->out_len, &cmd->selftest_done);
+         tpm_backend_request_completed(s, 0);
+         return;
+     }
+diff --git a/include/system/replay.h b/include/system/replay.h
+index 1c7eecd..cb2318f 100644
+--- a/include/system/replay.h
++++ b/include/system/replay.h
+@@ -156,8 +156,11 @@ void replay_char_read_all_save_buf(uint8_t *buf, int offset);
+ /*! Saves a TPM backend response into the replay log. */
+ void replay_tpm_read_save(const uint8_t *buf, size_t size,
+                           bool selftest_done);
+-/*! Reads a TPM backend response from the replay log. */
+-size_t replay_tpm_read_load(uint8_t *buf, bool *selftest_done);
++/*!
++ * Reads a TPM backend response from the replay log into buf (buf_len bytes).
++ * A response that does not fit, or is empty, is a replay divergence.
++ */
++size_t replay_tpm_read_load(uint8_t *buf, size_t buf_len, bool *selftest_done);
+ 
+ /* Network */
+ 
+diff --git a/replay/replay-tpm.c b/replay/replay-tpm.c
+index 0f06597..03cb875 100644
+--- a/replay/replay-tpm.c
++++ b/replay/replay-tpm.c
+@@ -12,6 +12,7 @@
+  */
+ 
+ #include "qemu/osdep.h"
++#include "qemu/error-report.h"
+ #include "system/replay.h"
+ #include "replay-internal.h"
+ 
+@@ -29,9 +30,10 @@ void replay_tpm_read_save(const uint8_t *buf, size_t size, bool selftest_done)
+     replay_put_byte(selftest_done);
+ }
+ 
+-size_t replay_tpm_read_load(uint8_t *buf, bool *selftest_done)
++size_t replay_tpm_read_load(uint8_t *buf, size_t buf_len, bool *selftest_done)
+ {
+     size_t size = 0;
++    uint8_t *data = NULL;
+ 
+     g_assert(replay_mutex_locked());
+ 
+@@ -45,7 +47,16 @@ size_t replay_tpm_read_load(uint8_t *buf, bool *selftest_done)
+     replay_account_executed_instructions();
+ 
+     if (replay_next_event_is(EVENT_TPM_READ)) {
+-        replay_get_array(buf, &size);
++        /* The length comes from the log: check it before copying. */
++        replay_get_array_alloc(&data, &size);
++        if (size == 0 || size > buf_len) {
++            g_free(data);
++            error_report("replay: TPM response of %zu bytes does not fit the "
++                         "%zu-byte buffer", size, buf_len);
++            replay_sync_error("Bad TPM response length in the replay log");
++        }
++        memcpy(buf, data, size);
++        g_free(data);
+         if (selftest_done) {
+             *selftest_done = replay_get_byte();
+         } else {
+-- 
+2.53.0
+
