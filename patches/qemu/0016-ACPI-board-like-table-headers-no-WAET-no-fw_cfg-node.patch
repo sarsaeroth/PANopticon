@@ -1,0 +1,137 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Wed, 09 Dec 2026 21:21:55 -0700
+Subject: [PATCH] ACPI: board-like table headers, no WAET, no fw_cfg node
+
+Three ACPI tells remained after 0001 moved the OEM ID and OEM Table ID to
+ALASKA / "A M I":
+
+- every table header still had OEM Revision 1, Creator ID "BXPC" and
+  Creator Revision 1. They now default to what AMI-firmware boards carry
+  (0x01072009, "AMI ", 0x00010013); PANOPT_ACPI_OEM_REVISION and
+  PANOPT_ACPI_CREATOR="ID:REVISION" override them.
+- the WAET table, which exists only to tell Windows it is emulated, was
+  always built. It is now omitted unless PANOPT_ACPI_WAET=1.
+- the DSDT declared the fw_cfg device as _HID "QEMU0002", which Windows lists
+  as an unknown QEMU device. Firmware reads fw_cfg through its I/O ports, so
+  the node is omitted unless PANOPT_ACPI_FWCFG=1.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hw/acpi/aml-build.c  | 51 ++++++++++++++++++++++++++++++++++++++++++++++++---
+ hw/i386/acpi-build.c | 21 +++++++++++++++++----
+ 2 files changed, 65 insertions(+), 7 deletions(-)
+
+diff --git a/hw/acpi/aml-build.c b/hw/acpi/aml-build.c
+index 2d5826a..ba4bf63 100644
+--- a/hw/acpi/aml-build.c
++++ b/hw/acpi/aml-build.c
+@@ -1703,8 +1703,52 @@ Aml *aml_object_type(Aml *object)
+     return var;
+ }
+ 
++/*
++ * Every table header's OEM Revision, Creator ID and Creator Revision. QEMU
++ * writes 1, "BXPC" and 1, naming the emulator in every table even when the
++ * OEM ID and OEM Table ID are a board's. The defaults are what AMI-firmware
++ * boards (OEM ID "ALASKA", see x86_machine_initfn) commonly carry;
++ * PANOPT_ACPI_OEM_REVISION and PANOPT_ACPI_CREATOR="ID:REVISION" override
++ * them, so an identity can match a real board's tables.
++ */
++static void panopt_acpi_header_ids(uint32_t *oem_rev, char creator[4],
++                                   uint32_t *creator_rev)
++{
++    static bool done;
++    static uint32_t s_oem_rev = 0x01072009;
++    static char s_creator[4] = { 'A', 'M', 'I', ' ' };
++    static uint32_t s_creator_rev = 0x00010013;
++
++    if (!done) {
++        const char *rev = getenv("PANOPT_ACPI_OEM_REVISION");
++        const char *cr = getenv("PANOPT_ACPI_CREATOR");
++
++        done = true;
++        if (rev != NULL && rev[0] != 0) {
++            s_oem_rev = strtoul(rev, NULL, 0);
++        }
++        if (cr != NULL && cr[0] != 0) {
++            const char *colon = strchr(cr, ':');
++            size_t n = colon != NULL ? (size_t)(colon - cr) : strlen(cr);
++
++            memset(s_creator, ' ', sizeof(s_creator));
++            memcpy(s_creator, cr, MIN(n, sizeof(s_creator)));
++            if (colon != NULL) {
++                s_creator_rev = strtoul(colon + 1, NULL, 0);
++            }
++        }
++    }
++    *oem_rev = s_oem_rev;
++    memcpy(creator, s_creator, sizeof(s_creator));
++    *creator_rev = s_creator_rev;
++}
++
+ void acpi_table_begin(AcpiTable *desc, GArray *array)
+ {
++    uint32_t oem_rev;
++    char creator[4];
++    uint32_t creator_rev;
++
+ 
+     desc->array = array;
+     desc->table_offset = array->len;
+@@ -1725,9 +1769,10 @@ void acpi_table_begin(AcpiTable *desc, GArray *array)
+     build_append_padded_str(array, desc->oem_id, 6, '\0'); /* OEMID */
+     /* OEM Table ID */
+     build_append_padded_str(array, desc->oem_table_id, 8, '\0');
+-    build_append_int_noprefix(array, 1, 4); /* OEM Revision */
+-    g_array_append_vals(array, ACPI_BUILD_APPNAME8, 4); /* Creator ID */
+-    build_append_int_noprefix(array, 1, 4); /* Creator Revision */
++    panopt_acpi_header_ids(&oem_rev, creator, &creator_rev);
++    build_append_int_noprefix(array, oem_rev, 4); /* OEM Revision */
++    g_array_append_vals(array, creator, 4); /* Creator ID */
++    build_append_int_noprefix(array, creator_rev, 4); /* Creator Revision */
+ }
+ 
+ void acpi_table_end(BIOSLinker *linker, AcpiTable *desc)
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 9446a9f..34371a6 100644
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -1183,8 +1183,13 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+     aml_append(scope, aml_name_decl("_S5", pkg));
+     aml_append(dsdt, scope);
+ 
+-    /* create fw_cfg node, unconditionally */
+-    {
++    /*
++     * The fw_cfg node (_HID "QEMU0002") is there for guests that read fw_cfg
++     * through ACPI; firmware uses its I/O ports and Windows has no driver for
++     * it, so it only shows up as an unknown QEMU device.
++     * PANOPT_ACPI_FWCFG=1 keeps it.
++     */
++    if (g_strcmp0(getenv("PANOPT_ACPI_FWCFG"), "1") == 0) {
+         scope = aml_scope("\\_SB.PCI0");
+         fw_cfg_add_acpi_dsdt(scope, x86ms->fw_cfg);
+         aml_append(dsdt, scope);
+@@ -2076,8 +2081,16 @@ void acpi_build(AcpiBuildTables *tables, MachineState *machine)
+                        x86ms->oem_id, x86ms->oem_table_id, &pcms->cxl_devices_state);
+     }
+ 
+-    acpi_add_table(table_offsets, tables_blob);
+-    build_waet(tables_blob, tables->linker, x86ms->oem_id, x86ms->oem_table_id);
++    /*
++     * WAET tells Windows it runs on emulated hardware (its RTC and ACPI PM
++     * timer can be read without workarounds); no physical board has one.
++     * PANOPT_ACPI_WAET=1 keeps it.
++     */
++    if (g_strcmp0(getenv("PANOPT_ACPI_WAET"), "1") == 0) {
++        acpi_add_table(table_offsets, tables_blob);
++        build_waet(tables_blob, tables->linker, x86ms->oem_id,
++                   x86ms->oem_table_id);
++    }
+ 
+     /* Add tables supplied by user (if any) */
+     for (u = acpi_table_first(); u; u = acpi_table_next(u)) {
+-- 
+2.53.0
+
