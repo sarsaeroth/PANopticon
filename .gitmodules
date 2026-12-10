@@ -23,5 +23,5 @@
 [submodule "analysis/mcp-windbg"]
 	path = analysis/mcp-windbg
 	url = http://git.localhost/pgclark/mcp-windbg.git
-	branch = local-patches
+	branch = custom
 	update = none

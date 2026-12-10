@@ -39,7 +39,7 @@ and the forward in `harness/t1-qemu.sh` are tracked in bd (see `pan-rcy`).
 
 The other two servers run on the WSL host. All three are submodules under
 `analysis/` (`GhidraMCP` branch `custom`, `Volatility-MCP-Server`,
-`mcp-windbg` branch `local-patches`, all on the local Forgejo), left out of a
+`mcp-windbg` branch `custom`, all on the local Forgejo), left out of a
 normal clone. `scripts/setup-analysis-tools.sh` checks them out, builds venvs
 in `harness/state/mcp-venvs/{ghidra,volatility}` with `mcp<2` (the 2.x SDK
 renamed `FastMCP`), and writes `.mcp.json`, which is per-machine and not
