@@ -96,6 +96,12 @@ VOLATILE = {
     'class 6b': 'SystemLogicalProcessorAndGroupInformation buffer probing',
     'class 94': 'SystemProcessorIdleCycleTimeInformation, counters',
     'class b6': 'SystemMemoryUsageInformation, available/committed counters',
+    'RDMSR c0000082': 'LSTAR, the kernel syscall entry (kernel ASLR)',
+}
+# Data a process wrote (logs, telemetry, settings): outputs, not reads, so a
+# difference is reported apart from the fingerprint comparison.
+WRITES = {
+    'NtWriteFile', 'NtSetValueKey', 'ZwWriteFile', 'ZwSetValueKey',
 }
 
 
@@ -227,6 +233,38 @@ def substitute(data, knob_values):
     return out, used
 
 
+def key_value_info(info_class, value_hex):
+    """KEY_VALUE_*_INFORMATION reduced to type, name and data.
+
+    The buffer sysmon dumps is the caller's whole buffer: past the data the
+    bytes are whatever was there before, and the length fields follow the
+    data's length. What the registry returned is the type, the name (full and
+    basic classes) and the data.
+    """
+    if 'unreadable' in value_hex:
+        return value_hex
+    try:
+        b = bytes.fromhex(value_hex)
+    except ValueError:
+        return value_hex
+    out = None
+    if info_class == 0 and len(b) >= 12:
+        # Basic: TitleIndex, Type, NameLength, Name
+        vtype, name_len = struct.unpack_from('<II', b, 4)
+        out = struct.pack('<I', vtype) + b[12:12 + name_len]
+    elif info_class == 1 and len(b) >= 20:
+        # Full: TitleIndex, Type, DataOffset, DataLength, NameLength, Name, ..., Data
+        vtype, data_off, data_len, name_len = struct.unpack_from('<IIII', b, 4)
+        out = struct.pack('<I', vtype) + b[20:20 + name_len] + b[data_off:data_off + data_len]
+    elif info_class == 2 and len(b) >= 12:
+        # Partial: TitleIndex, Type, DataLength, Data
+        vtype, data_len = struct.unpack_from('<II', b, 4)
+        out = struct.pack('<I', vtype) + b[12:12 + data_len]
+    if out is None:
+        return value_hex
+    return out.hex()
+
+
 def observations(path):
     procs = {}
     seen = {}
@@ -269,6 +307,15 @@ def observations(path):
         if p[1] != 'out' or not cur['ok']:
             continue
         nr = cur['nr']
+        if nr == NR_QUERY_VALUE_KEY or nr == NR_ENUM_VALUE_KEY:
+            # KeyValueInformationClass is the third argument of both.
+            value_hex = key_value_info(int(cur['args'][2], 16), p[3])
+        else:
+            value_hex = p[3]
+        # FileBasicInformation (class 4): LastAccessTime (bytes 8-15) is the
+        # guest clock when something last read the file during this boot.
+        if nr == NR_QUERY_FILE and int(cur['args'][4], 16) & 0xffffffff == 4 and len(value_hex) >= 32:
+            value_hex = value_hex[:16] + '0' * 16 + value_hex[32:]
         if nr == NR_QUERY_VALUE_KEY or nr == NR_QUERY_LICENSE:
             what = '%s %s' % (SYSCALL_NAMES[nr], ' '.join(cur['strings']))
             request = ''
@@ -302,7 +349,7 @@ def observations(path):
             base = '%s %s in=?' % (procs.get(cur['pid'], cur['pid']), what)
         n = seen.get(base, 0) + 1
         seen[base] = n
-        result['%s #%d' % (base, n)] = (p[3], cur['in'])
+        result['%s #%d' % (base, n)] = (value_hex, cur['in'])
         cur = None
     return result
 
@@ -817,6 +864,7 @@ def main():
     same = 0
     untouched = 0
     volatile = {}
+    written = {}
     for k in sorted(set(a) | set(b)):
         if k not in a or k not in b:
             side = 'B'
@@ -842,6 +890,9 @@ def main():
             same = same + 1
             continue
         words = k.split()
+        if words[1] in WRITES:
+            written[words[1]] = written.get(words[1], 0) + 1
+            continue
         what = ' '.join(words[1:3])
         if words[1] == 'ZwQuerySystemInformation' or words[1] == 'ZwDeviceIoControlFile':
             what = ' '.join(words[2:4])
@@ -881,6 +932,8 @@ def main():
             print('    [%#x:%#x] %s -> %s' % (start, end, ba[start:end].hex(), bb[start:end].hex()))
     for what in sorted(volatile):
         print('volatile: %s changed %d times (%s)' % (what, volatile[what], VOLATILE[what]))
+    for name in sorted(written):
+        print('written: %s data differs in %d calls (what the process wrote, not a read)' % (name, written[name]))
     print('%d observations differ only in order (same contents at other call numbers)' % reordered)
     print('%d observations differ only in bytes the kernel did not write' % untouched)
     print('%d observations identical' % same)
