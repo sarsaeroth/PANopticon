@@ -34,6 +34,9 @@ dist/
 .idea/
 *.swp
 
+# MCP server config: machine paths, written by scripts/setup-analysis-tools.sh
+.mcp.json
+
 # Harness run state (TPM NVRAM, OVMF vars, sockets, logs)
 harness/state/
 

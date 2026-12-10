@@ -5,3 +5,23 @@
 	# downstream by scripts/apply-qemu-patches.sh. The live checkout carries the
 	# applied branch, so status shows it as modified -- that is expected.
 	ignore = dirty
+# Analysis tools the platform's workflow drives (Ghidra, Volatility, WinDbg MCP
+# servers), pinned to the commits the platform is checked against. Not part of
+# the platform code and not checked out by a plain or --recursive clone
+# (update = none): scripts/setup-analysis-tools.sh checks them out, builds
+# their venvs and writes .mcp.json.
+[submodule "analysis/GhidraMCP"]
+	path = analysis/GhidraMCP
+	url = http://git.localhost/pgclark/GhidraMCP.git
+	branch = custom
+	update = none
+[submodule "analysis/Volatility-MCP-Server"]
+	path = analysis/Volatility-MCP-Server
+	url = http://git.localhost/pgclark/Volatility-MCP-Server.git
+	branch = main
+	update = none
+[submodule "analysis/mcp-windbg"]
+	path = analysis/mcp-windbg
+	url = http://git.localhost/pgclark/mcp-windbg.git
+	branch = local-patches
+	update = none

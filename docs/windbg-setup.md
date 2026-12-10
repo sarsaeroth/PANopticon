@@ -4,7 +4,7 @@ The debug leg of the loop: **WinDbg → Volatility → Ghidra → PANDA rollback
 ## What is installed
 
 In the guest image (to install, `pan-rcy`): WinDbg (cdb/kd) via winget, a Python
-3.12 venv with `mcp-windbg` from the `local-patches` branch (pin `mcp==1.28.1`,
+3.12 venv with `mcp-windbg` from `analysis/mcp-windbg` (pin `mcp==1.28.1`,
 below). The earlier install on the WSL host's Windows side (`C:\tools\venv`)
 is gone.
 
@@ -37,12 +37,13 @@ The HTTP transport has no authentication: the forward must stay bound to
 127.0.0.1 on the host. The guest-side install (WinDbg, the server and its venv)
 and the forward in `harness/t1-qemu.sh` are tracked in bd (see `pan-rcy`).
 
-The other two servers run on the WSL host from `~/GhidraMCP` and
-`~/Volatility-MCP-Server` with venvs in `~/.local/share/mcp-venvs/{ghidra,volatility}`,
-both installed with `mcp<2` (the 2.x SDK renamed `FastMCP`). All three source
-trees are on the local Forgejo (`pgclark/GhidraMCP` branch `custom`,
-`pgclark/Volatility-MCP-Server`, `pgclark/mcp-windbg` branch `local-patches`) and
-pinned as submodules of the vanguard repo under `mcp/`.
+The other two servers run on the WSL host. All three are submodules under
+`analysis/` (`GhidraMCP` branch `custom`, `Volatility-MCP-Server`,
+`mcp-windbg` branch `local-patches`, all on the local Forgejo), left out of a
+normal clone. `scripts/setup-analysis-tools.sh` checks them out, builds venvs
+in `harness/state/mcp-venvs/{ghidra,volatility}` with `mcp<2` (the 2.x SDK
+renamed `FastMCP`), and writes `.mcp.json`, which is per-machine and not
+tracked. Set `GHIDRA_INSTALL_DIR` and `VOLATILITY_SYMBOLS` when running it.
 
 > **Egress note.** `srv*...msdl.microsoft.com` fetches PDBs from Microsoft on
 > demand, which discloses the module names and build GUIDs being debugged — from
