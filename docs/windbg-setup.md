@@ -1,15 +1,13 @@
-# WinDbg on the host, driven through MCP
+# WinDbg in the guest, driven through MCP
 
 The debug leg of the loop: **WinDbg → Volatility → Ghidra → PANDA rollback**.
-
 ## What is installed
 
-| Piece | Location | Version |
-|---|---|---|
-| WinDbg (cdb/kd/kdnet) | `%LOCALAPPDATA%\Microsoft\WindowsApps\` | 10.0.29617.1000 |
-| Python (host) | `%LOCALAPPDATA%\Programs\Python\Python312` | 3.12.10 |
-| `mcp-windbg` venv | `C:\tools\venv` | 1.0.0 |
-| `mcp-windbg` source | `C:\tools\mcp-windbg` (staged from `~/mcp-windbg`) | 7 local patches applied |
+In the guest image (to install, `pan-rcy`): WinDbg (cdb/kd) via winget, a Python
+3.12 venv with `mcp-windbg` from the `local-patches` branch (pin `mcp==1.28.1`,
+below). The earlier install on the WSL host's Windows side (`C:\tools\venv`)
+is gone.
+
 
 `mcp-windbg` auto-discovers both debuggers: `DEFAULT_CDB_PATHS` and
 `DEFAULT_KD_PATHS` already include the `WindowsApps\{cdb,kd}X64.exe` paths that
@@ -21,20 +19,30 @@ import. `uv.lock` pins 1.28.1; a plain `pip install` does not.
 
 ## Wiring
 
-`.mcp.json` registers the server. The Windows `.exe` speaks stdio directly
-through WSL interop, so no SSH hop is needed (unlike the `windbg-windows` entry
-in `~/Agentic-RE/.mcp.json`, which targets a separate Windows VM):
+WinDbg and `mcp-windbg` run **inside the PANopticon guest image**, not on the
+Windows machine hosting WSL: the debugger sees the emulated machine directly.
+The server runs in the guest over Streamable HTTP and `.mcp.json` reaches it on
+the host's loopback, through a host-to-guest forward of the port:
 
-```json
-{ "mcpServers": { "windbg": {
-    "command": "/mnt/c/tools/venv/Scripts/mcp-windbg.exe",
-    "args": ["--symbols-path", "srv*C:\\symbols*https://msdl.microsoft.com/download/symbols",
-             "--timeout", "180"] } } }
+```
+# in the guest
+mcp-windbg --transport streamable-http --host 0.0.0.0 --port 8765 --timeout 180
 ```
 
-Verified: 29 tools, including `open_kd_session`/`run_kd_command` for kernel work,
-typed `set_breakpoint` (incl. hardware `ba`), `execution_control`, and
-`hide_debugger`.
+```json
+{ "mcpServers": { "windbg": { "type": "http", "url": "http://127.0.0.1:8765/mcp" } } }
+```
+
+The HTTP transport has no authentication: the forward must stay bound to
+127.0.0.1 on the host. The guest-side install (WinDbg, the server and its venv)
+and the forward in `harness/t1-qemu.sh` are tracked in bd (see `pan-rcy`).
+
+The other two servers run on the WSL host from `~/GhidraMCP` and
+`~/Volatility-MCP-Server` with venvs in `~/.local/share/mcp-venvs/{ghidra,volatility}`,
+both installed with `mcp<2` (the 2.x SDK renamed `FastMCP`). All three source
+trees are on the local Forgejo (`pgclark/GhidraMCP` branch `custom`,
+`pgclark/Volatility-MCP-Server`, `pgclark/mcp-windbg` branch `local-patches`) and
+pinned as submodules of the vanguard repo under `mcp/`.
 
 > **Egress note.** `srv*...msdl.microsoft.com` fetches PDBs from Microsoft on
 > demand, which discloses the module names and build GUIDs being debugged — from
