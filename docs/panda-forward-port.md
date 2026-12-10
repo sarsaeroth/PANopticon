@@ -141,7 +141,7 @@ rejects the log with "invalid input log file version".
 
 QMP is also unresponsive during record mode, which is the obvious way to end a
 recording cleanly. **This is pre-existing, not a scaffolding regression**: it
-reproduces identically on `harness/panopticon-vmm`, the pre-scaffolding binary,
+reproduces identically on `harness/panopticon-vmm` as it was then (kept as `harness/state/panopticon-vmm-2026-08-21`), the pre-scaffolding binary,
 and QMP answers normally on the scaffolded binary when record mode is off.
 Tracked separately.
 

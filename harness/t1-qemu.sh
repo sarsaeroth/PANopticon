@@ -60,7 +60,11 @@ IDENTITY=stable; NETMODE=none
 # record/replay of a measured boot only works with harness/patches applied.
 #
 # Order matters. harness/panopticon-vmm is the optimised, patched build we
-# actually ship and test against; vendor/qemu/build is the --enable-debug tree,
+# actually ship and test against: a symlink to vendor/qemu/build-opt (-O2), so
+# rebuilding build-opt updates it, and PANDA plugins resolve next to the real
+# binary (panda-load.c follows /proc/self/exe). Since 2026-12-10; the copy it
+# replaced lagged the patch series by months (pan-ljj). The old binary is kept
+# as harness/state/panopticon-vmm-2026-08-21. vendor/qemu/build is the --enable-debug tree,
 # which is roughly 2x slower (5.5s vs 2.7s just to reach the firmware prompt)
 # and was the old default -- so every run had to remember to override QEMU_BIN,
 # and a forgotten override cost half the throughput silently. Stock
