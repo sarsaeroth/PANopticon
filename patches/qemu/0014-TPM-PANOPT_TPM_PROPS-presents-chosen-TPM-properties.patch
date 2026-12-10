@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Wed, 09 Dec 2026 20:50:18 -0700
+Subject: [PATCH] TPM: PANOPT_TPM_PROPS presents chosen TPM properties
+
+libtpms hard-codes the TPM's manufacturer (IBM), vendor strings and firmware
+version, so every swtpm-backed guest reports the same software TPM. With
+PANOPT_TPM_PROPS="105=0x414d4400,..." the emulator backend replaces those
+properties' values in every TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES)
+response before the guest sees it. The rewrite runs on the live and record
+paths only, so a recording stores the rewritten response and replay returns
+it from the log. harness/t1-qemu.sh sets it from the TPM_* identity knobs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ backends/tpm/tpm_emulator.c | 76 +++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 76 insertions(+)
+
+diff --git a/backends/tpm/tpm_emulator.c b/backends/tpm/tpm_emulator.c
+index f10b907..8baa660 100644
+--- a/backends/tpm/tpm_emulator.c
++++ b/backends/tpm/tpm_emulator.c
+@@ -28,6 +28,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/error-report.h"
++#include "qemu/bswap.h"
+ #include "qemu/module.h"
+ #include "qemu/sockets.h"
+ #include "qemu/lockable.h"
+@@ -242,6 +243,79 @@ static int tpm_emulator_set_locality(TPMEmulator *tpm_emu, uint8_t locty_number,
+     return 0;
+ }
+ 
++/*
++ * PANOPT_TPM_PROPS="105=0x414d4400,106=0x414d4420,...": TPM property values
++ * to present instead of swtpm's own. libtpms hard-codes the manufacturer
++ * ("IBM"), vendor strings and firmware version; a real chip reports its
++ * vendor's. Every TPM2_GetCapability(TPM_CAP_TPM_PROPERTIES) response has the
++ * listed properties' values replaced before the guest sees it. This runs on
++ * the live and record paths only: a recording stores the rewritten response
++ * and replay returns it from the log.
++ */
++#define PANOPT_TPM_MAX_PROPS 32
++
++static int panopt_tpm_nprops = -1;
++static uint32_t panopt_tpm_prop[PANOPT_TPM_MAX_PROPS];
++static uint32_t panopt_tpm_value[PANOPT_TPM_MAX_PROPS];
++
++static void panopt_tpm_props_init(void)
++{
++    const char *spec = getenv("PANOPT_TPM_PROPS");
++    g_auto(GStrv) items = NULL;
++
++    panopt_tpm_nprops = 0;
++    if (spec == NULL || spec[0] == 0) {
++        return;
++    }
++    items = g_strsplit(spec, ",", -1);
++    for (int i = 0; items[i] != NULL; i++) {
++        char *eq = strchr(items[i], '=');
++        if (eq == NULL || panopt_tpm_nprops == PANOPT_TPM_MAX_PROPS) {
++            error_report("tpm-emulator: bad PANOPT_TPM_PROPS item '%s'",
++                         items[i]);
++            continue;
++        }
++        panopt_tpm_prop[panopt_tpm_nprops] = strtoul(items[i], NULL, 16);
++        panopt_tpm_value[panopt_tpm_nprops] = strtoul(eq + 1, NULL, 0);
++        panopt_tpm_nprops++;
++    }
++    error_report("tpm-emulator: presenting %d TPM properties from "
++                 "PANOPT_TPM_PROPS", panopt_tpm_nprops);
++}
++
++static void panopt_tpm_rewrite(const uint8_t *in, uint32_t in_len,
++                               uint8_t *out, uint32_t out_len)
++{
++    uint32_t size;
++    uint32_t count;
++
++    if (panopt_tpm_nprops < 0) {
++        panopt_tpm_props_init();
++    }
++    if (panopt_tpm_nprops == 0 || in_len < 22 ||
++        tpm_cmd_get_ordinal(in) != TPM2_CC_GetCapability ||
++        ldl_be_p(in + 10) != TPM2_CAP_TPM_PROPERTIES) {
++        return;
++    }
++    /* header(10) moreData(1) capability(4) count(4) {property, value}... */
++    size = tpm_cmd_get_size(out);
++    if (tpm_cmd_get_errcode(out) != 0 || size < 19 || size > out_len ||
++        ldl_be_p(out + 11) != TPM2_CAP_TPM_PROPERTIES) {
++        return;
++    }
++    count = ldl_be_p(out + 15);
++    for (uint32_t i = 0; i < count && 19 + 8 * (i + 1) <= size; i++) {
++        uint8_t *entry = out + 19 + 8 * i;
++        uint32_t prop = ldl_be_p(entry);
++
++        for (int k = 0; k < panopt_tpm_nprops; k++) {
++            if (panopt_tpm_prop[k] == prop) {
++                stl_be_p(entry + 4, panopt_tpm_value[k]);
++            }
++        }
++    }
++}
++
+ static void tpm_emulator_handle_request(TPMBackend *tb, TPMBackendCmd *cmd,
+                                         Error **errp)
+ {
+@@ -254,7 +328,9 @@ static void tpm_emulator_handle_request(TPMBackend *tb, TPMBackendCmd *cmd,
+                                   cmd->out, cmd->out_len,
+                                   &cmd->selftest_done, errp) < 0) {
+         tpm_util_write_fatal_error_response(cmd->out, cmd->out_len);
++        return;
+     }
++    panopt_tpm_rewrite(cmd->in, cmd->in_len, cmd->out, cmd->out_len);
+ }
+ 
+ static int tpm_emulator_probe_caps(TPMEmulator *tpm_emu)
+-- 
+2.53.0
+

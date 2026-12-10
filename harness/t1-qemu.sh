@@ -221,6 +221,19 @@ CPU_FMS=""
 # value cells (2 or more characters).
 MACHINE_GUID=""
 COMPUTER_NAME=""
+# TPM identity knobs. Empty keeps swtpm's own (manufacturer IBM, libtpms
+# firmware version, no EK certificate). TPM_MANUFACTURER is the vendor ID (up
+# to 4 characters, e.g. AMD, INTC, IFX, NTC), TPM_VENDOR the vendor string (up
+# to 16), TPM_FIRMWARE a.b.c.d. QEMU presents them in TPM2_GetCapability
+# (PANOPT_TPM_PROPS); when the TPM state is new, harness/tpm-provision.sh also
+# manufactures it with EK certificates naming them, issued by a CA whose
+# subject is TPM_EK_CA (kept in $STATE/tpm/ca, so it travels with the
+# identity). TPM_MODEL is the certificate's model string (default TPM_VENDOR).
+TPM_MANUFACTURER=""
+TPM_VENDOR=""
+TPM_FIRMWARE=""
+TPM_MODEL=""
+TPM_EK_CA=""
 # shellcheck disable=SC1090
 source "$IDENT_FILE"
 if [[ -n "$CPU_MODEL_ID" ]]; then
@@ -284,6 +297,52 @@ if [[ -n "$DISK" && ( -n "$MACHINE_GUID" || -n "$COMPUTER_NAME" ) ]]; then
     HIVE_SETS+=(--set "Windows/System32/config/SYSTEM|ControlSet001\Services\Tcpip\Parameters|NV Hostname|$COMPUTER_NAME")
   fi
   "$HIVE_PY" "$PWD/tools/hive_set.py" "$DISK" "${HIVE_SETS[@]}" || exit 1
+fi
+
+if [[ -n "$TPM_MANUFACTURER" ]]; then
+  if [[ -z "$TPM_VENDOR" || -z "$TPM_FIRMWARE" || -z "$TPM_EK_CA" ]]; then
+    echo "TPM_MANUFACTURER needs TPM_VENDOR, TPM_FIRMWARE and TPM_EK_CA in identity.env" >&2
+    exit 1
+  fi
+  if (( ${#TPM_VENDOR} > 16 )); then
+    echo "TPM_VENDOR is at most 16 characters" >&2
+    exit 1
+  fi
+  if [[ ! -f "$STATE/tpm/tpm2-00.permall" ]]; then
+    TPM_MANUFACTURER="$TPM_MANUFACTURER" TPM_VENDOR="$TPM_VENDOR" TPM_MODEL="$TPM_MODEL" \
+      TPM_FIRMWARE="$TPM_FIRMWARE" TPM_EK_CA="$TPM_EK_CA" \
+      "$PWD/harness/tpm-provision.sh" "$STATE/tpm" "$STATE/tpm/ca" "$(basename "$STATE")" \
+      > "$STATE/tpm-provision.log" 2>&1 || { echo "TPM provisioning failed; see $STATE/tpm-provision.log" >&2; exit 1; }
+  fi
+  # TPM property IDs (TPM 2.0 Part 2, TPM_PT): 0x105 manufacturer, 0x106-0x109
+  # vendor string in 4-byte pieces, 0x10b/0x10c firmware version 1/2.
+  # Each value is 4 ASCII bytes, NUL-padded, big-endian as the TPM sends it.
+  PROPS=""
+  WORD=""
+  for (( i = 0; i < 4; i++ )); do
+    if (( i < ${#TPM_MANUFACTURER} )); then
+      WORD+=$(printf '%02x' "'${TPM_MANUFACTURER:i:1}")
+    else
+      WORD+="00"
+    fi
+  done
+  PROPS="105=0x$WORD"
+  for (( piece = 0; piece < 4; piece++ )); do
+    WORD=""
+    for (( i = 0; i < 4; i++ )); do
+      k=$(( piece * 4 + i ))
+      if (( k < ${#TPM_VENDOR} )); then
+        WORD+=$(printf '%02x' "'${TPM_VENDOR:k:1}")
+      else
+        WORD+="00"
+      fi
+    done
+    PROPS+=",$(printf '%x' $(( 0x106 + piece )))=0x$WORD"
+  done
+  IFS=. read -r FW_A FW_B FW_C FW_D <<< "$TPM_FIRMWARE"
+  PROPS+=",10b=$(printf '0x%04x%04x' "$FW_A" "$FW_B"),10c=$(printf '0x%04x%04x' "$FW_C" "$FW_D")"
+  export PANOPT_TPM_PROPS="$PROPS"
+  echo "tpm:     $TPM_MANUFACTURER / $TPM_VENDOR / $TPM_FIRMWARE (PANOPT_TPM_PROPS=$PROPS)"
 fi
 
 # swtpm runs as a separate process reachable over a unix socket. Under KVM that
