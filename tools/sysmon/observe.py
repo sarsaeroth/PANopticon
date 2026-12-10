@@ -506,8 +506,8 @@ def kmon_observations(path):
             if cls == FIRMWARE_TABLE_CLASS:
                 request = call['in'][:32]
             mask_in = call['in']
-            if cls == MODULE_INFO_EX_CLASS and value:
-                value = zero_image_bases(value)
+            if cls == MODULE_INFO_EX_CLASS and value and is_hex(value):
+                value, mask_in = zero_image_bases(value, mask_in)
         elif name == 'ZwDeviceIoControlFile':
             what = '%s ioctl %x' % (name, call['args'][5] & 0xffffffff)
         else:
@@ -555,10 +555,18 @@ def kmon_observations(path):
 MODULE_INFO_EX_CLASS = 0x4d
 
 
-def zero_image_bases(value):
+def zero_image_bases(value, mask):
     """Image bases zeroed and entries sorted: drivers that load in parallel
-    swap places from boot to boot, so the list is compared as a set."""
+    swap places from boot to boot, so the list is compared as a set.
+
+    mask (the caller's buffer before the call, hex) is cut at the same
+    entry boundaries and put in the same order, so it still lines up with
+    the value byte for byte. Returns (value, mask), both hex.
+    """
     data = bytearray(bytes.fromhex(value))
+    mask_data = b''
+    if 'unreadable' not in mask:
+        mask_data = bytes.fromhex(mask)
     entries = []
     o = 0
     while o + 0x20 <= len(data):
@@ -570,12 +578,19 @@ def zero_image_bases(value):
         entry[0x18:0x20] = bytes(8)
         # LoadOrderIndex and InitOrderIndex: positions in that same order.
         entry[0x28:0x2c] = bytes(4)
-        entries.append(bytes(entry))
+        entries.append((bytes(entry), mask_data[o:o + size]))
         if step == 0:
             break
         o = o + step
     entries.sort()
-    return b''.join(entries).hex()
+    out_value = b''
+    out_mask = b''
+    for entry, entry_mask in entries:
+        out_value = out_value + entry
+        out_mask = out_mask + entry_mask
+    if not mask_data:
+        return out_value.hex(), mask
+    return out_value.hex(), out_mask.hex()
 
 
 # SYSTEM_FIRMWARE_TABLE_INFORMATION (16 bytes: provider 'RSMB', action, id,
@@ -674,15 +689,26 @@ def run_observations(path):
     return result
 
 
+def is_hex(text):
+    """A complete hex dump: not 'unreadable', not cut off mid-byte."""
+    if text is None or len(text) % 2 != 0:
+        return False
+    try:
+        bytes.fromhex(text)
+    except ValueError:
+        return False
+    return True
+
+
 def ranges_masked(a, b, i):
     """Byte i differs only as caller stack the kernel wrote in neither run."""
     ba = bytes.fromhex(a[0])
     bb = bytes.fromhex(b[0])
     ia = b''
     ib = b''
-    if 'unreadable' not in a[1]:
+    if is_hex(a[1]):
         ia = bytes.fromhex(a[1])
-    if 'unreadable' not in b[1]:
+    if is_hex(b[1]):
         ib = bytes.fromhex(b[1])
     return not differs(ba, bb, ia, ib, i)
 
@@ -693,9 +719,9 @@ def ranges(a, b):
     bb = bytes.fromhex(b[0])
     ia = b''
     ib = b''
-    if 'unreadable' not in a[1]:
+    if is_hex(a[1]):
         ia = bytes.fromhex(a[1])
-    if 'unreadable' not in b[1]:
+    if is_hex(b[1]):
         ib = bytes.fromhex(b[1])
     out = []
     n = max(len(ba), len(bb))
@@ -865,6 +891,7 @@ def main():
     untouched = 0
     volatile = {}
     written = {}
+    unreadable = 0
     for k in sorted(set(a) | set(b)):
         if k not in a or k not in b:
             side = 'B'
@@ -898,6 +925,12 @@ def main():
             what = ' '.join(words[2:4])
         if what in VOLATILE:
             volatile[what] = volatile.get(what, 0) + 1
+            continue
+        if not is_hex(a[k][0]) or not is_hex(b[k][0]):
+            # sysmon could not read the buffer in one run, or the log ends
+            # mid-line: there are no bytes to compare.
+            print('unreadable: %s (%s -> %s)' % (k, a[k][0][:40], b[k][0][:40]))
+            unreadable = unreadable + 1
             continue
         changed = ranges(a[k], b[k])
         if not changed:
@@ -934,6 +967,8 @@ def main():
         print('volatile: %s changed %d times (%s)' % (what, volatile[what], VOLATILE[what]))
     for name in sorted(written):
         print('written: %s data differs in %d calls (what the process wrote, not a read)' % (name, written[name]))
+    if unreadable:
+        print('%d observations could not be compared (unreadable in one run)' % unreadable)
     print('%d observations differ only in order (same contents at other call numbers)' % reordered)
     print('%d observations differ only in bytes the kernel did not write' % untouched)
     print('%d observations identical' % same)
