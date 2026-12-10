@@ -299,6 +299,26 @@ if [[ -n "$DISK" && ( -n "$MACHINE_GUID" || -n "$COMPUTER_NAME" ) ]]; then
   "$HIVE_PY" "$PWD/tools/hive_set.py" "$DISK" "${HIVE_SETS[@]}" || exit 1
 fi
 
+# Record/replay must start both runs from the same machine state. The UEFI
+# variable store is written during boot, so the store as it is now (after the
+# NVRAM rewrite above) is kept next to the recording, and each run boots from
+# a scratch copy of it: recording leaves $STATE/OVMF_VARS.fd untouched, and
+# replay starts from exactly what the recording started from.
+VARS_FILE="$STATE/OVMF_VARS.fd"
+if [[ "$RR_MODE" == record ]]; then
+  cp "$STATE/OVMF_VARS.fd" "$RR_FILE.vars.fd"
+  cp "$RR_FILE.vars.fd" "$STATE/OVMF_VARS.rr.fd"
+  VARS_FILE="$STATE/OVMF_VARS.rr.fd"
+fi
+if [[ "$RR_MODE" == replay ]]; then
+  if [[ ! -f "$RR_FILE.vars.fd" ]]; then
+    echo "replay needs $RR_FILE.vars.fd, the variable store the recording started from" >&2
+    exit 2
+  fi
+  cp "$RR_FILE.vars.fd" "$STATE/OVMF_VARS.rr.fd"
+  VARS_FILE="$STATE/OVMF_VARS.rr.fd"
+fi
+
 if [[ -n "$TPM_MANUFACTURER" ]]; then
   if [[ -z "$TPM_VENDOR" || -z "$TPM_FIRMWARE" || -z "$TPM_EK_CA" ]]; then
     echo "TPM_MANUFACTURER needs TPM_VENDOR, TPM_FIRMWARE and TPM_EK_CA in identity.env" >&2
@@ -375,6 +395,9 @@ if [[ -n "$RR_MODE" ]]; then
   if [[ "$SMP" != 1 ]]; then
     echo "note: forcing --smp 1 for record/replay" >&2; SMP=1
   fi
+  if [[ -n "$CDROM" || -n "$UNATTEND" ]]; then
+    echo "record/replay does not take install media (--cdrom/--unattend)" >&2; exit 2
+  fi
 fi
 
 ARGS=(
@@ -398,7 +421,7 @@ ARGS=(
   -m "$MEM"
   -global driver=cfi.pflash01,property=secure,value=on
   -drive if=pflash,format=raw,unit=0,readonly=on,file="$OVMF_CODE"
-  -drive if=pflash,format=raw,unit=1,file="$STATE/OVMF_VARS.fd"
+  -drive if=pflash,format=raw,unit=1,file="$VARS_FILE"
   -chardev socket,id=chrtpm,path="$STATE/swtpm.sock"
   -tpmdev emulator,id=tpm0,chardev=chrtpm
   -device tpm-crb,tpmdev=tpm0
@@ -423,6 +446,11 @@ case "$NETMODE" in
     # the machine's identity.
     mapfile -t _netargs < <(MAC_ADDR="$MAC_ADDR" "$PWD/tools/netlab/netlab.sh" args)
     ARGS+=("${_netargs[@]}")
+    # Frames the guest receives are recorded, and replayed from the log
+    # instead of the lab network.
+    if [[ -n "$RR_MODE" ]]; then
+      ARGS+=(-object filter-replay,id=labreplay,netdev=labnet)
+    fi
     ;;
   *) echo "--net must be none or lab (got '$NETMODE')" >&2; exit 2 ;;
 esac
@@ -435,9 +463,20 @@ esac
 if [[ -n "$DISK" || -n "$CDROM" || -n "$UNATTEND" ]]; then
   ARGS+=(-device ahci,id=ahci)
 fi
-[[ -n "$DISK" ]] && ARGS+=(
-  -drive file="$DISK",if=none,id=hd0,format=qcow2,cache=writeback
-  -device ide-hd,drive=hd0,bus=ahci.0,bootindex=0,serial="$DISK_SERIAL")
+# Under record/replay the disk is a throwaway snapshot (recording must not
+# change what replay reads) behind blkreplay, which journals when each
+# request completes so replay delivers them at the same instruction.
+if [[ -n "$DISK" && -n "$RR_MODE" ]]; then
+  ARGS+=(
+    -drive file="$DISK",if=none,id=hd0-img,format=qcow2,snapshot=on
+    -drive driver=blkreplay,if=none,image=hd0-img,id=hd0
+    -device ide-hd,drive=hd0,bus=ahci.0,bootindex=0,serial="$DISK_SERIAL")
+fi
+if [[ -n "$DISK" && -z "$RR_MODE" ]]; then
+  ARGS+=(
+    -drive file="$DISK",if=none,id=hd0,format=qcow2,cache=writeback
+    -device ide-hd,drive=hd0,bus=ahci.0,bootindex=0,serial="$DISK_SERIAL")
+fi
 [[ -n "$CDROM" ]] && ARGS+=(
   -drive file="$CDROM",if=none,id=cd0,media=cdrom,readonly=on
   -device ide-cd,drive=cd0,bus=ahci.1,bootindex=1)
@@ -460,6 +499,28 @@ fi
 [[ -n "$RR_MODE" ]] && ARGS+=(
   -icount "shift=$ICOUNT_SHIFT,rr=$RR_MODE,rrfile=$RR_FILE")
 [[ "$DEBUG" == 1 ]] && ARGS+=(-s -S)
+
+# PANOPT_* settings change what the guest sees (MSRs, CPUID timing, TPM
+# properties, ACPI) and are not in the replay log, so a recording keeps
+# them beside it and replay refuses to run with different ones.
+if [[ -n "$RR_MODE" ]]; then
+  PANOPT_NOW=$(env | grep '^PANOPT_' | sort || true)
+  if [[ "$RR_MODE" == record ]]; then
+    printf '%s\n' "$PANOPT_NOW" > "$RR_FILE.panopt-env"
+  fi
+  if [[ "$RR_MODE" == replay ]]; then
+    if [[ ! -f "$RR_FILE.panopt-env" ]]; then
+      echo "replay needs $RR_FILE.panopt-env, the PANOPT_* settings of the recording" >&2
+      exit 2
+    fi
+    PANOPT_RECORDED=$(cat "$RR_FILE.panopt-env")
+    if [[ "$PANOPT_RECORDED" != "$PANOPT_NOW" ]]; then
+      echo "PANOPT_* settings differ from the recording's; replay would diverge:" >&2
+      diff <(printf '%s\n' "$PANOPT_RECORDED") <(printf '%s\n' "$PANOPT_NOW") >&2
+      exit 2
+    fi
+  fi
+fi
 
 echo "qemu:    $QEMU_BIN"
 echo "state:   $STATE"
