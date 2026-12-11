@@ -18,6 +18,7 @@ results it keeps.
 | [2026-08-24](2026-08-24.md) | Decomp pipeline stood up, then calibrated against Tigress — and found aimed wrong |
 | [2026-09-01](2026-09-01.md) | PANDA forward-port: a TCG→LLVM lifter emitting verifiable IR for a whole boot, taint over it, and taint proven flowing through JIT-executed IR |
 | [2026-09-02](2026-09-02.md) | execute_llvm: lifted+instrumented TBs JIT-compile in-process (500/500), and the four faithful-execution pieces built (3 verified, cpu-exec hook dormant) |
+| [2026-12-10](2026-12-10.md) | A 45-min Windows+Vanguard boot records and replays at full speed (icount sleep=off + patch 0021); the replay pauses for full-memory ELF dumps that Volatility reads |
 
 Target-specific days (Vanguard: vgk tracing, log crypto, corpus decomp, the
 refusal hunt) live with the target, in `targets/vanguard/docs/findings/`,
