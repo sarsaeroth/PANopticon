@@ -1,0 +1,108 @@
+From 37d6cbda3826cb76bae489a7fcd445868ffd9e92 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Thu, 10 Dec 2026 17:56:31 -0700
+Subject: [PATCH] replay: deliver async events each vCPU loop under icount
+ sleep=off
+
+With the default sleep=on, the rr vCPU loop calls
+icount_account_warp_timer on every iteration. That flushes queued async
+events (block completions, network frames) and writes a
+CHECKPOINT_CLOCK_WARP_ACCOUNT. A Windows boot logged millions of those
+checkpoints, some every ~40 instructions while OVMF's AHCI driver
+polled the PM timer. Replay pays a vCPU/main-loop handoff for each one
+and crawled at ~0.3 MIPS: 857e9 recorded instructions would have taken
+weeks.
+
+sleep=off avoids the warp checkpoint, but icount_account_warp_timer
+then returns before flushing async events. Block completions wait for
+the next virtual-timer checkpoint, and OVMF stalls on every disk
+request; a recording sat 30 minutes behind the boot logo.
+
+Under sleep=off, flush the queue there anyway via
+replay_async_events_nowarp(). While recording it writes only when
+events are queued, so the log gains no per-iteration entries; while
+replaying it reads only when the log's next entry is async. Both runs
+call it at the same loop point, so delivery stays deterministic.
+
+Measured on the Vanguard boot (multi-6, shift=0,sleep=off): 89e9
+instructions recorded in 240 s into a 2.9 MB log (the sleep=on log
+was 914 MB for 857e9), replayed in about 5 minutes, and vgk loaded at
+the same kernel address in both.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XXt1GyneWB3qWBMeSQ1Us8
+---
+ accel/tcg/icount-common.c | 10 ++++++++++
+ include/system/replay.h   |  5 +++++
+ replay/replay.c           | 18 ++++++++++++++++++
+ 3 files changed, 33 insertions(+)
+
+diff --git a/accel/tcg/icount-common.c b/accel/tcg/icount-common.c
+index d647117..01641b7 100644
+--- a/accel/tcg/icount-common.c
++++ b/accel/tcg/icount-common.c
+@@ -394,6 +394,16 @@ void icount_start_warp_timer(void)
+ void icount_account_warp_timer(void)
+ {
+     if (!icount_sleep) {
++        /*
++         * No warp to account, but under record/replay this is also where
++         * the vCPU loop delivers queued async events (block completions,
++         * network frames). Without it they wait for the next virtual-timer
++         * checkpoint, and a guest polling its disk controller stalls on
++         * every request.
++         */
++        if (runstate_is_running()) {
++            replay_async_events_nowarp();
++        }
+         return;
+     }
+ 
+diff --git a/include/system/replay.h b/include/system/replay.h
+index f47ca8e..550e3f2 100644
+--- a/include/system/replay.h
++++ b/include/system/replay.h
+@@ -113,6 +113,11 @@ bool replay_has_event(void);
+  * or reads the events from the file (while replaying).
+  */
+ void replay_async_events(void);
++/*
++ * The same, for icount sleep=off, where no warp checkpoint runs it each
++ * vCPU loop: while recording it writes only when events are queued.
++ */
++void replay_async_events_nowarp(void);
+ 
+ /* Asynchronous events queue */
+ 
+diff --git a/replay/replay.c b/replay/replay.c
+index 2e5c6fa..9a4bd66 100644
+--- a/replay/replay.c
++++ b/replay/replay.c
+@@ -315,6 +315,24 @@ void replay_async_events(void)
+     processing = false;
+ }
+ 
++void replay_async_events_nowarp(void)
++{
++    if (replay_mode == REPLAY_MODE_NONE) {
++        return;
++    }
++    /*
++     * Writing the instruction count on every vCPU loop iteration would put
++     * an event in the log per iteration, and replay pays a vCPU/main-loop
++     * handoff for each one. Only a queued event needs a position in the log.
++     * Replay reads one only when the log's next entry is async, so calling
++     * this on every iteration there is free.
++     */
++    if (replay_mode == REPLAY_MODE_RECORD && !replay_has_events()) {
++        return;
++    }
++    replay_async_events();
++}
++
+ bool replay_has_event(void)
+ {
+     bool res = false;
+-- 
+2.53.0
+

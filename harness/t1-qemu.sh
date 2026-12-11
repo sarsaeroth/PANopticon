@@ -508,8 +508,14 @@ if [[ -n "$RTC_BASE" && -n "$RR_MODE" ]]; then
 elif [[ -n "$RTC_BASE" ]]; then
   ARGS+=(-rtc "base=$RTC_BASE")
 fi
+# sleep=off: an idle guest jumps the virtual clock to the next timer instead
+# of letting host time pass. With sleep=on the rr vCPU loop writes a
+# CHECKPOINT_CLOCK_WARP_ACCOUNT every iteration; a Windows boot logged
+# millions of them, some every ~40 instructions, and replay crawled at
+# ~0.3 MIPS because each one is a vCPU/main-loop handoff. sleep=off writes
+# none, and keeps host time out of the guest clock altogether.
 [[ -n "$RR_MODE" ]] && ARGS+=(
-  -icount "shift=$ICOUNT_SHIFT,rr=$RR_MODE,rrfile=$RR_FILE")
+  -icount "shift=$ICOUNT_SHIFT,sleep=off,rr=$RR_MODE,rrfile=$RR_FILE")
 [[ "$DEBUG" == 1 ]] && ARGS+=(-s -S)
 
 # PANOPT_* settings change what the guest sees (MSRs, CPUID timing, TPM
