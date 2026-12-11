@@ -39,7 +39,7 @@ and the forward in `harness/t1-qemu.sh` are tracked in bd (see `pan-rcy`).
 
 The other two servers run on the WSL host. All three are submodules under
 `analysis/` (`GhidraMCP` branch `custom`, `Volatility-MCP-Server`,
-`mcp-windbg` branch `local-patches`, all on the local Forgejo), left out of a
+`mcp-windbg` branch `custom`, all on the local Forgejo), left out of a
 normal clone. `scripts/setup-analysis-tools.sh` checks them out, builds venvs
 in `harness/state/mcp-venvs/{ghidra,volatility}` with `mcp<2` (the 2.x SDK
 renamed `FastMCP`), and writes `.mcp.json`, which is per-machine and not
@@ -69,16 +69,37 @@ reads the QEMU ELF natively via `Elf64Layer` — no conversion:
 python3 vol.py -q -f <dump>.elf windows.info
 ```
 
-### WinDbg-native `win-dmp` (not yet)
+### WinDbg-native crash dump, built on the host (`tools/windmp`)
 
-`dump-guest-memory format=win-dmp` emits a real Windows crash dump that cdb/kd
-open directly. Our QEMU offers it (`query-qmp-schema` lists `win-dmp`), and
-`harness/t1-qemu.sh` now passes `-device vmcoreinfo`.
+`dump-guest-memory format=win-dmp` needs a dump header that the guest's
+virtio-win *fwcfg* driver publishes through `-device vmcoreinfo`
+(`dump/win_dump.c`). That driver would sit inside the target guest, a tell.
+`tools/windmp/elf2windmp.py` builds the same file from the ELF dump on the host
+instead. It is a Volatility 3 plugin:
 
-That is **necessary but not sufficient**: `create_win_dump` reads the dump header
-out of the guest-published vmcoreinfo ELF note (`dump/win_dump.c:410`), which on
-Windows is written by the virtio-win *fwcfg* driver. Until that driver is in the
-guest, `win-dmp` fails and only `elf`/`kdump-raw-*` work. Tracked as `pan-8t6`.
+```
+vol.py -p tools/windmp -f <dump>.elf elf2windmp.ElfToWinDmp --output <dump>.dmp
+```
+
+It writes a `DUMP_HEADER64` full dump (DumpType 1, bugcheck
+`LIVE_SYSTEM_DUMP` 0x161):
+
+- **Header values:** DTB, PsLoadedModuleList, PsActiveProcessHead, the
+  processor count, the build number and KUSER_SHARED_DATA all come from the
+  kernel Volatility located. PfnDatabase comes via the KDBG.
+- **KDBG:** Windows 10 keeps it encoded (KdpDataBlockEncoded, with KiWaitNever
+  and KiWaitAlways), so the plugin decodes it in the output and clears the flag.
+- **CPU context:** one CONTEXT per CPU, from the ELF's NT_PRSTATUS notes. CPU
+  0's goes in the header; every CPU's also goes into its KPRCB ContextFrame, as
+  QEMU's writer does.
+- **Memory:** every page-aligned PT_LOAD becomes a run. The TPM CRB window
+  (0xfed40080+0xf80) is skipped.
+
+Run on a 4.2 GB dump it takes 8 s. Volatility opens the result through
+`WindowsCrashDump64Layer` with the same process list as the ELF. Only three
+pages differ from the ELF: the KDBG, the encoding flag, and the context frame.
+Opening it in kd (`kd -z`, `!process 0 0`, `lm`) is the remaining check, in
+the analysis guest (`pan-rcy`). Tracked as `pan-3km.2`.
 
 ### Live kd (the one that matters)
 

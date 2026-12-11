@@ -60,7 +60,11 @@ IDENTITY=stable; NETMODE=none
 # record/replay of a measured boot only works with harness/patches applied.
 #
 # Order matters. harness/panopticon-vmm is the optimised, patched build we
-# actually ship and test against; vendor/qemu/build is the --enable-debug tree,
+# actually ship and test against: a symlink to vendor/qemu/build-opt (-O2), so
+# rebuilding build-opt updates it, and PANDA plugins resolve next to the real
+# binary (panda-load.c follows /proc/self/exe). Since 2026-12-10; the copy it
+# replaced lagged the patch series by months (pan-ljj). The old binary is kept
+# as harness/state/panopticon-vmm-2026-08-21. vendor/qemu/build is the --enable-debug tree,
 # which is roughly 2x slower (5.5s vs 2.7s just to reach the firmware prompt)
 # and was the old default -- so every run had to remember to override QEMU_BIN,
 # and a forgotten override cost half the throughput silently. Stock
@@ -504,8 +508,14 @@ if [[ -n "$RTC_BASE" && -n "$RR_MODE" ]]; then
 elif [[ -n "$RTC_BASE" ]]; then
   ARGS+=(-rtc "base=$RTC_BASE")
 fi
+# sleep=off: an idle guest jumps the virtual clock to the next timer instead
+# of letting host time pass. With sleep=on the rr vCPU loop writes a
+# CHECKPOINT_CLOCK_WARP_ACCOUNT every iteration; a Windows boot logged
+# millions of them, some every ~40 instructions, and replay crawled at
+# ~0.3 MIPS because each one is a vCPU/main-loop handoff. sleep=off writes
+# none, and keeps host time out of the guest clock altogether.
 [[ -n "$RR_MODE" ]] && ARGS+=(
-  -icount "shift=$ICOUNT_SHIFT,rr=$RR_MODE,rrfile=$RR_FILE")
+  -icount "shift=$ICOUNT_SHIFT,sleep=off,rr=$RR_MODE,rrfile=$RR_FILE")
 [[ "$DEBUG" == 1 ]] && ARGS+=(-s -S)
 
 # PANOPT_* settings change what the guest sees (MSRs, CPUID timing, TPM
