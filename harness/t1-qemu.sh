@@ -374,10 +374,17 @@ fi
 # non-deterministic input crossing into the guest, which is precisely the T1
 # problem (PLAN.md 1.1 / 9 Q1). Keeping it isolated per-instance here so its
 # state is inspectable after a run.
+# A socket left by an earlier run would satisfy the wait below before this
+# swtpm binds, so remove it first. The script ends in exec, which drops the
+# EXIT trap once QEMU starts: --terminate makes swtpm exit when QEMU closes
+# the data channel, so it cannot outlive QEMU. The trap still covers a failure
+# before the exec.
+rm -f "$STATE/swtpm.sock"
 swtpm socket \
   --tpmstate dir="$STATE/tpm" \
   --ctrl type=unixio,path="$STATE/swtpm.sock" \
   --tpm2 \
+  --terminate \
   --log file="$STATE/swtpm.log",level=20 \
   --flags startup-clear &
 SWTPM_PID=$!

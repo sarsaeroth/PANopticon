@@ -25,7 +25,7 @@ The zone file is JSON:
 Anything not listed gets NXDOMAIN, which is the correct default for a lab that
 fails closed.
 """
-import argparse, json, os, random, socket, struct, sys, time
+import argparse, heapq, json, os, random, select, socket, struct, sys, time
 
 # Measured on the reference machine; see docs/reference/network-ground-truth.json.
 NOERROR_LATENCY_MS = (10.4, 17.0)
@@ -34,10 +34,20 @@ NXDOMAIN_LATENCY_MS = (45.0, 60.0)
 QTYPE_A, QTYPE_NS, QTYPE_CNAME, QTYPE_AAAA, QTYPE_TXT = 1, 2, 5, 28, 16
 RCODE_NOERROR, RCODE_NXDOMAIN = 0, 3
 
+# A compression pointer may only point backwards, so a name can follow at most
+# as many pointers as there are earlier label starts; 32 is far more than any
+# real query uses and ends a pointer loop in a hostile one.
+MAX_POINTERS = 32
+MAX_NAME = 255
+
 
 def decode_name(buf, off):
     """Decode a (possibly compressed) DNS name. Returns (name, next_offset)."""
-    labels, jumped, orig = [], False, off
+    labels = []
+    jumped = False
+    orig = off
+    pointers = 0
+    length = 0
     while True:
         if off >= len(buf):
             raise ValueError("truncated name")
@@ -46,15 +56,32 @@ def decode_name(buf, off):
             off += 1
             break
         if ln & 0xC0 == 0xC0:                       # pointer
+            if off + 2 > len(buf):
+                raise ValueError("truncated pointer")
             ptr = struct.unpack_from("!H", buf, off)[0] & 0x3FFF
+            if ptr >= off:
+                raise ValueError("forward or self compression pointer")
+            pointers += 1
+            if pointers > MAX_POINTERS:
+                raise ValueError("too many compression pointers")
             if not jumped:
                 orig = off + 2
-            jumped, off = True, ptr
+            jumped = True
+            off = ptr
             continue
+        if ln & 0xC0:
+            raise ValueError("reserved label type")
         off += 1
+        if off + ln > len(buf):
+            raise ValueError("truncated label")
+        length += ln + 1
+        if length > MAX_NAME:
+            raise ValueError("name too long")
         labels.append(buf[off:off + ln].decode("ascii", "replace"))
         off += ln
-    return ".".join(labels), (orig if jumped else off)
+    if jumped:
+        return ".".join(labels), orig
+    return ".".join(labels), off
 
 
 def encode_name(name):
@@ -97,7 +124,9 @@ def build_response(query, zone, log):
                 answers += (b"\xc0\x0c" + struct.pack("!HHIH", QTYPE_A, 1, ttl, 4)
                             + socket.inet_aton(addr))
                 ancount += 1
-        elif qtype == QTYPE_CNAME or entry.get("cname"):
+        elif entry.get("cname"):
+            # The CNAME answers any type the name has no record of; a CNAME
+            # query for a name without one falls through to NOERROR, no answers.
             target = encode_name(entry["cname"])
             answers += b"\xc0\x0c" + struct.pack("!HHIH", QTYPE_CNAME, 1, ttl,
                                                  len(target)) + target
@@ -146,23 +175,40 @@ def main():
     s.bind((args.bind, args.port))
     log(f"listening on {args.bind}:{args.port}, {len(zone)} names")
 
+    # Answers wait in a queue ordered by when they are due, so each query gets
+    # its own latency. Sleeping in this loop instead serialised them: a burst
+    # of queries came back spaced by the sum of the delays, which no real
+    # resolver does.
+    due = []                                         # heap of (time, seq, resp, peer)
+    seq = 0
     while True:
+        timeout = None
+        if due:
+            timeout = max(0.0, due[0][0] - time.monotonic())
         try:
-            data, peer = s.recvfrom(4096)
+            readable, _, _ = select.select([s], [], [], timeout)
         except KeyboardInterrupt:
             break
-        try:
-            resp, rcode = build_response(data, zone, log)
-        except Exception as e:                       # malformed query
-            log(f"malformed query from {peer}: {e}")
-            continue
-        if resp is None:
-            continue
-        if not args.no_latency:
-            lo, hi = (NOERROR_LATENCY_MS if rcode == RCODE_NOERROR
-                      else NXDOMAIN_LATENCY_MS)
-            time.sleep(random.uniform(lo, hi) / 1000.0)
-        s.sendto(resp, peer)
+        if readable:
+            data, peer = s.recvfrom(4096)
+            try:
+                resp, rcode = build_response(data, zone, log)
+            except Exception as e:                   # malformed query
+                log(f"malformed query from {peer}: {e}")
+                resp = None
+            if resp is not None:
+                delay = 0.0
+                if not args.no_latency:
+                    lo, hi = NXDOMAIN_LATENCY_MS
+                    if rcode == RCODE_NOERROR:
+                        lo, hi = NOERROR_LATENCY_MS
+                    delay = random.uniform(lo, hi) / 1000.0
+                heapq.heappush(due, (time.monotonic() + delay, seq, resp, peer))
+                seq += 1
+        now = time.monotonic()
+        while due and due[0][0] <= now:
+            _, _, resp, peer = heapq.heappop(due)
+            s.sendto(resp, peer)
 
 
 if __name__ == "__main__":

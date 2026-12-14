@@ -1,0 +1,367 @@
+From 42767f9e7deefc9367ee4418ec72f692c7865dc8 Mon Sep 17 00:00:00 2001
+From: Peter Clark <pgclark@iastate.edu>
+Date: Sun, 13 Dec 2026 18:54:04 -0700
+Subject: [PATCH 23/23] TCG: PANOPT_HW_MSRS=2 makes APERF/MPERF and DEBUGCTL
+ hardware-like; "0" means off (pan-4qy)
+
+PANOPT_HW_MSRS (0011) made APERF == MPERF == TSC, ignored writes to
+them, and masked DEBUGCTL's reserved bits instead of faulting. None of
+that matches hardware, and each is a tell. The PANOPT_* switches were also
+presence tests, so PANOPT_MSR_GP=0 selected the broadest, boot-breaking
+mode, and PANOPT_HW_MSRS=0 or PANOPT_TRACE_CPU=0 turned the feature on.
+
+- PANOPT_HW_MSRS=2 (new level):
+  - MPERF counts at the TSC rate only outside HLT: HLT records the TSC,
+    and x86_cpu_exec_halt adds the halted interval when the CPU wakes.
+  - APERF counts at PANOPT_APERF_PCT percent of MPERF (default 100).
+  - WRMSR to either sets it; later reads count on from the value written.
+  - DEBUGCTL raises #GP when a reserved bit is set (AMD defines bits 0-5,
+    Intel bits 0-1 and 6-15) and otherwise keeps the whole value.
+  - All of this state is saved in a "cpu/panopt_hw_msrs" vmstate subsection.
+- PANOPT_HW_MSRS=1 (and any other "on" value) is unchanged, byte for byte:
+  it is what the existing record/replay logs were made with, and changing
+  what it returns would make their replays diverge.
+- panopt_env_is_off(): unset, "", "0", "off", "no" and "false" now mean off
+  for PANOPT_HW_MSRS, PANOPT_MSR_GP and PANOPT_TRACE_CPU.
+
+Checked with a multiboot test kernel on EPYC: level 1 reads the same as
+before; at level 2, MPERF advanced 0.56M ticks across a 77M-tick HLT, a
+write of 5 read back as 5 plus the ticks since, and DEBUGCTL faulted on
+bits 6 and 16; with =0, CPUID 6 and the MSRs are off.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01XXt1GyneWB3qWBMeSQ1Us8
+---
+ target/i386/cpu.c                    |  33 +++++++--
+ target/i386/cpu.h                    |  25 ++++++-
+ target/i386/machine.c                |  23 ++++++
+ target/i386/tcg/misc_helper.c        |   5 +-
+ target/i386/tcg/system/misc_helper.c | 104 +++++++++++++++++++++++++--
+ target/i386/tcg/system/seg_helper.c  |   6 ++
+ 6 files changed, 181 insertions(+), 15 deletions(-)
+
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 6c4a1dd..08fb616 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -7920,13 +7920,36 @@ uint32_t cpu_x86_virtual_addr_width(CPUX86State *env)
+     }
+ }
+ 
+-bool panopt_hw_msrs(void)
++bool panopt_env_is_off(const char *v)
+ {
+-    static int on = -1;
+-    if (on < 0) {
+-        on = getenv("PANOPT_HW_MSRS") != NULL;
++    if (v == NULL || v[0] == '\0') {
++        return true;
++    }
++    if (strcmp(v, "0") == 0) {
++        return true;
++    }
++    if (g_ascii_strcasecmp(v, "off") == 0 || g_ascii_strcasecmp(v, "no") == 0 ||
++        g_ascii_strcasecmp(v, "false") == 0) {
++        return true;
++    }
++    return false;
++}
++
++int panopt_hw_msrs(void)
++{
++    static int level = -1;
++    if (level < 0) {
++        const char *v = getenv("PANOPT_HW_MSRS");
++        level = 0;
++        if (!panopt_env_is_off(v)) {
++            /* Any other value is level 1, the behavior recordings were made with. */
++            level = 1;
++            if (strcmp(v, "2") == 0) {
++                level = 2;
++            }
++        }
+     }
+-    return on;
++    return level;
+ }
+ 
+ void cpu_x86_cpuid(CPUX86State *env, uint32_t index, uint32_t count,
+diff --git a/target/i386/cpu.h b/target/i386/cpu.h
+index b74400c..b120603 100644
+--- a/target/i386/cpu.h
++++ b/target/i386/cpu.h
+@@ -1963,6 +1963,16 @@ typedef struct CPUArchState {
+     uint64_t mcg_status;
+     uint64_t msr_ia32_misc_enable;
+     uint64_t msr_debugctl;      /* TCG, PANOPT_HW_MSRS: bits written are kept */
++    /*
++     * TCG, PANOPT_HW_MSRS=2: APERF/MPERF count only outside HLT. TSC at the
++     * open HLT (panopt_in_halt set), TSC ticks spent halted so far, and the
++     * offsets WRMSR set.
++     */
++    uint64_t panopt_halt_start;
++    uint64_t panopt_halted_ticks;
++    uint64_t panopt_mperf_off;
++    uint64_t panopt_aperf_off;
++    uint8_t panopt_in_halt;
+     uint64_t msr_ia32_feature_control;
+     uint64_t msr_ia32_sgxlepubkeyhash[4];
+ 
+@@ -2993,7 +3003,20 @@ static inline bool ctl_has_irq(CPUX86State *env)
+  * PANOPT_HW_MSRS (TCG only): implement what every real CPU has and TCG lacks,
+  * which guests use as virtualization tells: CPUID 6 ECX[0] with APERF/MPERF
+  * counters, and an IA32_DEBUGCTL that keeps the bits written to it.
++ * Returns the level: 0 off; 1 as recorded through 2026-12 (APERF == MPERF ==
++ * TSC, read-only; DEBUGCTL masks reserved bits); 2 hardware-like (the
++ * counters stop in HLT, are writable, APERF runs at PANOPT_APERF_PCT percent
++ * of MPERF; DEBUGCTL faults on reserved bits).
++ */
++int panopt_hw_msrs(void);
++
++/*
++ * True when a PANOPT_* switch is unset or set to an "off" word: "", "0",
++ * "off", "no" or "false" (any case).
+  */
+-bool panopt_hw_msrs(void);
++bool panopt_env_is_off(const char *v);
++
++/* PANOPT_HW_MSRS=2: TSC ticks this CPU has spent outside HLT. */
++uint64_t panopt_c0_ticks(CPUX86State *env);
+ 
+ #endif /* I386_CPU_H */
+diff --git a/target/i386/machine.c b/target/i386/machine.c
+index 0e68d05..5cb2c08 100644
+--- a/target/i386/machine.c
++++ b/target/i386/machine.c
+@@ -640,6 +640,28 @@ static const VMStateDescription vmstate_msr_tscdeadline = {
+     }
+ };
+ 
++/* TCG, PANOPT_HW_MSRS=2: DEBUGCTL and the APERF/MPERF halt accounting. */
++static bool panopt_hw_msrs_needed(void *opaque)
++{
++    return tcg_enabled() && panopt_hw_msrs() == 2;
++}
++
++static const VMStateDescription vmstate_panopt_hw_msrs = {
++    .name = "cpu/panopt_hw_msrs",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = panopt_hw_msrs_needed,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT64(env.msr_debugctl, X86CPU),
++        VMSTATE_UINT64(env.panopt_halt_start, X86CPU),
++        VMSTATE_UINT64(env.panopt_halted_ticks, X86CPU),
++        VMSTATE_UINT64(env.panopt_mperf_off, X86CPU),
++        VMSTATE_UINT64(env.panopt_aperf_off, X86CPU),
++        VMSTATE_UINT8(env.panopt_in_halt, X86CPU),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static bool misc_enable_needed(void *opaque)
+ {
+     X86CPU *cpu = opaque;
+@@ -1793,6 +1815,7 @@ const VMStateDescription vmstate_x86_cpu = {
+         &vmstate_msr_tsc_adjust,
+         &vmstate_panopt_tsc_extra,
+         &vmstate_msr_tscdeadline,
++        &vmstate_panopt_hw_msrs,
+         &vmstate_msr_ia32_misc_enable,
+         &vmstate_msr_ia32_feature_control,
+         &vmstate_msr_architectural_pmu,
+diff --git a/target/i386/tcg/misc_helper.c b/target/i386/tcg/misc_helper.c
+index d632252..5af78ba 100644
+--- a/target/i386/tcg/misc_helper.c
++++ b/target/i386/tcg/misc_helper.c
+@@ -88,7 +88,8 @@ int panopt_in_watched;
+ 
+ /*
+  * PANOPT_TRACE_CPU=watched traces only while panopt_in_watched is set; a
+- * whole-boot trace runs to ~100 GB. Any other value traces everything.
++ * whole-boot trace runs to ~100 GB. Unset or an "off" word ("0", "off", ...)
++ * traces nothing; any other value traces everything.
+  */
+ bool panopt_cpu_trace(void)
+ {
+@@ -96,7 +97,7 @@ bool panopt_cpu_trace(void)
+     if (on < 0) {
+         const char *e = getenv("PANOPT_TRACE_CPU");
+         on = 0;
+-        if (e != NULL) {
++        if (!panopt_env_is_off(e)) {
+             on = 1;
+             if (strcmp(e, "watched") == 0) {
+                 on = 2;
+diff --git a/target/i386/tcg/system/misc_helper.c b/target/i386/tcg/system/misc_helper.c
+index 3c511c5..e128da9 100644
+--- a/target/i386/tcg/system/misc_helper.c
++++ b/target/i386/tcg/system/misc_helper.c
+@@ -185,7 +185,8 @@ void helper_write_crN(CPUX86State *env, int reg, target_ulong t0)
+  * PANOPT_MSR_GP=kvm faults only the KVM paravirtual range 0x4b564d00-0x4b564dff,
+  * which no real CPU implements. Any other value faults every unknown MSR; that
+  * is too broad to boot Windows (bootmgfw reads an MSR TCG lacks), so it only
+- * suits runs resumed from a snapshot. Unset: TCG's quiet 0, as upstream.
++ * suits runs resumed from a snapshot. Unset or an "off" word ("0", "off",
++ * ...): TCG's quiet 0, as upstream.
+  */
+ static bool panopt_msr_gp(uint32_t msr)
+ {
+@@ -193,7 +194,7 @@ static bool panopt_msr_gp(uint32_t msr)
+     if (mode < 0) {
+         const char *v = getenv("PANOPT_MSR_GP");
+         mode = 0;
+-        if (v != NULL) {
++        if (!panopt_env_is_off(v)) {
+             mode = 2;
+             if (strcmp(v, "kvm") == 0) {
+                 mode = 1;
+@@ -209,6 +210,36 @@ static bool panopt_msr_gp(uint32_t msr)
+     return false;
+ }
+ 
++/*
++ * PANOPT_HW_MSRS=2: APERF's rate as a percentage of MPERF's
++ * (PANOPT_APERF_PCT, 1-1000, default 100). Above 100 models boost, below
++ * 100 a CPU running under its base clock.
++ */
++static uint64_t panopt_aperf_pct(void)
++{
++    static int pct = -1;
++    if (pct < 0) {
++        const char *v = getenv("PANOPT_APERF_PCT");
++        pct = 100;
++        if (v != NULL && v[0] != '\0') {
++            pct = atoi(v);
++        }
++        if (pct < 1) {
++            pct = 1;
++        }
++        if (pct > 1000) {
++            pct = 1000;
++        }
++    }
++    return pct;
++}
++
++uint64_t panopt_c0_ticks(CPUX86State *env)
++{
++    /* Called from RDMSR/WRMSR, which never run while the CPU is halted. */
++    return cpu_get_tsc(env) - env->panopt_halted_ticks;
++}
++
+ void helper_wrmsr(CPUX86State *env)
+ {
+     uint64_t val;
+@@ -417,11 +448,49 @@ void helper_wrmsr(CPUX86State *env)
+             }
+             break;
+         }
++        if (panopt_hw_msrs() == 1) {
++            /*
++             * Keep LBR, BTF and PB0-3 (bits 0-5, as on AMD) so a write reads
++             * back. TCG implements neither LBR recording nor branch
++             * single-step.
++             */
++            env->msr_debugctl = val & 0x3f;
++            break;
++        }
+         /*
+-         * Keep LBR, BTF and PB0-3 (bits 0-5, as on AMD) so a write reads
+-         * back. TCG implements neither LBR recording nor branch single-step.
++         * Level 2: a write with a reserved bit set faults, as on hardware.
++         * AMD defines LBR, BTF and PB0-3 (bits 0-5); Intel LBR, BTF and bits
++         * 6-15. Written bits read back; TCG acts on none of them.
+          */
+-        env->msr_debugctl = val & 0x3f;
++        {
++            uint64_t valid = 0xffc3;
++            if (IS_AMD_CPU(env)) {
++                valid = 0x3f;
++            }
++            if (val & ~valid) {
++                raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++            }
++        }
++        env->msr_debugctl = val;
++        break;
++    case MSR_IA32_MPERF:
++    case MSR_IA32_APERF:
++        if (panopt_hw_msrs() != 2) {
++            /* Levels 0 and 1: read-only, as recorded (the default case). */
++            if (panopt_msr_gp((uint32_t)env->regs[R_ECX])) {
++                raise_exception_err_ra(env, EXCP0D_GPF, 0, GETPC());
++            }
++            break;
++        }
++        /* Writable on hardware: later reads count on from the value written. */
++        {
++            uint64_t c0 = panopt_c0_ticks(env);
++            if ((uint32_t)env->regs[R_ECX] == MSR_IA32_MPERF) {
++                env->panopt_mperf_off = val - c0;
++            } else {
++                env->panopt_aperf_off = val - c0 * panopt_aperf_pct() / 100;
++            }
++        }
+         break;
+     case MSR_IA32_BNDCFGS:
+         /* FIXME: #GP if reserved bits are set.  */
+@@ -633,8 +702,21 @@ void helper_rdmsr(CPUX86State *env)
+             val = env->msr_debugctl;
+             break;
+         }
+-        /* Both count at the TSC rate: the CPU always runs at its base clock. */
+-        val = cpu_get_tsc(env);
++        if (panopt_hw_msrs() == 1) {
++            /* Both count at the TSC rate: the CPU always runs at its base clock. */
++            val = cpu_get_tsc(env);
++            break;
++        }
++        /*
++         * Level 2: MPERF counts at the TSC rate outside HLT (C0 only, as on
++         * hardware), APERF at PANOPT_APERF_PCT percent of that.
++         */
++        if ((uint32_t)env->regs[R_ECX] == MSR_IA32_MPERF) {
++            val = panopt_c0_ticks(env) + env->panopt_mperf_off;
++        } else {
++            val = panopt_c0_ticks(env) * panopt_aperf_pct() / 100 +
++                  env->panopt_aperf_off;
++        }
+         break;
+     case MSR_IA32_BNDCFGS:
+         val = env->msr_bndcfgs;
+@@ -696,6 +778,14 @@ G_NORETURN void helper_hlt(CPUX86State *env)
+     CPUState *cs = env_cpu(env);
+ 
+     do_end_instruction(env);
++    /*
++     * PANOPT_HW_MSRS=2: APERF/MPERF stop while halted. HLT ends its TB, so
++     * reading the clock here is allowed under icount.
++     */
++    if (panopt_hw_msrs() == 2 && !env->panopt_in_halt) {
++        env->panopt_halt_start = cpu_get_tsc(env);
++        env->panopt_in_halt = 1;
++    }
+     cs->halted = 1;
+     cs->exception_index = EXCP_HLT;
+     cpu_loop_exit(cs);
+diff --git a/target/i386/tcg/system/seg_helper.c b/target/i386/tcg/system/seg_helper.c
+index 8c7856b..86fd3d5 100644
+--- a/target/i386/tcg/system/seg_helper.c
++++ b/target/i386/tcg/system/seg_helper.c
+@@ -144,6 +144,12 @@ bool x86_cpu_exec_halt(CPUState *cpu)
+         return false;
+     }
+ 
++    /* PANOPT_HW_MSRS=2: close the halted interval APERF/MPERF skip. */
++    if (env->panopt_in_halt) {
++        env->panopt_halted_ticks += cpu_get_tsc(env) - env->panopt_halt_start;
++        env->panopt_in_halt = 0;
++    }
++
+     /* Complete HLT instruction.  */
+     if (env->eflags & TF_MASK) {
+         env->dr[6] |= DR6_BS;
+-- 
+2.53.0
+

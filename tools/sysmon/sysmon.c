@@ -48,7 +48,6 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_version = QEMU_PLUGIN_VERSION;
 #define USER_TOP 0x0000800000000000ULL
 #define NARGS 10
 #define MAX_BUFSPECS 32
-#define MAX_VCPUS 64
 
 static FILE *g_out;
 static GMutex g_lock;
@@ -76,12 +75,20 @@ static struct qemu_plugin_register *g_rsp;
 static struct qemu_plugin_register *g_gs_base;
 
 /* The syscall in flight on each vCPU, for its return record. */
-static uint64_t g_pending_pid[MAX_VCPUS];
-static uint64_t g_pending_tid[MAX_VCPUS];
-static uint64_t g_pending_nr[MAX_VCPUS];
-static int g_pending[MAX_VCPUS];
-static uint64_t g_pending_out[MAX_VCPUS];
-static uint64_t g_pending_outlen[MAX_VCPUS];
+/*
+ * A logged call waiting for its return, keyed by the calling thread's TEB.
+ * Keying by vCPU paired a return with whichever thread last called on that
+ * vCPU: a blocked call followed by another thread's return gave R the first
+ * call's pid/tid/nr, and its out buffer was read in the wrong address space.
+ */
+typedef struct {
+    uint64_t pid;
+    uint64_t tid;
+    uint64_t nr;
+    uint64_t out;
+    uint64_t outlen;
+} PendingCall;
+static GHashTable *g_pending;       /* TEB -> PendingCall (g_free'd on removal) */
 
 static uint64_t read_reg(struct qemu_plugin_register *r)
 {
@@ -287,27 +294,37 @@ static void on_syscall(unsigned int vcpu, void *udata)
     g_mutex_unlock(&g_lock);
     g_string_free(line, TRUE);
 
-    if (vcpu < MAX_VCPUS) {
-        g_pending_out[vcpu] = out;
-        g_pending_outlen[vcpu] = outlen;
-        g_pending_pid[vcpu] = pid;
-        g_pending_tid[vcpu] = tid;
-        g_pending_nr[vcpu] = nr;
-        g_pending[vcpu] = 1;
-    }
+    PendingCall *pc = g_new0(PendingCall, 1);
+    pc->pid = pid;
+    pc->tid = tid;
+    pc->nr = nr;
+    pc->out = out;
+    pc->outlen = outlen;
+    g_mutex_lock(&g_lock);
+    /* A call that never came back to the next instruction is replaced here. */
+    g_hash_table_replace(g_pending, GSIZE_TO_POINTER(teb), pc);
+    g_mutex_unlock(&g_lock);
 }
 
 static void on_return(unsigned int vcpu, void *udata)
 {
-    if (vcpu >= MAX_VCPUS || !g_pending[vcpu]) {
+    uint64_t teb = read_reg(g_gs_base);
+    PendingCall pc;
+    g_mutex_lock(&g_lock);
+    PendingCall *found = g_hash_table_lookup(g_pending, GSIZE_TO_POINTER(teb));
+    if (found == NULL) {
+        g_mutex_unlock(&g_lock);
         return;
     }
-    g_pending[vcpu] = 0;
+    pc = *found;
+    g_hash_table_remove(g_pending, GSIZE_TO_POINTER(teb));
+    g_mutex_unlock(&g_lock);
+
     uint64_t status = read_reg(g_rax) & 0xffffffff;
     GString *line = g_string_new(NULL);
     g_string_append_printf(line, "R %" PRIu64 " %" PRIu64 " %" PRIx64 " %08" PRIx64 "\n",
-                           g_pending_pid[vcpu], g_pending_tid[vcpu], g_pending_nr[vcpu], status);
-    append_buffer(line, "out", g_pending_out[vcpu], g_pending_outlen[vcpu]);
+                           pc.pid, pc.tid, pc.nr, status);
+    append_buffer(line, "out", pc.out, pc.outlen);
     g_mutex_lock(&g_lock);
     fputs(line->str, g_out);
     g_mutex_unlock(&g_lock);
@@ -427,6 +444,7 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     g_pid_match = g_hash_table_new(g_direct_hash, g_direct_equal);
     g_pid_peb = g_hash_table_new(g_direct_hash, g_direct_equal);
     g_sites = g_hash_table_new(g_direct_hash, g_direct_equal);
+    g_pending = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
     qemu_plugin_register_vcpu_init_cb(id, vcpu_init);
     qemu_plugin_register_vcpu_tb_trans_cb(id, vcpu_tb_trans);
     qemu_plugin_register_atexit_cb(id, plugin_exit, NULL);

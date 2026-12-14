@@ -35,6 +35,9 @@ ROUTES = {
 # there is no guest-additions channel, no shared folder, and the serial port is
 # too slow for anything but text. The lab network already exists and already
 # goes nowhere, so it is the natural path.
+# Largest upload accepted; the body is held in memory before it is written.
+MAX_UPLOAD = int(os.environ.get("NETLAB_MAX_UPLOAD", str(256 * 1024 * 1024)))
+
 UPLOAD_DIR = os.environ.get("NETLAB_UPLOAD_DIR",
                             os.path.join(os.path.dirname(os.path.abspath(__file__)), "uploads"))
 
@@ -68,24 +71,47 @@ def handle_upload(conn, addr, path, head, body, log):
         conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
         log(f"{addr[0]} upload rejected bad name {name!r}")
         return
-    length = 0
+    # Every failure answers with an error and writes nothing: a 200 for a body
+    # that was not stored whole is the failure mode this endpoint must not have.
+    length = None
+    chunked = False
     for h in head.split("\r\n")[1:]:
-        if h.lower().startswith("content-length:"):
+        lower = h.lower()
+        if lower.startswith("content-length:"):
             try:
                 length = int(h.split(":", 1)[1].strip())
             except ValueError:
-                length = 0
+                length = -1
+        if lower.startswith("transfer-encoding:") and "chunked" in lower:
+            chunked = True
+    if chunked:
+        conn.sendall(b"HTTP/1.1 411 Length Required\r\nContent-Length: 0\r\n\r\n")
+        log(f"{addr[0]} upload {name} rejected: chunked body, send Content-Length")
+        return
+    if length is None or length < 0:
+        conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        log(f"{addr[0]} upload {name} rejected: missing or bad Content-Length")
+        return
+    if length > MAX_UPLOAD:
+        conn.sendall(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\n\r\n")
+        log(f"{addr[0]} upload {name} rejected: {length}b > {MAX_UPLOAD}b")
+        return
     while len(body) < length:
-        chunk = conn.recv(65536)
+        chunk = conn.recv(min(65536, length - len(body)))
         if not chunk:
             break
         body += chunk
+    if len(body) < length:
+        conn.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+        log(f"{addr[0]} upload {name} rejected: body ended at {len(body)} of {length}b")
+        return
+    body = body[:length]
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     dest = os.path.join(UPLOAD_DIR, name)
     with open(dest, "wb") as fh:
-        fh.write(body[:length] if length else body)
+        fh.write(body)
     conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
-    log(f"{addr[0]} upload {name} {len(body[:length] if length else body)}b -> {dest}")
+    log(f"{addr[0]} upload {name} {len(body)}b -> {dest}")
 
 
 def handle(conn, addr, log):
