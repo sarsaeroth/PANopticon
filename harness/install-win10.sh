@@ -29,6 +29,8 @@ mkdir -p "$STATE/shots"
 # through sudo picks it up without restarting WSL. -cpu stays pinned either
 # way, so PCRs from a KVM install remain comparable to a TCG run.
 # LAUNCH_PREFIX is deliberately unquoted: it must word-split into a command.
+# A QMP socket left by an earlier run would end the wait below early.
+rm -f "$STATE/qmp.sock"
 setsid nohup ${LAUNCH_PREFIX:-} ./harness/t1-qemu.sh \
   --state "$STATE" \
   --disk "$STATE/disk.qcow2" \
