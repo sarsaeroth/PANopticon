@@ -35,6 +35,36 @@ and the two halves don't combine:
 | a guest hypervisor runs | yes | no | yes |
 | guest cannot tell it is emulated | not a goal | not a goal | yes |
 
+### Against QEMU and PANDA
+
+PANopticon draws on two codebases, and each has something the other lacks:
+
+| | upstream QEMU 10.2 | PANDA (QEMU 2.9.1) | PANopticon |
+|---|---|---|---|
+| swtpm backend and the TPM CRB interface Windows needs | yes | no | yes |
+| record/replay | yes, but TPM traffic is not journalled | yes, PANDA's own | QEMU's, with the TPM journalled |
+| SVM under TCG, so a guest hypervisor runs | present, but a real hypervisor fails on it | no | yes |
+| analysis plugin and callback API | no (its plugin API hides TCG dataflow) | yes | ported from PANDA |
+| TCG-to-LLVM lifter and taint | no | yes (`taint2`) | lifter ported; `taint2` not yet |
+| hides that the guest is emulated | no | no | yes |
+
+How we build on each:
+
+- **QEMU is the base.** `vendor/qemu` is pinned at upstream v10.2.0, and every
+  change ships as a patch in `patches/qemu`. We use its record/replay, not
+  PANDA's.
+- **PANDA is a source of parts, not the base.** We carried its callback core,
+  memory API and TCG-to-LLVM lifter forward onto QEMU 10.2, rather than
+  re-creating the TPM and SVM work on PANDA's 2017 QEMU. The plugin API stays
+  source-compatible with `panda/plugin.h`, so PANDA plugins build unmodified.
+  Porting `taint2` onto the lifter is the main open piece.
+
+The reasoning and sizes are in
+[docs/panda-forward-port.md](docs/panda-forward-port.md) and
+[docs/taint-assessment.md](docs/taint-assessment.md).
+
+### When to use it
+
 The platform is worth its cost only when both requirements hold:
 
 - you need deterministic replay, and
