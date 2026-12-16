@@ -179,6 +179,8 @@ DNS, NCSI and TLS endpoint, and nothing leaves the host. See
 | `tools/decomp` | Decompilation and deobfuscation pipeline, with an evaluation corpus in `eval/` |
 | `tools/obfchain`, `tools/srcgen` | Recovering the post-compilation obfuscation stage; turning decompiler output toward source |
 | `tools/windmp` | Converts ELF memory dumps to Windows crash dumps for WinDbg |
+| `tools/memcarve` | Carves chosen kernel modules and processes' memory out of a full dump with Volatility, so the 4 GB dump need not be kept |
+| `tools/imgstore` | Stores module images dumped from guests as page diffs against a shared base (two boots' dumps of one driver differ in a few dozen pages) |
 | `tools/msrtest`, `tools/svmtest`, `tools/l2test`, `tools/vmtest` | Bare-metal and guest regression tests for MSR, timer, SVM and nested-virtualization fidelity |
 | `tools/pe_*.py`, `tools/vm_probe.py` | Static PE triage, diffing, disassembly and bytecode-VM detection |
 | `tools/qcow2_ntfs_get.py`, `tools/hive_set.py`, `tools/gpt_reguid.py` | Disk-image surgery without root: copying files out, editing registry hives, re-GUIDing a disk |
