@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
 """
-Set REG_SZ values in the registry hives of a Windows disk, in place, before
-boot, so install-state identity (MachineGuid, ComputerName) can come from
-identity.env instead of from the base image.
+Set values in the registry hives of a Windows disk, in place, before boot,
+so install-state identity (MachineGuid, ComputerName) can come from
+identity.env instead of from the base image, and so a base image's boot
+configuration can be changed without booting it.
 
     hive_set.py RUN.qcow2 --set 'HIVE|KEY|VALUE|DATA' [--set ...] [--dry-run]
 
     e.g. --set 'Windows/System32/config/SOFTWARE|Microsoft\\Cryptography|MachineGuid|<guid>'
+         --set 'Windows/System32/config/SYSTEM|ControlSet001\\Control\\DeviceGuard|EnableVirtualizationBasedSecurity|0'
+         --set 'EFI/Microsoft/Boot/BCD|Objects\\{guid}\\Elements\\250000f0|Element|0000000000000000'
 
-HIVE is the hive file's path on the volume, KEY is relative to the hive root
-(ControlSet001, not CurrentControlSet). The value must exist, be REG_SZ and
-hold its data in a cell of its own (not inline, not big data); the new string
-must fit that cell. Its vk cell's DataLength is updated when the length
-changes.
+HIVE is the hive file's path on the volume: paths under EFI/ are on the FAT
+EFI system partition, the rest on the NTFS volume holding
+Windows/System32/config. KEY is relative to the hive root (ControlSet001, not
+CurrentControlSet). The value must exist; its type says how DATA is read:
+  REG_SZ     a string. The data must be in a cell of its own (not inline, not
+             big data) and the new string must fit that cell. The vk cell's
+             DataLength is updated when the length changes.
+  REG_DWORD  a number (0x.. for hex), stored inline in the vk cell.
+  REG_BINARY hex bytes, exactly as many as the value holds now.
 
 A hive that was not shut down cleanly (base block sequence numbers differ) is
 brought up to date at boot from its transaction logs, page by page. The value
@@ -24,8 +31,8 @@ replayed again to check.
 
 RUN.qcow2 must be an overlay no QEMU has open; writes go through qemu-io
 (QEMU_IO, default qemu-io). Running it again with the same values changes
-nothing. Needs dissect.hypervisor, dissect.volume, dissect.ntfs and
-dissect.regf (harness/state/dissect-venv).
+nothing. Needs dissect.hypervisor, dissect.volume, dissect.ntfs,
+dissect.fat and dissect.regf (harness/state/dissect-venv).
 """
 import argparse
 import io
@@ -37,6 +44,7 @@ import sys
 import tempfile
 from pathlib import Path
 
+from dissect.fat.fat import FATFS
 from dissect.hypervisor.disk.qcow2 import QCow2
 from dissect.ntfs import NTFS
 from dissect.regf import RegistryHive
@@ -48,20 +56,31 @@ from gpt_reguid import changed_runs, marvin32  # noqa: E402
 SECTOR = 512
 BINS = 0x1000          # hive bins start after the base block
 REG_SZ = 1
+REG_BINARY = 3
+REG_DWORD = 4
 
 
 def file_patches_to_disk(fs, fs_offset, record, patches, what):
-    """(file offset, bytes) -> (disk offset, bytes), split at data-run edges."""
-    attr = record.attributes[0x80][0]
-    if attr.header.resident:
-        sys.exit('%s: resident data is not supported' % what)
+    """(file offset, bytes) -> (disk offset, bytes), split at data-run edges.
+    fs is an NTFS or a FATFS; record the file's MFT record or directory entry."""
     runs = []
     file_off = 0
-    for lcn, count in attr.dataruns():
-        length = count * fs.cluster_size
-        if lcn is not None:
-            runs.append((file_off, fs_offset + lcn * fs.cluster_size, length))
-        file_off = file_off + length
+    if isinstance(fs, FATFS):
+        # FAT runs count clusters from the start of the data area
+        data_start = fs_offset + fs.first_data_sector * fs.sector_size
+        for index, count in record.dataruns():
+            length = count * fs.cluster_size
+            runs.append((file_off, data_start + index * fs.cluster_size, length))
+            file_off = file_off + length
+    else:
+        attr = record.attributes[0x80][0]
+        if attr.header.resident:
+            sys.exit('%s: resident data is not supported' % what)
+        for lcn, count in attr.dataruns():
+            length = count * fs.cluster_size
+            if lcn is not None:
+                runs.append((file_off, fs_offset + lcn * fs.cluster_size, length))
+            file_off = file_off + length
     out = []
     for off, chunk in patches:
         pos = 0
@@ -77,6 +96,30 @@ def file_patches_to_disk(fs, fs_offset, record, patches, what):
             if not placed:
                 sys.exit('%s: offset %#x is in a sparse run' % (what, off + pos))
     return out
+
+
+def vk_offset(hive_bytes, key, value_name):
+    """Offset from BINS of the vk cell content ('vk' ...) for value_name, found
+    through the key's value list (a byte search can also hit freed copies)."""
+    count = key.cell.ValueList.Count
+    list_off = key.cell.ValueList.List
+    found = []
+    for k in range(count):
+        off = struct.unpack_from('<I', hive_bytes, BINS + list_off + 4 + 4 * k)[0]
+        cell = BINS + off + 4
+        if hive_bytes[cell:cell + 2] != b'vk':
+            continue
+        name_len, data_len, data, vtype, flags = struct.unpack_from('<HIIIH', hive_bytes, cell + 2)
+        raw = bytes(hive_bytes[cell + 20:cell + 20 + name_len])
+        if flags & 1:
+            name = raw.decode('latin1')
+        else:
+            name = raw.decode('utf-16-le')
+        if name.lower() == value_name.lower():
+            found.append(off + 4)
+    if len(found) != 1:
+        return None
+    return found[0]
 
 
 def log_entries(log):
@@ -171,29 +214,52 @@ def main():
             layer = QCow2(Path(path), backing_file=stream)
         stream = layer.open()
     disk = Disk(stream)
-    fs = None
-    fs_offset = 0
+    ntfs = None
+    ntfs_offset = 0
+    esp = None
+    esp_offset = 0
     for part in disk.partitions:
-        try:
-            candidate = NTFS(part.open())
-            candidate.mft.get('Windows/System32/config')
-        except Exception:
-            continue
-        fs = candidate
-        fs_offset = part.offset
-        break
-    if fs is None:
-        sys.exit('no NTFS volume with Windows/System32/config')
+        if ntfs is None:
+            try:
+                candidate = NTFS(part.open())
+                candidate.mft.get('Windows/System32/config')
+                ntfs = candidate
+                ntfs_offset = part.offset
+                continue
+            except Exception:
+                pass
+        if esp is None:
+            try:
+                candidate = FATFS(part.open())
+                candidate.get('EFI')
+                esp = candidate
+                esp_offset = part.offset
+            except Exception:
+                pass
 
     disk_patches = []
     for hive_path in sorted(wanted):
-        record = fs.mft.get(hive_path)
+        if hive_path.startswith('EFI/'):
+            if esp is None:
+                sys.exit('no FAT volume with EFI/ for %s' % hive_path)
+            fs = esp
+            fs_offset = esp_offset
+            record = fs.get(hive_path)
+        else:
+            if ntfs is None:
+                sys.exit('no NTFS volume with Windows/System32/config')
+            fs = ntfs
+            fs_offset = ntfs_offset
+            record = fs.mft.get(hive_path)
         data = record.open().read()
         logs = {}
         log_records = {}
         for suffix in ('.LOG1', '.LOG2'):
             try:
-                log_records[suffix] = fs.mft.get(hive_path + suffix)
+                if fs is esp:
+                    log_records[suffix] = fs.get(hive_path + suffix)
+                else:
+                    log_records[suffix] = fs.mft.get(hive_path + suffix)
             except Exception:
                 print('%s%s: absent' % (hive_path, suffix))
                 continue
@@ -210,12 +276,42 @@ def main():
         print('%s: %d log entries replay at boot' % (hive_path, applied))
         hive = RegistryHive(io.BytesIO(bytes(replayed)))
         patches = []        # (offset from BINS, bytes)
+        expected = []       # (key, value, what replay must give)
         for key_path, value_name, new_text in wanted[hive_path]:
             what = '%s\\%s\\%s' % (hive_path, key_path, value_name)
-            value = hive.open(key_path).value(value_name)
+            key = hive.open(key_path)
+            value = key.value(value_name)
             vk = value.cell
+            # the vk cell: 'vk', NameLength, DataLength, Data, Type, Flags, Spare, name
+            vk_at = vk_offset(replayed, key, value_name)
+            if vk_at is None:
+                sys.exit('%s: vk cell not found in the key\'s value list' % what)
+            if vk.Type == REG_DWORD or vk.Type == REG_BINARY:
+                if vk.Type == REG_DWORD:
+                    new_value = int(new_text, 0)
+                    new_data = struct.pack('<I', new_value)
+                else:
+                    new_value = bytes.fromhex(new_text)
+                    new_data = new_value
+                old_value = value.value
+                print('%s: %r -> %r' % (what, old_value, new_value))
+                expected.append((key_path, value_name, new_value))
+                if old_value == new_value:
+                    continue
+                inline = (vk.DataLength & 0x80000000) != 0
+                length = vk.DataLength & 0x7fffffff
+                if len(new_data) != length:
+                    sys.exit('%s: %d bytes given, the value holds %d' % (what, len(new_data), length))
+                if inline:
+                    patches.append((vk_at + 8, new_data))
+                else:
+                    if value.is_big_value:
+                        sys.exit('%s: big data is not supported' % what)
+                    patches.append((vk.Data + 4, new_data))
+                continue
             if vk.Type != REG_SZ:
-                sys.exit('%s: type %d, not REG_SZ' % (what, vk.Type))
+                sys.exit('%s: type %d, not REG_SZ, REG_DWORD or REG_BINARY' % (what, vk.Type))
+            expected.append((key_path, value_name, new_text))
             if vk.DataLength & 0x80000000 or value.is_big_value:
                 sys.exit('%s: data is inline or big data' % what)
             old_text = value.value
@@ -233,13 +329,7 @@ def main():
                 sys.exit('%s: %d bytes do not fit the %d-byte data cell' % (what, len(new_data), cell_size - 4))
             patches.append((cell_off + 4, new_data))
             if len(new_data) != vk.DataLength:
-                # the vk cell: 'vk', NameLength, DataLength, Data, Type, Flags, Spare, name
-                sig = b'vk' + struct.pack('<HIIIHH', vk.NameLength, vk.DataLength, vk.Data, vk.Type,
-                                          vk.Flags, vk.Spare)
-                j = replayed.find(sig, BINS)
-                if j < 0 or replayed.find(sig, j + 1) >= 0:
-                    sys.exit('%s: vk cell not found exactly once' % what)
-                patches.append((j + 4 - BINS, struct.pack('<I', len(new_data))))
+                patches.append((vk_at + 4, struct.pack('<I', len(new_data))))
         if not patches:
             continue
 
@@ -280,7 +370,7 @@ def main():
         # Check: replaying the patched files gives the new values.
         check, _ = replay(bytes(new_data_file), new_logs)
         check_hive = RegistryHive(io.BytesIO(bytes(check)))
-        for key_path, value_name, new_text in wanted[hive_path]:
+        for key_path, value_name, new_text in expected:
             got = check_hive.open(key_path).value(value_name).value
             if got != new_text:
                 sys.exit('%s\\%s\\%s: replay check gives %r' % (hive_path, key_path, value_name, got))
