@@ -197,7 +197,14 @@ def main():
             except Exception:
                 print('%s%s: absent' % (hive_path, suffix))
                 continue
-            logs[suffix] = log_records[suffix].open().read()
+            log = log_records[suffix].open().read()
+            # A log shorter than its base block holds no entries (Windows
+            # leaves a fresh install's logs empty) and recovery ignores it.
+            if len(log) < 512:
+                print('%s%s: empty, ignored' % (hive_path, suffix))
+                del log_records[suffix]
+                continue
+            logs[suffix] = log
         # What Windows will see: the hive after its logs are replayed.
         replayed, applied = replay(data, logs)
         print('%s: %d log entries replay at boot' % (hive_path, applied))

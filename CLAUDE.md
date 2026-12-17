@@ -78,10 +78,13 @@ fail-closed lab network, decomp/deobfuscation pipeline).
 - `vendor/qemu` -- submodule, upstream QEMU at the pinned hash
 - `patches/qemu` -- the platform's QEMU series (applied by `scripts/apply-qemu-patches.sh`)
 - `harness/`, `tools/` -- platform harness and analysis tools
-- `analysis/` -- submodules for the MCP servers of the intended workflow
-  (target decrypts itself on the presented hardware -> Volatility dumps memory
-  -> WinDbg pulls keys -> Ghidra). Not platform code, not fetched by default:
-  `scripts/setup-analysis-tools.sh` checks them out and writes `.mcp.json`.
+- `analysis/` -- submodules for the Volatility and WinDbg MCP servers of the
+  intended workflow (target decrypts itself on the presented hardware ->
+  Volatility dumps memory -> WinDbg pulls keys -> Ghidra). Not platform code,
+  not fetched by default: `scripts/setup-analysis-tools.sh` checks them out and
+  writes `.mcp.json`. GhidraMCP is used from its own checkout (`~/GhidraMCP`,
+  synced to Forgejo; changes for this project go on a branch there), run
+  headless over a project in `harness/state/ghidra`.
 - `targets/<name>` -- **not part of this repository.** Each target (vanguard now,
   falcon later) is its own git repo holding its scripts, QEMU patch series
   (`targets/<name>/patches/qemu`), data and findings.
