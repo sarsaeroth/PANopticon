@@ -15,7 +15,8 @@ HIVE is the hive file's path on the volume: paths under EFI/ are on the FAT
 EFI system partition, the rest on the NTFS volume holding
 Windows/System32/config. KEY is relative to the hive root (ControlSet001, not
 CurrentControlSet). The value must exist; its type says how DATA is read:
-  REG_SZ     a string. The data must be in a cell of its own (not inline, not
+  REG_SZ, REG_EXPAND_SZ
+             a string. The data must be in a cell of its own (not inline, not
              big data) and the new string must fit that cell. The vk cell's
              DataLength is updated when the length changes.
   REG_DWORD  a number (0x.. for hex), stored inline in the vk cell.
@@ -56,6 +57,7 @@ from gpt_reguid import changed_runs, marvin32  # noqa: E402
 SECTOR = 512
 BINS = 0x1000          # hive bins start after the base block
 REG_SZ = 1
+REG_EXPAND_SZ = 2
 REG_BINARY = 3
 REG_DWORD = 4
 
@@ -309,8 +311,8 @@ def main():
                         sys.exit('%s: big data is not supported' % what)
                     patches.append((vk.Data + 4, new_data))
                 continue
-            if vk.Type != REG_SZ:
-                sys.exit('%s: type %d, not REG_SZ, REG_DWORD or REG_BINARY' % (what, vk.Type))
+            if vk.Type != REG_SZ and vk.Type != REG_EXPAND_SZ:
+                sys.exit('%s: type %d, not REG_SZ, REG_EXPAND_SZ, REG_DWORD or REG_BINARY' % (what, vk.Type))
             expected.append((key_path, value_name, new_text))
             if vk.DataLength & 0x80000000 or value.is_big_value:
                 sys.exit('%s: data is inline or big data' % what)
