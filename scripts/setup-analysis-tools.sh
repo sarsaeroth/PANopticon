@@ -6,13 +6,20 @@
 #
 # The workflow: PANopticon presents the hardware a driver or process needs to
 # decrypt itself into memory; Volatility dumps the memory, WinDbg pulls the
-# keys, Ghidra analyses the result statically. The MCP servers for the three
-# are submodules under analysis/, pinned to the commits the platform is
+# keys, Ghidra analyses the result statically. The Volatility and WinDbg MCP
+# servers are submodules under analysis/, pinned to the commits the platform is
 # checked against. They are marked update = none, so a plain clone (even
-# --recursive) leaves them out; this script checks them out.
+# --recursive) leaves them out; this script checks them out. GhidraMCP is used
+# from its own checkout (GHIDRA_MCP_DIR), which is developed and synced to
+# Forgejo on its own.
 #
 # Environment (all optional):
-#   GHIDRA_INSTALL_DIR  Ghidra installation, for the bridge's headless tools
+#   GHIDRA_MCP_DIR      GhidraMCP checkout with its venv (uv sync --extra
+#                       headless) and built extension jar (default ~/GhidraMCP)
+#   GHIDRA_INSTALL_DIR  Ghidra installation (default ~/cerg/ghidra)
+#   GHIDRA_PROJECT      Ghidra project the server opens headless, as DIR/NAME
+#                       (default harness/state/ghidra/analysis); every program
+#                       in it is available to the tools
 #   VOLATILITY_SYMBOLS  Volatility symbol (ISF) cache
 #                       (default harness/state/volatility-symbols)
 #   WINDBG_MCP_URL      mcp-windbg's Streamable HTTP endpoint. WinDbg runs in
@@ -20,13 +27,16 @@
 #                       endpoint is forwarded to host loopback
 #                       (default http://127.0.0.1:8765/mcp)
 #
-# Ghidra and Volatility run here, from venvs in harness/state/mcp-venvs.
-# All three servers need the 1.x MCP SDK: 2.x renamed FastMCP and McpError.
+# Volatility runs here from a venv in harness/state/mcp-venvs, Ghidra from
+# GhidraMCP's own venv. The Volatility and WinDbg servers need the 1.x MCP SDK:
+# 2.x renamed FastMCP and McpError.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-GHIDRA_INSTALL_DIR="${GHIDRA_INSTALL_DIR:-}"
+GHIDRA_MCP_DIR="${GHIDRA_MCP_DIR:-$HOME/GhidraMCP}"
+GHIDRA_INSTALL_DIR="${GHIDRA_INSTALL_DIR:-$HOME/cerg/ghidra}"
+GHIDRA_PROJECT="${GHIDRA_PROJECT:-$ROOT/harness/state/ghidra/analysis}"
 VOLATILITY_SYMBOLS="${VOLATILITY_SYMBOLS:-$ROOT/harness/state/volatility-symbols}"
 WINDBG_MCP_URL="${WINDBG_MCP_URL:-http://127.0.0.1:8765/mcp}"
 VENVS="$ROOT/harness/state/mcp-venvs"
@@ -34,14 +44,18 @@ VOL3="$ROOT/analysis/Volatility-MCP-Server/volatility3/volatility3-2.11.0"
 
 # Submodules at their pinned commits (--checkout overrides update = none).
 git submodule update --init --checkout \
-  analysis/GhidraMCP analysis/Volatility-MCP-Server analysis/mcp-windbg
+  analysis/Volatility-MCP-Server analysis/mcp-windbg
 
-# Ghidra bridge.
-mkdir -p "$VENVS"
-if [[ ! -x "$VENVS/ghidra/bin/python" ]]; then
-  python3 -m venv "$VENVS/ghidra"
+# GhidraMCP: its own checkout, venv and extension jar.
+if [[ ! -x "$GHIDRA_MCP_DIR/.venv/bin/ghidra-mcp" ]]; then
+  echo "no $GHIDRA_MCP_DIR/.venv/bin/ghidra-mcp: run 'uv sync --extra headless' there" >&2
+  exit 1
 fi
-"$VENVS/ghidra/bin/pip" install -q 'mcp<2' requests
+if [[ ! -f "$GHIDRA_MCP_DIR/extension/build/libs/GhidraMCP.jar" ]]; then
+  echo "no GhidraMCP.jar: run tools/build-jar.sh in $GHIDRA_MCP_DIR" >&2
+  exit 1
+fi
+mkdir -p "$(dirname "$GHIDRA_PROJECT")"
 
 # Volatility server, and volatility3's own requirements (minus the cloud and
 # acquisition extras: leechcorepyc, gcsfs, s3fs).
@@ -51,10 +65,11 @@ fi
 "$VENVS/volatility/bin/pip" install -q 'mcp<2' \
   -r "$VOL3/requirements-minimal.txt" \
   yara-python 'capstone>=3.0.5,<6' pycryptodome
-mkdir -p "$VOLATILITY_SYMBOLS"
+mkdir -p "$VENVS" "$VOLATILITY_SYMBOLS"
 
 # .mcp.json, with this checkout's absolute paths.
 ROOT="$ROOT" VENVS="$VENVS" VOL3="$VOL3" GHIDRA_INSTALL_DIR="$GHIDRA_INSTALL_DIR" \
+GHIDRA_MCP_DIR="$GHIDRA_MCP_DIR" GHIDRA_PROJECT="$GHIDRA_PROJECT" \
 VOLATILITY_SYMBOLS="$VOLATILITY_SYMBOLS" WINDBG_MCP_URL="$WINDBG_MCP_URL" \
 python3 - <<'EOF'
 import json
@@ -62,11 +77,7 @@ import os
 
 root = os.environ['ROOT']
 venvs = os.environ['VENVS']
-ghidra_args = [root + '/analysis/GhidraMCP/bridge_mcp_ghidra.py',
-               '--ghidra-server', 'http://127.0.0.1:8080/']
-if os.environ['GHIDRA_INSTALL_DIR']:
-    ghidra_args.append('--ghidra-path')
-    ghidra_args.append(os.environ['GHIDRA_INSTALL_DIR'])
+project = os.environ['GHIDRA_PROJECT']
 servers = {
     'windbg': {
         'type': 'http',
@@ -81,8 +92,10 @@ servers = {
         },
     },
     'ghidra': {
-        'command': venvs + '/ghidra/bin/python',
-        'args': ghidra_args,
+        'command': os.environ['GHIDRA_MCP_DIR'] + '/.venv/bin/ghidra-mcp',
+        'args': ['--headless', '--project', os.path.dirname(project),
+                 '--project-name', os.path.basename(project)],
+        'env': {'GHIDRA_INSTALL_DIR': os.environ['GHIDRA_INSTALL_DIR']},
     },
 }
 with open(root + '/.mcp.json', 'w') as f:

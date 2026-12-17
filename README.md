@@ -83,7 +83,7 @@ plan is in [PLAN.md](PLAN.md).
 | `scripts/` | `apply-qemu-patches.sh` builds the patched tree; `setup-analysis-tools.sh` fetches the analysis MCP servers |
 | `harness/` | Launching, installing and driving Windows guests (`t1-qemu.sh`, `install-win10.sh`, `qmp.py`, TPM and event-log tools) |
 | `tools/` | Analysis tools and plugins (see below) |
-| `analysis/` | Submodules for the Ghidra, Volatility and WinDbg MCP servers. Not fetched by default |
+| `analysis/` | Submodules for the Volatility and WinDbg MCP servers. Not fetched by default. GhidraMCP is used from its own checkout (`GHIDRA_MCP_DIR`, default `~/GhidraMCP`) |
 | `docs/` | Design notes, decisions and the dated research record in `docs/findings/` |
 | `targets/<name>` | **Not part of this repository.** Each target is its own git repo with its scripts, its own QEMU patches, its data and its findings |
 
@@ -141,6 +141,7 @@ The analysis MCP servers are optional:
 
 ```bash
 scripts/setup-analysis-tools.sh   # checks out analysis/*, builds venvs, writes .mcp.json
+                                  # (Ghidra: GhidraMCP headless over harness/state/ghidra/analysis)
 ```
 
 The WinDbg server is meant to run inside a separate analysis guest, not on the
