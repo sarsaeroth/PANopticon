@@ -123,6 +123,47 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# ---------------------------------------------------------------------------
+# Guest clock window
+#
+# A Windows image may carry IMAGE.clock (written by harness/install-win11.sh)
+# next to it or next to any image in its backing chain. Windows will not move
+# its clock back once it has seen a later date (it jumps forward to the last
+# shutdown time it recorded), so a single unpinned boot committed into the
+# base leaves every later run's guest date wrong. With a .clock file the run
+# must pin --rtc-base inside
+# [CLOCK_MIN, CLOCK_MAX]. PANOPT_CLOCK_CHECK=0 skips the check.
+# ---------------------------------------------------------------------------
+if [[ -n "$DISK" && "${PANOPT_CLOCK_CHECK:-1}" != 0 ]]; then
+  CLOCK_FILE=""
+  CHAIN="$(qemu-img info --backing-chain --output=json "$DISK" 2>/dev/null \
+    | python3 -c 'import json, sys
+for layer in json.load(sys.stdin):
+    print(layer["filename"])' || true)"
+  while read -r layer; do
+    if [[ -n "$layer" && -f "${layer%.qcow2}.clock" ]]; then
+      CLOCK_FILE="${layer%.qcow2}.clock"
+    fi
+  done <<< "$CHAIN"
+  if [[ -n "$CLOCK_FILE" ]]; then
+    CLOCK_MIN="$(sed -n 's/^CLOCK_MIN=//p' "$CLOCK_FILE")"
+    CLOCK_MAX="$(sed -n 's/^CLOCK_MAX=//p' "$CLOCK_FILE")"
+    if [[ -z "$RTC_BASE" ]]; then
+      echo "$CLOCK_FILE: this image must run with --rtc-base in [$CLOCK_MIN, ${CLOCK_MAX:-?}]" >&2
+      exit 2
+    fi
+    rtc_s="$(date -d "$RTC_BASE" +%s)"
+    if [[ -n "$CLOCK_MIN" && "$rtc_s" -lt "$(date -d "$CLOCK_MIN" +%s)" ]]; then
+      echo "--rtc-base $RTC_BASE is before $CLOCK_MIN ($CLOCK_FILE)" >&2
+      exit 2
+    fi
+    if [[ -n "$CLOCK_MAX" && "$rtc_s" -gt "$(date -d "$CLOCK_MAX" +%s)" ]]; then
+      echo "--rtc-base $RTC_BASE is after $CLOCK_MAX ($CLOCK_FILE)" >&2
+      exit 2
+    fi
+  fi
+fi
+
 # The secboot build is compiled with SMM_REQUIRE and hangs before the display
 # comes up on a machine without SMM, so --smm off needs the plain build. That
 # build still enforces Secure Boot from the same pre-enrolled variable store;
